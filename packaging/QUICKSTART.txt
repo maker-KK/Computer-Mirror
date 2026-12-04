@@ -1,0 +1,41 @@
+Computer Mirror v2.0 — Quick Start Guide (Windows x64/ARM64 · macOS · Ubuntu)
+
+Any supported platform can act as EITHER a Host OR a Viewer (full 4x4 compatibility!).
+
+[1. Host Setup (Remote PC)]
+- Windows (x64 & ARM64):
+  * Run `ComputerMirrorHost.exe` (sits quietly in the system tray).
+  * For lock-screen (Winlogon) login & UAC control, run `install-windows-service.ps1`
+    in an elevated Administrator PowerShell.
+  * Emergency privacy curtain dismiss hotkey on host: Ctrl+Alt+Shift+P
+- macOS (Apple Silicon & Intel, macOS 13+):
+  * Open `Computer Mirror.app` (sits in the menu bar) and grant Screen Recording + Accessibility
+    in System Settings -> Privacy & Security.
+- Ubuntu Linux (x64 & ARM64, Wayland & X11):
+  * Run `./ComputerMirrorHost` (supports Wayland RemoteDesktop/PipeWire portal and X11 XShm+XTest).
+  * Runtime libraries: libavcodec60 libavutil58 libswscale7 libx11-6 libxext6 libxtst6 libxrandr2
+    libxfixes3 libpulse0 libsdl2-2.0-0 libpipewire-0.3-0 libdbus-1-3 (optional: zenity).
+
+[2. Viewer Setup (Windows · macOS · Ubuntu)]
+- Windows: Launch `ComputerMirror.exe` -> click `+ 호스트 추가 (Add Host)` -> enter Host IP (+ optional PSK).
+- macOS:   Open `Computer Mirror Viewer.app` -> pick a host or click `+ Add Host`.
+- Ubuntu:  Run `./ComputerMirror` (native GTK zenity launcher or CLI prompt; or `--host <IP>`).
+- Drag & Drop files/folders directly onto the viewer window on Windows, macOS, or Ubuntu to upload!
+
+[3. Keyboard Shortcuts]
+- F8                  : Toggle input control / view-only mode
+- F9 (Windows)        : Smart aspect-ratio window fit (zero black bars)
+- F10 / Ctrl+Shift+B  : Show / hide top toolbar (Windows)
+- F11 / Ctrl+Alt+F    : Toggle fullscreen
+- Ctrl+, (Windows)    : Open preferences modal (privacy curtain, auto-lock, audio, HUD)
+- Ctrl+Shift+T        : File Transfer (File Manager on Windows, file upload picker on macOS/Ubuntu)
+- Ctrl+Shift+A        : Toggle remote audio mute
+- Ctrl+Shift+O        : Toggle live telemetry HUD (Enc / Net / Dec / E2E ms, FPS, FEC)
+- Ctrl+Shift+M        : Cycle remote monitors
+
+[4. Network & Security]
+- Ports: UDP 48760 (video + audio), UDP 48761 (control), TCP 48762 (authenticated file transfer).
+- Default policy allows ONLY private LAN (RFC 1918), Tailscale/CGNAT (100.64.0.0/10), and localhost.
+- On shared networks, set `auth_psk = "your-strong-passphrase"` in `computer-mirror.toml` (HMAC-SHA256)
+  or pass via `COMPUTER_MIRROR_PSK` environment variable (prefer env/config over `--psk` CLI on shared PCs).
+- Never expose ports 48760-48762 directly to the public internet without a WireGuard/Tailscale VPN.

@@ -1,0 +1,62 @@
+# Computer Mirror v2.0 Configuration
+# Place computer-mirror.toml next to the executable (or %APPDATA%\ComputerMirror\ on Windows,
+# ~/Library/Application Support/ComputerMirror/ on macOS, ~/.config/computer-mirror/ on Linux).
+
+[host]
+bind_ip = "0.0.0.0"               # 0.0.0.0 listens on LAN + Tailscale/WireGuard; or pin a specific IP
+video_port = 48760
+control_port = 48761
+file_port = 48762
+allowed_peers = []                # Empty = private LAN (RFC 1918) + Tailscale (100.64.0.0/10) + localhost only
+auth_psk = ""                     # Optional shared password (HMAC-SHA256 replay-protected handshake)
+codec = "auto"                    # auto (HEVC -> H.264), hevc, h264, av1
+fps = 60                          # 60 or 120
+bitrate_mbps = 20
+max_bitrate_mbps = 35
+fec_percent = 20                  # 0-RTT Reed-Solomon parity overhead (%)
+monitor_index = 0
+privacy_curtain = true            # Black out host physical monitor during remote session (Windows)
+lock_on_disconnect = true         # Lock host workstation when remote session ends
+disconnect_lock_grace_secs = 60   # Grace window before locking after unexpected network drop (0 = immediate)
+audio_enabled = true              # 48 kHz stereo system audio streaming (WASAPI / ScreenCaptureKit / PulseAudio)
+audio_codec = "pcm"               # pcm (lossless 48 kHz 16-bit) or adpcm (384 kbps low-bandwidth)
+
+[viewer]
+allow_tearing = true              # D3D11 Flip-Discard immediate presentation (0 VSync wait)
+show_hud = true                   # Toggle live telemetry HUD with Ctrl+Shift+O
+show_toolbar = true               # Toggle top toolbar with F10 / Ctrl+Shift+B
+
+[[targets]]
+id = "windows-pc"
+name = "My Windows PC"
+os = "Windows"
+ip = "100.64.0.10"                # Host Tailscale/WireGuard or LAN IP
+# lan_ip = "192.168.1.50"         # Optional direct LAN IP probed first when on the same network
+port = 48760
+codec = "auto"
+fps = 60
+bitrate_mbps = 20
+match_viewer_resolution = true
+# auth_psk = "change-me"          # Must match host auth_psk if configured
+
+[[targets]]
+id = "my-mac"
+name = "My Mac"
+os = "macOS Apple Silicon"
+ip = "100.64.0.20"
+port = 48760
+codec = "auto"
+fps = 60
+bitrate_mbps = 20
+match_viewer_resolution = true
+
+[[targets]]
+id = "ubuntu-pc"
+name = "My Ubuntu PC"
+os = "Ubuntu Linux"
+ip = "100.64.0.30"
+port = 48760
+codec = "auto"
+fps = 60
+bitrate_mbps = 20
+match_viewer_resolution = true

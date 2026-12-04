@@ -1,0 +1,969 @@
+//! Cross-platform Computer Mirror v2.0 Viewer Engine (macOS & Linux / Ubuntu).
+//!
+//! Encapsulates 100% of the OS-independent wire protocol so every platform viewer
+//! shares identical networking, GF(256) Reed-Solomon FEC, HMAC-SHA256 PSK handshake,
+//! 48 kHz audio jitter/FEC decoding, non-blocking sliding-window input, clipboard
+//! transfer, and `CMF2` authenticated bidirectional file transfer.
+
+use crate::config::CodecChoice;
+use crate::fec_transport::{AssembledFrame, FrameReassembler};
+use crate::file_transfer::FileTransferClient;
+use crate::protocol::*;
+use socket2::SockRef;
+use std::collections::VecDeque;
+use std::io;
+use std::net::{Ipv4Addr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct CoreViewerOptions {
+    pub host_name: String,
+    pub host_ip: Ipv4Addr,
+    pub lan_ip: Option<Ipv4Addr>,
+    pub video_port: u16,
+    pub codec: CodecChoice,
+    pub preferred_auto_codec: VideoCodec,
+    pub fps: u16,
+    pub bitrate_mbps: u16,
+    pub fec_percent: u8,
+    pub req_width: u16,
+    pub req_height: u16,
+    pub privacy_curtain: bool,
+    pub lock_on_disconnect: bool,
+    pub audio_enabled: bool,
+    pub auth_psk: String,
+    pub headless_bench_secs: Option<u64>,
+}
+
+/// Probes host reachability and round-trip latency via `CtrlOp::ProbeReq`.
+pub fn probe_host_rtt(ip: Ipv4Addr, video_port: u16, timeout: Duration) -> Option<u32> {
+    let ctrl_port = video_port.saturating_add(1);
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    sock.set_read_timeout(Some(timeout)).ok()?;
+    let mut pkt = [0u8; 13];
+    pkt[0..4].copy_from_slice(&CTRL_MAGIC);
+    pkt[4] = CtrlOp::ProbeReq as u8;
+    let stamp = 0x5052_4F42_4532_3030u64;
+    pkt[5..13].copy_from_slice(&stamp.to_be_bytes());
+    let t0 = Instant::now();
+    sock.send_to(&pkt, (ip, ctrl_port)).ok()?;
+    let mut buf = [0u8; 64];
+    let (n, _) = sock.recv_from(&mut buf).ok()?;
+    if n >= 13
+        && buf[0..4] == CTRL_MAGIC
+        && buf[4] == CtrlOp::ProbeAck as u8
+        && buf[5..13] == stamp.to_be_bytes()
+    {
+        return Some(t0.elapsed().as_millis().max(1) as u32);
+    }
+    None
+}
+
+/// Prefers direct LAN IP if reachable within 120 ms, otherwise uses primary host IP.
+pub fn pick_best_host_ip(host_ip: Ipv4Addr, lan_ip: Option<Ipv4Addr>, video_port: u16) -> Ipv4Addr {
+    if let Some(lan) = lan_ip {
+        if probe_host_rtt(lan, video_port, Duration::from_millis(120)).is_some() {
+            return lan;
+        }
+    }
+    host_ip
+}
+
+#[derive(Default)]
+pub struct ViewerTelemetry {
+    pub connected: AtomicBool,
+    pub reconnecting: AtomicBool,
+    pub uipi_blocked: AtomicBool,
+    pub codec: AtomicU8,
+    pub stream_w: AtomicU32,
+    pub stream_h: AtomicU32,
+    pub rx_fps_x10: AtomicU32,
+    pub encode_us: AtomicU32,
+    pub decode_us: AtomicU32,
+    pub render_us: AtomicU32,
+    pub srtt_us: AtomicU32,
+    pub jitter_us: AtomicU32,
+    pub bitrate_kbps: AtomicU32,
+    pub loss_permille: AtomicU32,
+    pub fec_recovered_total: AtomicU64,
+    pub frames_rendered: AtomicU64,
+    pub monitor_idx: AtomicU8,
+    pub monitor_count: AtomicU8,
+    pub audio_buf_ms: AtomicU32,
+    pub audio_fec_recovered: AtomicU64,
+    pub encoder_name: Mutex<String>,
+    pub decoder_name: Mutex<String>,
+    pub status_line: Mutex<String>,
+}
+
+impl ViewerTelemetry {
+    pub fn hud_summary(&self) -> String {
+        if !self.connected.load(Ordering::Relaxed) {
+            return self.status_line.lock().unwrap().clone();
+        }
+        let codec = VideoCodec::from_u8(self.codec.load(Ordering::Relaxed))
+            .map(VideoCodec::name)
+            .unwrap_or("?");
+        let w = self.stream_w.load(Ordering::Relaxed);
+        let h = self.stream_h.load(Ordering::Relaxed);
+        let fps = self.rx_fps_x10.load(Ordering::Relaxed) as f64 / 10.0;
+        let enc_ms = self.encode_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let net_ms = self.srtt_us.load(Ordering::Relaxed) as f64 / 2000.0;
+        let dec_ms = self.decode_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let rnd_ms = self.render_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let e2e = enc_ms + net_ms + dec_ms + rnd_ms;
+        let mbps = self.bitrate_kbps.load(Ordering::Relaxed) as f64 / 1000.0;
+        let fec = self.fec_recovered_total.load(Ordering::Relaxed);
+        format!(
+            "{codec} {w}x{h} {fps:.1}fps {mbps:.1}Mbps | Enc {enc_ms:.1}ms Net {net_ms:.1}ms Dec {dec_ms:.1}ms E2E {e2e:.1}ms | FEC {fec}"
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ActiveSession {
+    pub session_id: u64,
+    pub nonce: [u8; 16],
+}
+
+struct KeyWindow {
+    seq: u32,
+    pending: VecDeque<(u32, KeyEvent)>,
+    last_tx: Instant,
+}
+
+impl KeyWindow {
+    fn new() -> Self {
+        Self {
+            seq: 0,
+            pending: VecDeque::with_capacity(32),
+            last_tx: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, ev: KeyEvent, nonce: &[u8; 16], sock: &UdpSocket) {
+        self.seq = self.seq.wrapping_add(1);
+        if self.seq == 0 {
+            self.seq = 1;
+        }
+        if self.pending.len() >= 32 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((self.seq, ev));
+        self.flush(nonce, sock);
+    }
+
+    fn ack(&mut self, ack_seq: u32) {
+        while let Some(&(s, _)) = self.pending.front() {
+            let diff = ack_seq.wrapping_sub(s);
+            if diff < i32::MAX as u32 {
+                self.pending.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    fn retransmit_if_due(&mut self, nonce: &[u8; 16], sock: &UdpSocket) {
+        if !self.pending.is_empty() && self.last_tx.elapsed() >= Duration::from_millis(20) {
+            self.flush(nonce, sock);
+        }
+    }
+
+    fn flush(&mut self, nonce: &[u8; 16], sock: &UdpSocket) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let end_seq = self.pending.back().unwrap().0;
+        let events: Vec<KeyEvent> = self.pending.iter().map(|&(_, e)| e).collect();
+        let pkt = encode_key_batch(nonce, end_seq, &events);
+        let _ = sock.send(&pkt);
+        self.last_tx = Instant::now();
+    }
+}
+
+/// Shared state accessible from UI, audio, and network threads.
+pub struct ViewerCoreState {
+    pub running: AtomicBool,
+    pub control_enabled: AtomicBool,
+    pub audio_enabled: AtomicBool,
+    pub privacy_curtain: AtomicBool,
+    pub lock_on_disconnect: AtomicBool,
+    pub target_ip: Ipv4Addr,
+    pub file_port: u16,
+    pub host_name: String,
+    pub cursor_shape: AtomicU8,
+    pub mouse_seq: AtomicU32,
+    pub ctrl_sock: UdpSocket,
+    pub session: Mutex<Option<ActiveSession>>,
+    pub telemetry: ViewerTelemetry,
+    pub fatal_error: Mutex<Option<String>>,
+    keys: Mutex<KeyWindow>,
+    incoming_clipboard: Mutex<Option<(ClipboardFormat, Vec<u8>)>>,
+    clip_tx_id: AtomicU32,
+}
+
+impl ViewerCoreState {
+    pub fn active_session(&self) -> Option<ActiveSession> {
+        *self.session.lock().unwrap()
+    }
+
+    pub fn is_macos_host(&self) -> bool {
+        self.telemetry
+            .encoder_name
+            .lock()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("videotoolbox")
+    }
+
+    pub fn send_mouse(&self, x_norm: u16, y_norm: u16, buttons: u8, wheel_v: i16, wheel_h: i16) {
+        if !self.control_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(sess) = self.active_session() else {
+            return;
+        };
+        let seq = self.mouse_seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let pkt = MousePacket {
+            seq,
+            x_norm,
+            y_norm,
+            dx: 0,
+            dy: 0,
+            buttons,
+            wheel_v,
+            wheel_h,
+            flags: MOUSE_FLAG_ABS | MOUSE_FLAG_EDGE,
+        };
+        let mut wire = [0u8; MousePacket::WIRE_LEN];
+        pkt.encode_into(&sess.nonce, &mut wire);
+        let _ = self.ctrl_sock.send(&wire);
+    }
+
+    pub fn send_key(&self, ev: KeyEvent) {
+        if !self.control_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(sess) = self.active_session() else {
+            return;
+        };
+        self.keys
+            .lock()
+            .unwrap()
+            .push(ev, &sess.nonce, &self.ctrl_sock);
+    }
+
+    pub fn release_all(&self) {
+        let Some(sess) = self.active_session() else {
+            return;
+        };
+        self.keys.lock().unwrap().clear();
+        let pkt = encode_simple_ctrl(CtrlOp::ReleaseAll, &sess.nonce, &[]);
+        let _ = self.ctrl_sock.send(&pkt);
+    }
+
+    pub fn request_idr(&self) {
+        let Some(sess) = self.active_session() else {
+            return;
+        };
+        let pkt = encode_simple_ctrl(CtrlOp::PliIdr, &sess.nonce, &0u32.to_be_bytes());
+        let _ = self.ctrl_sock.send(&pkt);
+    }
+
+    pub fn switch_monitor(&self) {
+        let Some(sess) = self.active_session() else {
+            return;
+        };
+        let count = self.telemetry.monitor_count.load(Ordering::Relaxed).max(1);
+        let cur = self.telemetry.monitor_idx.load(Ordering::Relaxed);
+        let next = (cur + 1) % count;
+        self.telemetry.monitor_idx.store(next, Ordering::Relaxed);
+        let pkt = encode_simple_ctrl(CtrlOp::SwitchMonitor, &sess.nonce, &[next]);
+        let _ = self.ctrl_sock.send(&pkt);
+    }
+
+    pub fn send_host_policy(&self) {
+        let Some(sess) = self.active_session() else {
+            return;
+        };
+        let mut flags = 0u8;
+        if self.privacy_curtain.load(Ordering::Relaxed) {
+            flags |= HOST_POLICY_PRIVACY_CURTAIN;
+        }
+        if self.lock_on_disconnect.load(Ordering::Relaxed) {
+            flags |= HOST_POLICY_LOCK_ON_DISCONNECT;
+        }
+        if self.audio_enabled.load(Ordering::Relaxed) {
+            flags |= HOST_POLICY_AUDIO_ENABLED;
+        }
+        let pkt = encode_simple_ctrl(CtrlOp::HostPolicy, &sess.nonce, &[flags]);
+        let _ = self.ctrl_sock.send(&pkt);
+    }
+
+    pub fn send_clipboard(&self, format: ClipboardFormat, data: &[u8]) {
+        if !self.control_enabled.load(Ordering::Relaxed)
+            || data.is_empty()
+            || data.len() > CLIPBOARD_MAX_BYTES
+        {
+            return;
+        }
+        let Some(sess) = self.active_session() else {
+            return;
+        };
+        let tid = self.clip_tx_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let meta = ClipboardMeta {
+            transfer_id: tid,
+            format,
+            total_len: data.len() as u32,
+            hash64: fnv1a_64(data),
+        };
+        let mp = meta.encode(&sess.nonce);
+        let _ = self.ctrl_sock.send(&mp);
+        let _ = self.ctrl_sock.send(&mp);
+        for (idx, chunk) in data.chunks(CLIPBOARD_CHUNK_SIZE).enumerate() {
+            let mut extra = Vec::with_capacity(8 + chunk.len());
+            extra.extend_from_slice(&tid.to_be_bytes());
+            extra.extend_from_slice(&(idx as u32).to_be_bytes());
+            extra.extend_from_slice(chunk);
+            let pkt = encode_simple_ctrl(CtrlOp::ClipboardChunk, &sess.nonce, &extra);
+            let _ = self.ctrl_sock.send(&pkt);
+            if idx % 16 == 15 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    pub fn take_incoming_clipboard(&self) -> Option<(ClipboardFormat, Vec<u8>)> {
+        self.incoming_clipboard.lock().unwrap().take()
+    }
+
+    pub fn connect_file_client(&self) -> io::Result<FileTransferClient> {
+        let Some(sess) = self.active_session() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "원격 호스트에 아직 연결되지 않았습니다.",
+            ));
+        };
+        FileTransferClient::connect(
+            self.target_ip,
+            self.file_port,
+            sess.session_id,
+            sess.nonce,
+        )
+    }
+
+    pub fn send_disconnect(&self) {
+        if let Some(sess) = self.active_session() {
+            let pkt = encode_simple_ctrl(CtrlOp::Disconnect, &sess.nonce, &[]);
+            let _ = self.ctrl_sock.send(&pkt);
+        }
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::Release);
+    }
+
+    pub fn take_fatal_error(&self) -> Option<String> {
+        self.fatal_error.lock().unwrap().take()
+    }
+}
+
+/// Running viewer session owning the background Control & Video/Audio RX threads.
+pub struct ViewerCoreSession {
+    pub state: Arc<ViewerCoreState>,
+    frame_rx: Option<mpsc::Receiver<AssembledFrame>>,
+    audio_pkt_rx: Option<mpsc::Receiver<Vec<u8>>>,
+    ctrl_thread: Option<std::thread::JoinHandle<()>>,
+    vid_thread: Option<std::thread::JoinHandle<()>>,
+    disconnected: bool,
+}
+
+impl ViewerCoreSession {
+    pub fn take_receivers(
+        &mut self,
+    ) -> (mpsc::Receiver<AssembledFrame>, mpsc::Receiver<Vec<u8>>) {
+        (
+            self.frame_rx.take().expect("frame_rx already taken"),
+            self.audio_pkt_rx
+                .take()
+                .expect("audio_pkt_rx already taken"),
+        )
+    }
+
+    pub fn start(opts: CoreViewerOptions) -> io::Result<Self> {
+        let target_ip = pick_best_host_ip(opts.host_ip, opts.lan_ip, opts.video_port);
+        let ctrl_port = opts.video_port.saturating_add(1);
+        let file_port = opts.video_port.saturating_add(2);
+
+        let video_sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let _ = SockRef::from(&video_sock).set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = SockRef::from(&video_sock).set_send_buffer_size(512 * 1024);
+        video_sock.connect((target_ip, opts.video_port))?;
+        let _ = video_sock.send(b"CMV2PUNCH");
+        video_sock.set_read_timeout(Some(Duration::from_millis(8)))?;
+        let local_video_port = video_sock.local_addr()?.port();
+
+        let ctrl_sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let _ = SockRef::from(&ctrl_sock).set_recv_buffer_size(1024 * 1024);
+        let _ = SockRef::from(&ctrl_sock).set_send_buffer_size(1024 * 1024);
+        ctrl_sock.connect((target_ip, ctrl_port))?;
+        ctrl_sock.set_read_timeout(Some(Duration::from_millis(15)))?;
+
+        let state = Arc::new(ViewerCoreState {
+            running: AtomicBool::new(true),
+            control_enabled: AtomicBool::new(true),
+            audio_enabled: AtomicBool::new(opts.audio_enabled),
+            privacy_curtain: AtomicBool::new(opts.privacy_curtain),
+            lock_on_disconnect: AtomicBool::new(opts.lock_on_disconnect),
+            target_ip,
+            file_port,
+            host_name: opts.host_name.clone(),
+            cursor_shape: AtomicU8::new(0),
+            mouse_seq: AtomicU32::new(0),
+            ctrl_sock: ctrl_sock.try_clone()?,
+            session: Mutex::new(None),
+            telemetry: ViewerTelemetry::default(),
+            fatal_error: Mutex::new(None),
+            keys: Mutex::new(KeyWindow::new()),
+            incoming_clipboard: Mutex::new(None),
+            clip_tx_id: AtomicU32::new(0),
+        });
+        *state.telemetry.status_line.lock().unwrap() = format!("Connecting to {target_ip}...");
+
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<AssembledFrame>(16);
+        let (audio_pkt_tx, audio_pkt_rx) = mpsc::sync_channel::<Vec<u8>>(128);
+
+        let ctrl_state = state.clone();
+        let ctrl_opts = opts.clone();
+        let ctrl_thread = std::thread::spawn(move || {
+            run_control_loop(ctrl_sock, ctrl_state, ctrl_opts, local_video_port);
+        });
+
+        let vid_state = state.clone();
+        let vid_thread = std::thread::spawn(move || {
+            run_video_audio_loop(video_sock, vid_state, frame_tx, audio_pkt_tx);
+        });
+
+        Ok(Self {
+            state,
+            frame_rx: Some(frame_rx),
+            audio_pkt_rx: Some(audio_pkt_rx),
+            ctrl_thread: Some(ctrl_thread),
+            vid_thread: Some(vid_thread),
+            disconnected: false,
+        })
+    }
+
+    pub fn shutdown(mut self) -> Option<String> {
+        self.stop_inner();
+        self.state.take_fatal_error()
+    }
+
+    fn stop_inner(&mut self) {
+        if self.disconnected {
+            return;
+        }
+        self.disconnected = true;
+        self.state.stop();
+        self.state.send_disconnect();
+        if let Some(h) = self.ctrl_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.vid_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ViewerCoreSession {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+fn run_control_loop(
+    sock: UdpSocket,
+    state: Arc<ViewerCoreState>,
+    opts: CoreViewerOptions,
+    local_video_port: u16,
+) {
+    let req_codec = match opts.codec {
+        CodecChoice::Auto => opts.preferred_auto_codec as u8,
+        CodecChoice::H264 => 1,
+        CodecChoice::Hevc => 2,
+        CodecChoice::Av1 => 3,
+    };
+    let hello = HelloRequest {
+        req_codec,
+        req_width: opts.req_width,
+        req_height: opts.req_height,
+        req_fps: opts.fps,
+        req_bitrate_kbps: u32::from(opts.bitrate_mbps) * 1000,
+        client_video_port: local_video_port,
+        fec_percent: opts.fec_percent,
+    };
+
+    let start_epoch = Instant::now();
+    let mut last_hello = Instant::now() - Duration::from_secs(5);
+    let mut last_ping = Instant::now() - Duration::from_secs(1);
+    let mut last_feedback = Instant::now();
+    let mut last_host_activity = Instant::now();
+    let mut feedback_seq = 0u32;
+    let mut srtt_us = 10_000.0f64;
+    let mut jitter_us = 1_000.0f64;
+    let mut last_cursor_seq = 0u32;
+    let mut incoming_clip: Option<(ClipboardMeta, Vec<Option<Vec<u8>>>, usize)> = None;
+    let mut buf = [0u8; 2048];
+
+    while state.running.load(Ordering::Acquire) {
+        let connected = state.telemetry.connected.load(Ordering::Relaxed);
+        if !connected && last_hello.elapsed() >= Duration::from_millis(250) {
+            if let Ok(hello_bytes) = hello.encode_with_psk(&opts.auth_psk) {
+                let _ = sock.send(&hello_bytes);
+            }
+            last_hello = Instant::now();
+        }
+
+        let current_nonce = state.active_session().map(|s| s.nonce);
+        if let Some(nonce) = current_nonce {
+            state.keys.lock().unwrap().retransmit_if_due(&nonce, &sock);
+
+            if last_ping.elapsed() >= Duration::from_millis(250) {
+                let now_us = start_epoch.elapsed().as_micros() as u64;
+                let pkt = encode_simple_ctrl(CtrlOp::Ping, &nonce, &now_us.to_be_bytes());
+                let _ = sock.send(&pkt);
+                last_ping = Instant::now();
+            }
+
+            if last_feedback.elapsed() >= Duration::from_secs(1) {
+                feedback_seq = feedback_seq.wrapping_add(1);
+                let fb = BitrateFeedback {
+                    seq: feedback_seq,
+                    srtt_us: state.telemetry.srtt_us.load(Ordering::Relaxed),
+                    loss_permille: state.telemetry.loss_permille.load(Ordering::Relaxed) as u16,
+                    fec_recovered: (state.telemetry.fec_recovered_total.load(Ordering::Relaxed)
+                        & 0xFFFF) as u16,
+                    rx_fps_x10: state.telemetry.rx_fps_x10.load(Ordering::Relaxed) as u16,
+                    decode_us: state.telemetry.decode_us.load(Ordering::Relaxed) as u16,
+                };
+                let _ = sock.send(&fb.encode(&nonce));
+                last_feedback = Instant::now();
+            }
+
+            if last_host_activity.elapsed() > Duration::from_secs(4) {
+                state.telemetry.connected.store(false, Ordering::Relaxed);
+                state.telemetry.reconnecting.store(true, Ordering::Relaxed);
+                *state.telemetry.status_line.lock().unwrap() =
+                    "Signal lost — reconnecting...".into();
+                *state.session.lock().unwrap() = None;
+            }
+        }
+
+        let n = match sock.recv(&mut buf) {
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => continue,
+        };
+
+        let Some((op, body)) = parse_ctrl_header(&buf[..n]) else {
+            continue;
+        };
+
+        match op {
+            CtrlOp::AuthRejected => {
+                if current_nonce.is_none() {
+                    let reason = decode_auth_rejected(&buf[..n])
+                        .unwrap_or_else(|| "Host PSK authentication failed.".into());
+                    *state.fatal_error.lock().unwrap() = Some(reason.clone());
+                    *state.telemetry.status_line.lock().unwrap() = format!("Auth failed: {reason}");
+                    state.running.store(false, Ordering::Release);
+                    break;
+                }
+            }
+            CtrlOp::HelloAck => {
+                if let Some(ack) = HelloAck::decode(&buf[..n]) {
+                    let is_new = state.active_session().map(|s| s.session_id) != Some(ack.session_id);
+                    if is_new {
+                        *state.session.lock().unwrap() = Some(ActiveSession {
+                            session_id: ack.session_id,
+                            nonce: ack.nonce,
+                        });
+                        state.keys.lock().unwrap().clear();
+                        last_cursor_seq = 0;
+                    }
+                    state.telemetry.codec.store(ack.codec as u8, Ordering::Relaxed);
+                    state
+                        .telemetry
+                        .stream_w
+                        .store(u32::from(ack.width), Ordering::Relaxed);
+                    state
+                        .telemetry
+                        .stream_h
+                        .store(u32::from(ack.height), Ordering::Relaxed);
+                    state
+                        .telemetry
+                        .monitor_count
+                        .store(ack.monitor_count, Ordering::Relaxed);
+                    state
+                        .telemetry
+                        .monitor_idx
+                        .store(ack.monitor_idx, Ordering::Relaxed);
+                    *state.telemetry.encoder_name.lock().unwrap() = ack.encoder_name;
+                    state.telemetry.connected.store(true, Ordering::Relaxed);
+                    state.telemetry.reconnecting.store(false, Ordering::Relaxed);
+                    last_host_activity = Instant::now();
+                    state.send_host_policy();
+                }
+            }
+            CtrlOp::Pong => {
+                if let Some(nonce) = current_nonce {
+                    if body.len() >= 24 && body[0..16] == nonce {
+                        let sent_us = u64::from_be_bytes(body[16..24].try_into().unwrap());
+                        let now_us = start_epoch.elapsed().as_micros() as u64;
+                        let sample = now_us.saturating_sub(sent_us) as f64;
+                        let diff = (sample - srtt_us).abs();
+                        jitter_us = jitter_us * 0.75 + diff * 0.25;
+                        srtt_us = srtt_us * 0.8 + sample * 0.2;
+                        state
+                            .telemetry
+                            .srtt_us
+                            .store(srtt_us.round() as u32, Ordering::Relaxed);
+                        state
+                            .telemetry
+                            .jitter_us
+                            .store(jitter_us.round() as u32, Ordering::Relaxed);
+                        last_host_activity = Instant::now();
+                    }
+                }
+            }
+            CtrlOp::InputAck => {
+                if let Some(nonce) = current_nonce {
+                    if body.len() >= 21 && body[0..16] == nonce {
+                        let ack_seq = u32::from_be_bytes(body[16..20].try_into().unwrap());
+                        let uipi = body[20] != 0;
+                        state.keys.lock().unwrap().ack(ack_seq);
+                        state.telemetry.uipi_blocked.store(uipi, Ordering::Relaxed);
+                        last_host_activity = Instant::now();
+                    }
+                }
+            }
+            CtrlOp::CursorShape => {
+                if let Some(nonce) = current_nonce {
+                    if body.len() >= 21 && body[0..16] == nonce {
+                        let seq = u32::from_be_bytes(body[16..20].try_into().unwrap());
+                        let shape = body[20];
+                        if seq.wrapping_sub(last_cursor_seq) < i32::MAX as u32 {
+                            last_cursor_seq = seq;
+                            state.cursor_shape.store(shape, Ordering::Relaxed);
+                        }
+                        last_host_activity = Instant::now();
+                    }
+                }
+            }
+            CtrlOp::ClipboardMeta => {
+                if let Some(nonce) = current_nonce {
+                    if let Some(meta) = ClipboardMeta::decode(body, &nonce) {
+                        if (meta.total_len as usize) <= CLIPBOARD_MAX_BYTES && meta.total_len > 0 {
+                            let chunks = ((meta.total_len as usize) + CLIPBOARD_CHUNK_SIZE - 1)
+                                / CLIPBOARD_CHUNK_SIZE;
+                            incoming_clip = Some((meta, vec![None; chunks], 0));
+                        }
+                        last_host_activity = Instant::now();
+                    }
+                }
+            }
+            CtrlOp::ClipboardChunk => {
+                if let Some(nonce) = current_nonce {
+                    if body.len() > 24 && body[0..16] == nonce {
+                        let tid = u32::from_be_bytes(body[16..20].try_into().unwrap());
+                        let idx = u32::from_be_bytes(body[20..24].try_into().unwrap()) as usize;
+                        if let Some((meta, ref mut slots, ref mut filled)) = incoming_clip {
+                            if meta.transfer_id == tid
+                                && idx < slots.len()
+                                && slots[idx].is_none()
+                            {
+                                slots[idx] = Some(body[24..].to_vec());
+                                *filled += 1;
+                                if *filled == slots.len() {
+                                    let mut full = Vec::with_capacity(meta.total_len as usize);
+                                    for s in slots.iter() {
+                                        if let Some(b) = s {
+                                            full.extend_from_slice(b);
+                                        }
+                                    }
+                                    full.truncate(meta.total_len as usize);
+                                    if fnv1a_64(&full) == meta.hash64
+                                        && state.control_enabled.load(Ordering::Relaxed)
+                                    {
+                                        *state.incoming_clipboard.lock().unwrap() =
+                                            Some((meta.format, full));
+                                    }
+                                    incoming_clip = None;
+                                }
+                            }
+                        }
+                        last_host_activity = Instant::now();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn run_video_audio_loop(
+    sock: UdpSocket,
+    state: Arc<ViewerCoreState>,
+    frame_tx: mpsc::SyncSender<AssembledFrame>,
+    audio_pkt_tx: mpsc::SyncSender<Vec<u8>>,
+) {
+    let mut reassembler = FrameReassembler::new(0);
+    let mut active_session = 0u64;
+    let mut buf = [0u8; 2048];
+    let mut bytes_window = 0u64;
+    let mut frames_window = 0u32;
+    let mut drops_window = 0u64;
+    let mut win_start = Instant::now();
+    let mut last_pli = Instant::now() - Duration::from_secs(1);
+    let mut last_stale_check = Instant::now();
+    let mut last_punch = Instant::now();
+
+    while state.running.load(Ordering::Acquire) {
+        let cur_session = state.active_session();
+        if let Some(s) = cur_session {
+            if s.session_id != active_session {
+                active_session = s.session_id;
+                reassembler.reset(active_session);
+                let bind_pkt = encode_video_bind(s.session_id, &s.nonce);
+                let _ = sock.send(&bind_pkt);
+                let _ = sock.send(&bind_pkt);
+                last_punch = Instant::now();
+            } else if last_punch.elapsed() >= Duration::from_secs(3) {
+                let bind_pkt = encode_video_bind(s.session_id, &s.nonce);
+                let _ = sock.send(&bind_pkt);
+                last_punch = Instant::now();
+            }
+        } else if last_punch.elapsed() >= Duration::from_secs(2) {
+            let _ = sock.send(b"CMV2PUNCH");
+            last_punch = Instant::now();
+        }
+
+        let srtt_ms = (state.telemetry.srtt_us.load(Ordering::Relaxed) / 1000).max(8);
+        let max_wait = Duration::from_millis((srtt_ms * 3 / 2).clamp(16, 70) as u64);
+
+        match sock.recv(&mut buf) {
+            Ok(n) if active_session != 0 => {
+                if n >= AUDIO_HEADER_LEN && buf[0..4] == AUDIO_MAGIC {
+                    if state.audio_enabled.load(Ordering::Relaxed) {
+                        let _ = audio_pkt_tx.try_send(buf[..n].to_vec());
+                    }
+                    if last_stale_check.elapsed() >= max_wait {
+                        reassembler.expire_stale(max_wait);
+                        last_stale_check = Instant::now();
+                    }
+                } else {
+                    bytes_window += n as u64;
+                    let prev_dropped = reassembler.stats.frames_dropped;
+                    let ready = reassembler.push(&buf[..n], max_wait);
+                    drops_window += reassembler.stats.frames_dropped - prev_dropped;
+                    last_stale_check = Instant::now();
+
+                    for frame in ready {
+                        frames_window += 1;
+                        state
+                            .telemetry
+                            .encode_us
+                            .store(u32::from(frame.encode_us), Ordering::Relaxed);
+                        state
+                            .telemetry
+                            .fec_recovered_total
+                            .store(reassembler.stats.fec_recovered, Ordering::Relaxed);
+                        state
+                            .telemetry
+                            .stream_w
+                            .store(u32::from(frame.width), Ordering::Relaxed);
+                        state
+                            .telemetry
+                            .stream_h
+                            .store(u32::from(frame.height), Ordering::Relaxed);
+                        if frame_tx.try_send(frame).is_err() {
+                            reassembler.stats.need_idr = true;
+                            reassembler.stats.frames_dropped += 1;
+                        }
+                    }
+                }
+
+                if reassembler.stats.need_idr && last_pli.elapsed() >= Duration::from_millis(120) {
+                    if let Some(s) = cur_session {
+                        let pkt = encode_simple_ctrl(CtrlOp::PliIdr, &s.nonce, &0u32.to_be_bytes());
+                        let _ = state.ctrl_sock.send(&pkt);
+                        last_pli = Instant::now();
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                if active_session != 0 {
+                    reassembler.expire_stale(max_wait);
+                    last_stale_check = Instant::now();
+                    if reassembler.stats.need_idr
+                        && last_pli.elapsed() >= Duration::from_millis(120)
+                    {
+                        if let Some(s) = cur_session {
+                            let pkt =
+                                encode_simple_ctrl(CtrlOp::PliIdr, &s.nonce, &0u32.to_be_bytes());
+                            let _ = state.ctrl_sock.send(&pkt);
+                            last_pli = Instant::now();
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+
+        if win_start.elapsed() >= Duration::from_secs(1) {
+            let secs = win_start.elapsed().as_secs_f64().max(0.1);
+            let kbps = ((bytes_window as f64 * 8.0) / (secs * 1000.0)) as u32;
+            let fps_x10 = ((frames_window as f64 / secs) * 10.0) as u32;
+            let total_f = u64::from(frames_window) + drops_window;
+            let loss_pm = if total_f > 0 {
+                ((drops_window * 1000) / total_f).min(1000) as u32
+            } else {
+                0
+            };
+            state.telemetry.bitrate_kbps.store(kbps, Ordering::Relaxed);
+            state.telemetry.rx_fps_x10.store(fps_x10, Ordering::Relaxed);
+            state
+                .telemetry
+                .loss_permille
+                .store(loss_pm, Ordering::Relaxed);
+            bytes_window = 0;
+            frames_window = 0;
+            drops_window = 0;
+            win_start = Instant::now();
+        }
+    }
+}
+
+/// Computes exact aspect-ratio-preserving destination rect `(x, y, w, h)` inside `dst_w x dst_h`.
+pub fn aspect_fit_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (i32, i32, i32, i32) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return (0, 0, dst_w as i32, dst_h as i32);
+    }
+    let src_ratio = src_w as f64 / src_h as f64;
+    let dst_ratio = dst_w as f64 / dst_h as f64;
+    if dst_ratio > src_ratio {
+        let h = dst_h as i32;
+        let w = ((dst_h as f64 * src_ratio).round() as i32).clamp(1, dst_w as i32);
+        let x = ((dst_w as i32) - w) / 2;
+        (x, 0, w, h)
+    } else {
+        let w = dst_w as i32;
+        let h = ((dst_w as f64 / src_ratio).round() as i32).clamp(1, dst_h as i32);
+        let y = ((dst_h as i32) - h) / 2;
+        (0, y, w, h)
+    }
+}
+
+/// Maps a window pixel `(px, py)` against an aspect-fitted video rect `(vx, vy, vw, vh)`
+/// into normalized `0..=65535` remote coordinates.
+pub fn map_pixel_to_norm(
+    px: f64,
+    py: f64,
+    rect: (i32, i32, i32, i32),
+) -> Option<(u16, u16)> {
+    let (vx, vy, vw, vh) = rect;
+    if vw <= 1 || vh <= 1 {
+        return None;
+    }
+    let nx = ((px - vx as f64) / vw as f64).clamp(0.0, 1.0);
+    let ny = ((py - vy as f64) / vh as f64).clamp(0.0, 1.0);
+    Some(((nx * 65535.0).round() as u16, (ny * 65535.0).round() as u16))
+}
+
+/// Splits an Annex-B byte stream (`00 00 01` or `00 00 00 01` start codes) into raw NAL units
+/// without start-code prefixes.
+pub fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if i + 4 <= data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            starts.push((i, i + 4));
+            i += 4;
+        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push((i, i + 3));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut nals = Vec::with_capacity(starts.len());
+    for idx in 0..starts.len() {
+        let payload_start = starts[idx].1;
+        let payload_end = if idx + 1 < starts.len() {
+            starts[idx + 1].0
+        } else {
+            data.len()
+        };
+        if payload_start < payload_end {
+            nals.push(&data[payload_start..payload_end]);
+        }
+    }
+    nals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_annex_b_3byte_and_4byte_start_codes() {
+        let stream = [
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAA, // VPS
+            0x00, 0x00, 0x01, 0x42, 0x01, 0xBB, 0xCC, // SPS
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xDD, // IDR
+        ];
+        let nals = split_annex_b_nals(&stream);
+        assert_eq!(nals.len(), 3);
+        assert_eq!(nals[0], &[0x40, 0x01, 0xAA]);
+        assert_eq!(nals[1], &[0x42, 0x01, 0xBB, 0xCC]);
+        assert_eq!(nals[2], &[0x26, 0x01, 0xDD]);
+    }
+
+    #[test]
+    fn aspect_fit_and_norm_mapping_stay_centered() {
+        let r = aspect_fit_rect(1920, 1080, 1920, 1200);
+        assert_eq!(r, (0, 60, 1920, 1080));
+        assert_eq!(map_pixel_to_norm(960.0, 600.0, r), Some((32768, 32768)));
+        assert_eq!(map_pixel_to_norm(0.0, 60.0, r), Some((0, 0)));
+        assert_eq!(map_pixel_to_norm(1920.0, 1140.0, r), Some((65535, 65535)));
+    }
+}

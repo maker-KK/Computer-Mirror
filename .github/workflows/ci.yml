@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  windows:
+    name: Windows (x64 Build & Test + ARM64 Check)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests (release)
+        run: cargo test --release --locked
+      - name: Build Windows x64 Host & Viewer
+        run: cargo build --release --locked --bin mirror-host --bin mirror-viewer
+      - name: Check Windows ARM64 compilation
+        run: cargo check --release --locked --target aarch64-pc-windows-msvc --bin mirror-host --bin mirror-viewer
+
+  macos:
+    name: macOS (Host & Viewer Build, Test & Loopback)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests (release)
+        run: cargo test --release --locked
+      - name: Build macOS Host & Viewer .app bundles
+        run: sh packaging/build-host-macos.sh dist/macos
+      - name: Run VideoToolbox HEVC loopback benchmark
+        run: python3 bench/v2-benchmark.py target/release/mirror-host target/release/mirror-viewer hevc 3
+
+  ubuntu:
+    name: Ubuntu 24.04 (Host & Viewer Build, Test & Loopback)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux native media, X11, Wayland/PipeWire, PulseAudio, and SDL2 dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libavcodec-dev libavutil-dev libswscale-dev \
+            libx11-dev libxext-dev libxtst-dev libxrandr-dev libxfixes-dev \
+            libpulse-dev libsdl2-dev libpipewire-0.3-dev libdbus-1-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests (release)
+        run: cargo test --release --locked
+      - name: Build Ubuntu Host & Viewer package
+        run: sh packaging/build-ubuntu.sh dist/ubuntu
+      - name: Run H.264 & HEVC loopback benchmarks
+        run: |
+          python3 bench/v2-benchmark.py target/release/mirror-host target/release/mirror-viewer h264 3
+          python3 bench/v2-benchmark.py target/release/mirror-host target/release/mirror-viewer hevc 3

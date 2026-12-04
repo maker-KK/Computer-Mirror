@@ -1,0 +1,53 @@
+//! Computer Mirror v2.0 — Ultra-low-latency native remote desktop engine.
+//!
+//! Full 4-platform cross-compatibility (Host & Viewer):
+//! - Windows x64 & Windows ARM64 (DXGI + D3D11 + Media Foundation + WASAPI + Win32)
+//! - macOS Apple Silicon & Intel (ScreenCaptureKit + VideoToolbox + AudioToolbox + AppKit)
+//! - Ubuntu / Linux x64 & ARM64 (X11/Wayland Portal+PipeWire + libavcodec HW + PulseAudio + SDL2)
+//!
+//! Licensed under either of Apache License, Version 2.0 or MIT license at your option.
+
+pub mod audio;
+pub mod auth;
+pub mod config;
+pub mod fec;
+pub mod fec_transport;
+pub mod file_transfer;
+pub mod protocol;
+pub mod viewer_core;
+
+// Native v2 macOS Host & Viewer (ScreenCaptureKit + VideoToolbox + AudioToolbox + AppKit).
+#[cfg(target_os = "macos")]
+pub mod mac_host_v2;
+#[cfg(target_os = "macos")]
+pub mod mac_viewer;
+
+// Native v2 Ubuntu/Linux Host & Viewer (X11/Wayland + libavcodec HW + PulseAudio + SDL2).
+#[cfg(target_os = "linux")]
+pub mod linux_host;
+#[cfg(target_os = "linux")]
+pub mod linux_viewer;
+
+// Native v2 Windows Host & Viewer (DXGI + D3D11 + Media Foundation + WASAPI + Win32).
+#[cfg(windows)]
+pub mod win_audio;
+#[cfg(windows)]
+pub mod win_capture;
+#[cfg(windows)]
+pub mod win_clipboard;
+#[cfg(windows)]
+pub mod win_d3d;
+#[cfg(windows)]
+pub mod win_decoder;
+#[cfg(windows)]
+pub mod win_encoder;
+#[cfg(windows)]
+pub mod win_file_ui;
+#[cfg(windows)]
+pub mod win_host_ui;
+#[cfg(windows)]
+pub mod win_input;
+#[cfg(windows)]
+pub mod win_service;
+#[cfg(windows)]
+pub mod win_viewer;

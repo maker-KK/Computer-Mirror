@@ -1,0 +1,6 @@
+/target/
+/dist/
+computer-mirror.toml
+*.log
+*.bundle
+.DS_Store

@@ -1,0 +1,132 @@
+# Computer Mirror v2.0
+
+[English](README.md) | **한국어**
+
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](#라이선스)
+[![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
+[![Platforms](https://img.shields.io/badge/platforms-Win%20x64%20%7C%20Win%20ARM64%20%7C%20macOS%20%7C%20Ubuntu-informational.svg)](#4x4-전-플랫폼-호환-매트릭스)
+
+**순수 Rust 기반 초저지연 네이티브 원격 데스크톱 — Windows x64, Windows ARM64, macOS(Apple Silicon & Intel), Ubuntu Linux(x64 & ARM64, Wayland & X11) 간 4×4 전 조합(16가지 경우의 수) 완벽 호환!**
+
+`ffmpeg`/`mpv` 외부 프로세스 실행이나 가상 오디오/디스플레이 드라이버 없이 각 OS의 네이티브 GPU·미디어 파이프라인(**Windows DXGI+D3D11+Media Foundation**, **macOS ScreenCaptureKit+VideoToolbox+AudioToolbox+IOSurface**, **Ubuntu X11/Wayland Portal+PipeWire+인프로세스 `libavcodec` NVENC/VA-API+PulseAudio+SDL2**)을 직접 구동합니다.
+
+---
+
+## 4×4 전 플랫폼 호환 매트릭스
+
+4개 플랫폼 모두 완전히 동일한 바이너리 프로토콜(`CMV2` 영상 + RS FEC, `CMA2` 48 kHz 오디오 + XOR FEC, `CMC2` 제어 + HMAC-SHA256 PSK, `CMF2` 인증 TCP 파일 전송)을 사용하므로 **어떤 OS에서든 어떤 OS로 자유롭게 연결**할 수 있습니다.
+
+| 뷰어 \ 호스트 | **Windows x64** | **Windows ARM64** | **macOS (Apple Silicon / Intel)** | **Ubuntu (x64 / ARM64)** |
+| --- | :---: | :---: | :---: | :---: |
+| **Windows x64** (`ComputerMirror.exe`) | ✅ 지원 | ✅ 지원 | ✅ 지원 | ✅ 지원 |
+| **Windows ARM64** (`ComputerMirror.exe`) | ✅ 지원 | ✅ 지원 | ✅ 지원 | ✅ 지원 |
+| **macOS** (`Computer Mirror Viewer.app`) | ✅ 지원 | ✅ 지원 | ✅ 지원 | ✅ 지원 |
+| **Ubuntu** (`ComputerMirror`) | ✅ 지원 | ✅ 지원 | ✅ 지원 | ✅ 지원 |
+
+### 플랫폼별 네이티브 파이프라인
+
+| 플랫폼 | 호스트 엔진 (`mirror-host`) | 뷰어 엔진 (`mirror-viewer`) |
+| --- | --- | --- |
+| **Windows x64 & ARM64** | `DXGI` Desktop Duplication → `D3D11VideoProcessor` → HW MFT(`NVENC`/`VCN`/`QSV`), `WASAPI` 루프백, `SendInput`, `SYSTEM` 서비스(`Winlogon` 잠금화면 로그인·UAC·프라이버시 블랙스크린) | `D3D11VA` Zero-Copy 디코드 → `FLIP_DISCARD`(`ALLOW_TEARING`), `WASAPI`, Win32 GUI 런처(`+ 추가`/`편집`/`삭제`), 양방향 파일 매니저 & 드래그앤드랍 |
+| **macOS (Apple Silicon & Intel, 13+)** | `ScreenCaptureKit`(`IOSurface`) → `VideoToolbox` HW HEVC/H.264, `SCK` 시스템 오디오, `CGEvent` + `NSPasteboard`, 메뉴 바 앱 | `VideoToolbox` HW 디코드 → Zero-Copy `IOSurface` `CALayer`, `AudioToolbox` `AudioQueue`, 네이티브 AppKit 창 & 호스트 선택기, Finder 드래그앤드랍 & 파일 송수신 |
+| **Ubuntu Linux (x64 & ARM64)** | Wayland(`xdg-desktop-portal` RemoteDesktop + PipeWire) & X11(`XShm` + `XRandR` + `XTest`), 인프로세스 `libavcodec`(`NVENC` → `VA-API` → `V4L2-M2M` → `libx264`/`libx265`), PulseAudio/PipeWire-Pulse `@DEFAULT_MONITOR@` | `libavcodec`(`VA-API` / 초저지연 멀티스레드) → `SDL2` GPU 창(Wayland/X11 네이티브), PulseAudio/PipeWire-Pulse 재생, `zenity`/CLI 런처, 드래그앤드랍 & `Ctrl+Shift+T` 업로드 |
+
+---
+
+## 실측 루프백 벤치마크
+
+`bench/v2-benchmark.py` 실측 결과 (실제 인코딩 → UDP + GF(256) RS FEC → 디코딩):
+
+| 플랫폼 | 코덱 | 인코더 | 디코더 | 실측 FPS | 인코딩 | 디코딩 | RTT |
+| --- | :---: | --- | --- | :---: | :---: | :---: | :---: |
+| **Windows ARM64** (RTX N1X) | HEVC 1080p | `NVIDIA HEVC Encoder MFT` | `HEVCVideoExtension (D3D11VA)` | **59.6 fps** | 10.6 ms | **0.35 ms** | 0.49 ms |
+| **macOS Apple Silicon** (M4) | HEVC 1200p | `Apple VideoToolbox HEVC (HW)` | `Apple VideoToolbox HEVC (HW)` | **59.5 fps** | **6.31 ms** | **2.72 ms** | 0.53 ms |
+| **Ubuntu 24.04** (ARM64 + NVENC) | HEVC 720p | `Linux hevc_nvenc` | `libavcodec HEVC (SW)` | **59.5 fps** | **4.67 ms** | 4.34 ms | 0.59 ms |
+| **Ubuntu 24.04** (ARM64 + NVENC) | H.264 720p | `Linux h264_nvenc` | `libavcodec H.264 (SW)` | **59.5 fps** | **4.68 ms** | 5.70 ms | 0.60 ms |
+
+---
+
+## 빠른 시작 및 소스 빌드
+
+### 1. Windows (x64 & ARM64)
+
+```powershell
+# 호스트(ComputerMirrorHost.exe) + 뷰어(ComputerMirror.exe) 패키지 빌드
+powershell -ExecutionPolicy Bypass -File packaging/build-windows.ps1 -Arch native -Zip
+# 특정 아키텍처 지정: -Arch x64 또는 -Arch arm64
+powershell -ExecutionPolicy Bypass -File packaging/build-windows.ps1 -Arch x64 -Zip
+```
+
+- **호스트 (트레이 모드):** `ComputerMirrorHost.exe` 실행 (긴급 프라이버시 커튼 해제: `Ctrl+Alt+Shift+P`).
+- **호스트 (`SYSTEM` 서비스 권장 — 잠금 화면 로그인 & UAC 지원):** 관리자 PowerShell에서 실행:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File packaging/install-windows-service.ps1
+  ```
+- **뷰어:** `ComputerMirror.exe` 실행 후 **`+ 호스트 추가`**로 Windows / macOS / Ubuntu 호스트 IP를 등록해 바로 연결합니다.
+
+### 2. macOS (Apple Silicon & Intel, macOS 13.0+)
+
+```sh
+# ~/Applications 에 호스트("Computer Mirror.app") + 뷰어("Computer Mirror Viewer.app") 동시 빌드
+sh packaging/build-host-macos.sh
+# 하드웨어 인코더 및 권한 점검:
+"$HOME/Applications/Computer Mirror.app/Contents/MacOS/ComputerMirrorHost" --probe-hw
+```
+
+- **호스트:** `~/Applications/Computer Mirror.app` 실행 후 *시스템 설정 → 개인정보 보호 및 보안*에서 **화면 기록**과 **손쉬운 사용** 권한을 허용합니다.
+- **뷰어:** `~/Applications/Computer Mirror Viewer.app`을 실행해 호스트를 선택(또는 `+ Add Host`)하고 연결합니다. Finder에서 파일을 뷰어 창으로 끌어다 놓으면 즉시 원격 PC로 전송됩니다.
+
+### 3. Ubuntu Linux (22.04 / 24.04, x64 & ARM64, Wayland & X11)
+
+```sh
+# 필수 네이티브 라이브러리 설치
+sudo apt-get update && sudo apt-get install -y \
+  build-essential pkg-config \
+  libavcodec-dev libavutil-dev libswscale-dev \
+  libx11-dev libxext-dev libxtst-dev libxrandr-dev libxfixes-dev \
+  libpulse-dev libsdl2-dev libpipewire-0.3-dev libdbus-1-dev zenity
+
+# 호스트(ComputerMirrorHost) + 뷰어(ComputerMirror) 빌드
+sh packaging/build-ubuntu.sh
+
+# 호스트 실행 (Wayland 세션은 Portal+PipeWire 자동 사용, X11은 XShm+XTest 자동 사용)
+./dist/Computer-Mirror-Ubuntu-*/ComputerMirrorHost
+
+# 뷰어 실행 (GTK zenity 런처 또는 --host <IP>)
+./dist/Computer-Mirror-Ubuntu-*/ComputerMirror
+```
+
+---
+
+## 단축키
+
+| 단축키 | 기능 |
+| --- | --- |
+| `F8` | 조작 모드 / 보기 전용 전환 |
+| `F9` *(Windows)* | 적정 창 맞춤 (검은 여백 0) |
+| `F10` / `Ctrl+Shift+B` *(Windows)* | 상단 바 숨기기 / 보이기 |
+| `F11` / `Ctrl+Alt+F` | 전체 화면 전환 |
+| `Ctrl+,` *(Windows)* | 환경설정 모달 |
+| `Ctrl+Shift+T` | 양방향 파일 전송 (Windows 파일 매니저 / macOS·Ubuntu 업로드 선택기, 3개 OS 모두 드래그앤드랍 지원) |
+| `Ctrl+Shift+A` | 원격 오디오 켜기 / 음소거 |
+| `Ctrl+Shift+O` | 실시간 성능·지연 HUD (`Enc / Net / Dec / E2E ms`, `FPS`, `FEC`) |
+| `Ctrl+Shift+M` | 원격 다중 모니터 전환 |
+| `Alt+=` / `Alt+-` / `Alt+0` *(Windows)* | 최대 400% 확대 / 축소 / 초기화 (`Alt+좌클릭 드래그` 패닝) |
+| `Ctrl+Alt+Shift+P` *(Windows 호스트)* | Windows 프라이버시 블랙 스크린 긴급 해제 |
+
+---
+
+## 보안 모델
+
+- **안전한 기본 네트워크 경계:** `allowed_peers = []` 기본 상태에서는 루프백, 사설 LAN(RFC 1918), 링크로컬, Tailscale/CGNAT(`100.64.0.0/10`) 대역만 허용하며 **공인 WAN IP는 차단**합니다.
+- **HMAC-SHA256 PSK 인증 (`auth_psk`):** 호스트와 뷰어에 동일한 비밀번호를 설정하면 270초 fail-closed 리플레이 캐시 + ±120초 타임스탬프 + 128-bit 솔트로 핸드셰이크를 보호합니다.
+- **다중 사용자 환경 주의:** CLI `--psk` 인자는 로컬 프로세스 목록에 보일 수 있으므로 `COMPUTER_MIRROR_PSK` 환경변수 또는 권한이 제한된 `computer-mirror.toml` 사용을 권장합니다. 외부 망에서는 반드시 **Tailscale / WireGuard VPN** 위에서 사용하세요. 자세한 내용은 [SECURITY.md](SECURITY.md)를 참고하세요.
+
+---
+
+## 라이선스
+
+Computer Mirror는 다음 두 라이선스 중 원하는 라이선스를 선택해 사용할 수 있는 **듀얼 라이선스(`MIT OR Apache-2.0`)**로 배포됩니다:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))

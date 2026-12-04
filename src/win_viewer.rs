@@ -1,0 +1,3538 @@
+//! Native Win32 + Direct3D 11 Flip-Discard (`ALLOW_TEARING`) Zero-Copy Viewer.
+//!
+//! - Zero `mpv.exe`, zero Lua, zero stdout/stdin text pipes!
+//! - Direct `ID3D11VideoProcessorBlt` from D3D11VA Hardware Decoder Texture2DArray slice
+//!   straight to SwapChain backbuffer -> `Present(0, DXGI_PRESENT_ALLOW_TEARING)`.
+//! - Sub-millisecond non-blocking binary Mouse & physical-ScanCode Keyboard input (with
+//!   local IME bypassed in control mode so remote Windows Korean IME composes live!).
+//! - Dedicated Video & Control UDP sockets + RS FEC + instant PLI + auto-reconnect.
+//! - Live translucent Moonlight-style telemetry HUD (`Ctrl+Shift+O`).
+
+use crate::config::{AppConfig, CodecChoice};
+use crate::fec_transport::{AssembledFrame, FrameReassembler};
+use crate::protocol::*;
+use crate::win_audio::{run_wasapi_player, ViewerAudioTelemetry};
+use crate::win_clipboard::{spawn_clipboard_watcher, write_clipboard, ClipboardPayload};
+use crate::win_d3d::{win_err, D3dContext, GpuVideoProcessor, HighResTimer, MfGuard};
+use crate::win_decoder::HwDecoder;
+use crate::win_file_ui::{enable_drag_drop, extract_dropped_paths, FileTransferController};
+use crate::win_input::CURSOR_IDS;
+use socket2::SockRef;
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::Interface;
+use windows::Win32::Foundation::{HWND as WinHWND, RECT as WinRECT};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::*;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::HDROP;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const WM_APP_CURSOR: u32 = WM_APP + 1;
+const WM_APP_HUD: u32 = WM_APP + 2;
+const WM_APP_TITLE: u32 = WM_APP + 3;
+const WM_APP_AUTO_FIT: u32 = WM_APP + 4;
+const WM_APP_BAR_REFRESH: u32 = WM_APP + 5;
+
+const BAR_BASE_HEIGHT_PX: i32 = 34;
+
+// Toolbar button IDs (0 = none)
+const BTN_SMART_FIT: u8 = 1;
+const BTN_SIZE_MENU: u8 = 2;
+const BTN_TRIM_BARS: u8 = 3;
+const BTN_HUD: u8 = 4;
+const BTN_MONITOR: u8 = 5;
+const BTN_FULLSCREEN: u8 = 6;
+const BTN_CONTROL: u8 = 7;
+const BTN_SETTINGS: u8 = 8;
+const BTN_AUDIO: u8 = 9;
+const BTN_FILES: u8 = 10;
+
+// Popup size menu command IDs
+const CMD_FIT_SMART: u32 = 1001;
+const CMD_FIT_MAX: u32 = 1002;
+const CMD_FIT_ONE_TO_ONE: u32 = 1003;
+const CMD_FIT_COMPACT: u32 = 1004;
+const CMD_FIT_TRIM: u32 = 1005;
+const CMD_TOGGLE_BAR: u32 = 1006;
+const CMD_OPEN_SETTINGS: u32 = 1007;
+const CMD_OPEN_FILES: u32 = 1008;
+
+// Settings modal control IDs
+const DLG_CHK_PRIVACY: i32 = 3001;
+const DLG_CHK_LOCK: i32 = 3002;
+const DLG_CHK_AUDIO: i32 = 3006;
+const DLG_CHK_TOOLBAR: i32 = 3003;
+const DLG_CHK_HUD: i32 = 3004;
+const DLG_CHK_TEARING: i32 = 3005;
+const DLG_BTN_SAVE: i32 = 3010;
+const DLG_BTN_CANCEL: i32 = 3011;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowSizePreset {
+    /// Comfortable ~90% work-area fit (or pixel-perfect 1:1 when smaller), exact aspect ratio, 0 black bars.
+    SmartFit,
+    /// Maximum exact-aspect-ratio fit inside monitor work area (excluding taskbar, frame & top bar).
+    MaxFit,
+    /// Exact 1:1 remote pixel size + frame + top bar (aspect-clamped if larger than work area).
+    OneToOne,
+    /// Compact ~65% work-area fit for side-by-side multitasking.
+    Compact,
+    /// Keeps the current window area roughly the same while trimming black letterbox/pillarbox bars.
+    TrimCurrent,
+}
+
+#[derive(Debug, Clone)]
+pub struct ViewerLaunchOptions {
+    pub host_name: String,
+    pub host_ip: Ipv4Addr,
+    pub lan_ip: Option<Ipv4Addr>,
+    pub video_port: u16,
+    pub codec: CodecChoice,
+    pub fps: u16,
+    pub bitrate_mbps: u16,
+    pub fec_percent: u8,
+    pub match_viewer_resolution: bool,
+    pub allow_tearing: bool,
+    pub show_hud: bool,
+    pub show_toolbar: bool,
+    pub privacy_curtain: bool,
+    pub lock_on_disconnect: bool,
+    pub audio_enabled: bool,
+    pub auth_psk: String,
+    pub cfg_path: Option<PathBuf>,
+    pub headless_bench_secs: Option<u64>,
+}
+
+#[derive(Default)]
+struct SharedTelemetry {
+    connected: AtomicBool,
+    reconnecting: AtomicBool,
+    uipi_blocked: AtomicBool,
+    codec: AtomicU8,
+    stream_w: AtomicU32,
+    stream_h: AtomicU32,
+    rx_fps_x10: AtomicU32,
+    encode_us: AtomicU32,
+    decode_us: AtomicU32,
+    render_us: AtomicU32,
+    srtt_us: AtomicU32,
+    jitter_us: AtomicU32,
+    bitrate_kbps: AtomicU32,
+    loss_permille: AtomicU32,
+    fec_recovered_total: AtomicU64,
+    frames_rendered: AtomicU64,
+    monitor_idx: AtomicU8,
+    monitor_count: AtomicU8,
+    encoder_name: Mutex<String>,
+    decoder_name: Mutex<String>,
+    status_line: Mutex<String>,
+}
+
+struct SessionState {
+    nonce: [u8; 16],
+    session_id: u64,
+}
+
+/// Non-blocking sliding-window keyboard sender (never stalls UI or mouse!).
+struct KeyWindow {
+    seq: u32,
+    pending: VecDeque<(u32, KeyEvent)>,
+    last_tx: Instant,
+}
+
+impl KeyWindow {
+    fn new() -> Self {
+        Self {
+            seq: 0,
+            pending: VecDeque::with_capacity(32),
+            last_tx: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, ev: KeyEvent, nonce: &[u8; 16], sock: &UdpSocket) {
+        self.seq = self.seq.wrapping_add(1);
+        if self.seq == 0 {
+            self.seq = 1;
+        }
+        if self.pending.len() >= 32 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((self.seq, ev));
+        self.flush(nonce, sock);
+    }
+
+    fn ack(&mut self, ack_seq: u32) {
+        while let Some(&(s, _)) = self.pending.front() {
+            let diff = ack_seq.wrapping_sub(s);
+            if diff < i32::MAX as u32 {
+                self.pending.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    fn retransmit_if_due(&mut self, nonce: &[u8; 16], sock: &UdpSocket) {
+        if !self.pending.is_empty() && self.last_tx.elapsed() >= Duration::from_millis(20) {
+            self.flush(nonce, sock);
+        }
+    }
+
+    fn flush(&mut self, nonce: &[u8; 16], sock: &UdpSocket) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let end_seq = self.pending.back().unwrap().0;
+        let events: Vec<KeyEvent> = self.pending.iter().map(|&(_, e)| e).collect();
+        let pkt = encode_key_batch(nonce, end_seq, &events);
+        let _ = sock.send(&pkt);
+        self.last_tx = Instant::now();
+    }
+}
+
+struct VideoViewRect {
+    left: AtomicI32,
+    top: AtomicI32,
+    right: AtomicI32,
+    bottom: AtomicI32,
+    zoom_pct: AtomicU32, // 100 = 1.0x, up to 400 = 4.0x
+    pan_x_milli: AtomicI32, // -500..500 (fraction of video width)
+    pan_y_milli: AtomicI32,
+}
+
+impl Default for VideoViewRect {
+    fn default() -> Self {
+        Self {
+            left: AtomicI32::new(0),
+            top: AtomicI32::new(0),
+            right: AtomicI32::new(1),
+            bottom: AtomicI32::new(1),
+            zoom_pct: AtomicU32::new(100),
+            pan_x_milli: AtomicI32::new(0),
+            pan_y_milli: AtomicI32::new(0),
+        }
+    }
+}
+
+struct ViewerShared {
+    running: Arc<AtomicBool>,
+    control_enabled: AtomicBool,
+    hud_visible: AtomicBool,
+    toolbar_visible: AtomicBool,
+    privacy_curtain: AtomicBool,
+    lock_on_disconnect: AtomicBool,
+    audio_enabled: Arc<AtomicBool>,
+    audio_session_id: Arc<AtomicU64>,
+    audio_net_jitter_us: Arc<AtomicU32>,
+    audio_telemetry: Arc<ViewerAudioTelemetry>,
+    allow_tearing: AtomicBool,
+    auto_fitted: AtomicBool,
+    cursor_shape: AtomicU8,
+    win_w: AtomicU32,
+    win_h: AtomicU32,
+    resize_needed: AtomicBool,
+    is_fullscreen: AtomicBool,
+    mouse_seq: AtomicU32,
+    mouse_buttons: AtomicU8,
+    ctrl_sock: UdpSocket,
+    session: Mutex<Option<SessionState>>,
+    keys: Mutex<KeyWindow>,
+    view: VideoViewRect,
+    telemetry: SharedTelemetry,
+    host_name: String,
+    hwnd_raw: AtomicU64,
+    bar_hwnd_raw: AtomicU64,
+    video_hwnd_raw: AtomicU64,
+    hud_hwnd_raw: AtomicU64,
+    bar_hover_id: AtomicU8,
+    bar_tracking: AtomicBool,
+    fullscreen_saved_style: AtomicU32,
+    fullscreen_saved_rect: Mutex<RECT>,
+    alt_pan_dragging: AtomicBool,
+    alt_pan_last: Mutex<(i32, i32)>,
+    settings_open: AtomicBool,
+    suppressed_keyups: Mutex<[bool; 256]>,
+    file_ui: Arc<FileTransferController>,
+    cfg_path: Option<PathBuf>,
+    fatal_error: Mutex<Option<String>>,
+}
+
+impl ViewerShared {
+    fn send_mouse_packet(&self, mut pkt: MousePacket) {
+        if !self.control_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let nonce = {
+            let guard = self.session.lock().unwrap();
+            let Some(ref s) = *guard else {
+                return;
+            };
+            s.nonce
+        };
+        let seq = self.mouse_seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        pkt.seq = seq;
+        let mut wire = [0u8; MousePacket::WIRE_LEN];
+        pkt.encode_into(&nonce, &mut wire);
+        let _ = self.ctrl_sock.send(&wire);
+        // Redundant immediate copy on button/wheel edge for near-zero loss with 0ms blocking!
+        if (pkt.flags & MOUSE_FLAG_EDGE) != 0 {
+            let _ = self.ctrl_sock.send(&wire);
+        }
+    }
+
+    fn send_key(&self, ev: KeyEvent) {
+        if !self.control_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let nonce = {
+            let guard = self.session.lock().unwrap();
+            let Some(ref s) = *guard else {
+                return;
+            };
+            s.nonce
+        };
+        let mut keys = self.keys.lock().unwrap();
+        keys.push(ev, &nonce, &self.ctrl_sock);
+    }
+
+    fn release_all_remote(&self) {
+        self.mouse_buttons.store(0, Ordering::Relaxed);
+        let nonce = {
+            let guard = self.session.lock().unwrap();
+            let Some(ref s) = *guard else {
+                return;
+            };
+            s.nonce
+        };
+        self.keys.lock().unwrap().clear();
+        let pkt = encode_simple_ctrl(CtrlOp::ReleaseAll, &nonce, &[]);
+        let _ = self.ctrl_sock.send(&pkt);
+    }
+
+    fn cycle_monitor(&self) {
+        let count = self.telemetry.monitor_count.load(Ordering::Relaxed).max(1);
+        if count <= 1 {
+            return;
+        }
+        let cur = self.telemetry.monitor_idx.load(Ordering::Relaxed);
+        let next = (cur + 1) % count;
+        let nonce = {
+            let guard = self.session.lock().unwrap();
+            let Some(ref s) = *guard else {
+                return;
+            };
+            s.nonce
+        };
+        let pkt = encode_simple_ctrl(CtrlOp::SwitchMonitor, &nonce, &[next]);
+        let _ = self.ctrl_sock.send(&pkt);
+    }
+
+    fn send_host_policy(&self) {
+        let nonce = {
+            let guard = self.session.lock().unwrap();
+            let Some(ref s) = *guard else {
+                return;
+            };
+            s.nonce
+        };
+        let mut flags = 0u8;
+        if self.privacy_curtain.load(Ordering::Relaxed) {
+            flags |= HOST_POLICY_PRIVACY_CURTAIN;
+        }
+        if self.lock_on_disconnect.load(Ordering::Relaxed) {
+            flags |= HOST_POLICY_LOCK_ON_DISCONNECT;
+        }
+        if self.audio_enabled.load(Ordering::Relaxed) {
+            flags |= HOST_POLICY_AUDIO_ENABLED;
+        }
+        let pkt = encode_simple_ctrl(CtrlOp::HostPolicy, &nonce, &[flags]);
+        let _ = self.ctrl_sock.send(&pkt);
+        let _ = self.ctrl_sock.send(&pkt);
+    }
+
+    fn map_client_to_norm(&self, cx: i32, cy: i32, allow_outside: bool) -> Option<(u16, u16)> {
+        let l = self.view.left.load(Ordering::Relaxed);
+        let t = self.view.top.load(Ordering::Relaxed);
+        let r = self.view.right.load(Ordering::Relaxed);
+        let b = self.view.bottom.load(Ordering::Relaxed);
+        let w = (r - l).max(1);
+        let h = (b - t).max(1);
+        let outside = cx < l || cx >= r || cy < t || cy >= b;
+        if outside && !allow_outside {
+            return None;
+        }
+        let rel_x = ((cx - l) as f64 / (w - 1).max(1) as f64).clamp(0.0, 1.0);
+        let rel_y = ((cy - t) as f64 / (h - 1).max(1) as f64).clamp(0.0, 1.0);
+
+        // Apply inverse zoom/pan mapping so clicking while zoomed lands on exact remote pixel!
+        let zoom = (self.view.zoom_pct.load(Ordering::Relaxed).max(100) as f64) / 100.0;
+        let vis = 1.0 / zoom;
+        let pan_x = self.view.pan_x_milli.load(Ordering::Relaxed) as f64 / 1000.0;
+        let pan_y = self.view.pan_y_milli.load(Ordering::Relaxed) as f64 / 1000.0;
+        let max_off = (1.0 - vis) * 0.5;
+        let center_x = (0.5 + pan_x.clamp(-max_off, max_off)).clamp(vis * 0.5, 1.0 - vis * 0.5);
+        let center_y = (0.5 + pan_y.clamp(-max_off, max_off)).clamp(vis * 0.5, 1.0 - vis * 0.5);
+        let src_x = ((center_x - vis * 0.5) + rel_x * vis).clamp(0.0, 1.0);
+        let src_y = ((center_y - vis * 0.5) + rel_y * vis).clamp(0.0, 1.0);
+
+        Some((
+            (src_x * 65535.0).round() as u16,
+            (src_y * 65535.0).round() as u16,
+        ))
+    }
+
+    fn hud_text(&self) -> String {
+        let fps = self.telemetry.rx_fps_x10.load(Ordering::Relaxed) as f64 / 10.0;
+        let w = self.telemetry.stream_w.load(Ordering::Relaxed);
+        let h = self.telemetry.stream_h.load(Ordering::Relaxed);
+        let enc_ms = self.telemetry.encode_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let dec_ms = self.telemetry.decode_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let rnd_ms = self.telemetry.render_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let rtt_ms = self.telemetry.srtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let e2e_ms = enc_ms + (rtt_ms * 0.5) + dec_ms + rnd_ms;
+        let mbps = self.telemetry.bitrate_kbps.load(Ordering::Relaxed) as f64 / 1000.0;
+        let loss = self.telemetry.loss_permille.load(Ordering::Relaxed) as f64 / 10.0;
+        let fec = self.telemetry.fec_recovered_total.load(Ordering::Relaxed);
+        let codec = VideoCodec::from_u8(self.telemetry.codec.load(Ordering::Relaxed))
+            .map(VideoCodec::name)
+            .unwrap_or("...");
+        let ctrl = if self.control_enabled.load(Ordering::Relaxed) {
+            "조작 중"
+        } else {
+            "보기 전용"
+        };
+        let uipi = if self.telemetry.uipi_blocked.load(Ordering::Relaxed) {
+            "  [⚠ 관리자 창 입력 차단 - 호스트 관리자 실행 필요]"
+        } else {
+            ""
+        };
+        let enc_name = self.telemetry.encoder_name.lock().unwrap().clone();
+        let dec_name = self.telemetry.decoder_name.lock().unwrap().clone();
+        if !self.telemetry.connected.load(Ordering::Relaxed) {
+            let st = self.telemetry.status_line.lock().unwrap().clone();
+            let base = format!("Computer Mirror v2  |  {}  |  {}", self.host_name, st);
+            if let Some(banner) = self.file_ui.active_banner() {
+                return if self.hud_visible.load(Ordering::Relaxed) {
+                    format!("{base}\n{banner}")
+                } else {
+                    banner
+                };
+            }
+            return base;
+        }
+        let audio_info = if !self.audio_enabled.load(Ordering::Relaxed) {
+            "Audio 음소거".to_string()
+        } else if self.audio_telemetry.active.load(Ordering::Relaxed) {
+            let ac = AudioCodec::from_u8(self.audio_telemetry.codec.load(Ordering::Relaxed))
+                .map(AudioCodec::name)
+                .unwrap_or("PCM16");
+            let buf = self.audio_telemetry.buf_ms.load(Ordering::Relaxed);
+            let afec = self.audio_telemetry.fec_recovered.load(Ordering::Relaxed);
+            if afec > 0 {
+                format!("Audio {ac} {buf}ms (FEC {afec})")
+            } else {
+                format!("Audio {ac} {buf}ms")
+            }
+        } else {
+            "Audio 대기".to_string()
+        };
+        let base = format!(
+            "{} ({}x{} {:.1}fps)  {}  {:.1}Mbps  |  Enc {:.1}ms + Net {:.1}ms + Dec/Rnd {:.1}ms ≈ E2E {:.1}ms  |  Loss {:.1}%  FEC {}  |  {}  |  {}{}",
+            self.host_name,
+            w,
+            h,
+            fps,
+            codec,
+            mbps,
+            enc_ms,
+            rtt_ms * 0.5,
+            dec_ms + rnd_ms,
+            e2e_ms,
+            loss,
+            fec,
+            audio_info,
+            ctrl,
+            uipi
+        ) + &format!("\nHW: {} -> {}   |   F9 적정맞춤 · F10 상단바 · F8 조작 · F11 전체화면 · Ctrl+Shift+T 파일 · Ctrl+Shift+A 소리 · Ctrl+, 설정", enc_name, dec_name);
+        if let Some(banner) = self.file_ui.active_banner() {
+            if self.hud_visible.load(Ordering::Relaxed) {
+                format!("{base}\n{banner}")
+            } else {
+                banner
+            }
+        } else {
+            base
+        }
+    }
+}
+
+/// Probes whether a v2 host is reachable and measures its RTT in milliseconds.
+pub fn probe_host_rtt(ip: Ipv4Addr, video_port: u16, timeout: Duration) -> Option<u32> {
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    sock.set_read_timeout(Some(timeout)).ok()?;
+    let ctrl_port = video_port.saturating_add(1);
+    let mut pkt = Vec::with_capacity(13);
+    pkt.extend_from_slice(&CTRL_MAGIC);
+    pkt.push(CtrlOp::ProbeReq as u8);
+    let t0 = Instant::now();
+    pkt.extend_from_slice(&(t0.elapsed().as_micros() as u64).to_be_bytes());
+    sock.send_to(&pkt, (ip, ctrl_port)).ok()?;
+    let mut buf = [0u8; 64];
+    let (n, _) = sock.recv_from(&mut buf).ok()?;
+    if n >= 5 && buf[0..4] == CTRL_MAGIC && buf[4] == CtrlOp::ProbeAck as u8 {
+        return Some(t0.elapsed().as_millis() as u32);
+    }
+    None
+}
+
+/// Picks LAN IP if immediately reachable (<15ms), else falls back to Tailscale IP.
+fn pick_best_host_ip(opts: &ViewerLaunchOptions) -> Ipv4Addr {
+    if let Some(lan) = opts.lan_ip {
+        if probe_host_rtt(lan, opts.video_port, Duration::from_millis(80)).is_some() {
+            return lan;
+        }
+    }
+    opts.host_ip
+}
+
+pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<()> {
+    let _timer = HighResTimer::enable();
+    // Main UI thread MUST initialize COM as STA so Shell dialogs (`IFileOpenDialog`, `ShellExecuteW`)
+    // work reliably; `decode_and_render_loop` initializes its own MTA thread via `MfGuard::init()`.
+    let _mf = MfGuard::init_sta()?;
+
+    // Select LAN direct if reachable, else Tailscale IP.
+    let target_ip = pick_best_host_ip(&opts);
+    let ctrl_port = opts.video_port.saturating_add(1);
+
+    // Dual UDP sockets: dedicated Video socket (4MB recv buf) + dedicated Control socket (1MB buf).
+    let video_sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let _ = SockRef::from(&video_sock).set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = SockRef::from(&video_sock).set_send_buffer_size(512 * 1024);
+    video_sock.connect((target_ip, opts.video_port))?;
+    let _ = video_sock.send(b"CMV2PUNCH");
+    video_sock.set_read_timeout(Some(Duration::from_millis(8)))?;
+    let local_video_port = video_sock.local_addr()?.port();
+
+    let ctrl_sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let _ = SockRef::from(&ctrl_sock).set_recv_buffer_size(1024 * 1024);
+    let _ = SockRef::from(&ctrl_sock).set_send_buffer_size(1024 * 1024);
+    ctrl_sock.connect((target_ip, ctrl_port))?;
+    ctrl_sock.set_read_timeout(Some(Duration::from_millis(15)))?;
+
+    // Determine local display resolution for optional resolution matching.
+    let (screen_w, screen_h) = unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        (
+            GetSystemMetrics(SM_CXSCREEN).max(1280) as u16,
+            GetSystemMetrics(SM_CYSCREEN).max(720) as u16,
+        )
+    };
+    let (req_w, req_h) = if opts.match_viewer_resolution {
+        (screen_w, screen_h)
+    } else {
+        (0, 0)
+    };
+
+    let shared = Arc::new(ViewerShared {
+        running: Arc::new(AtomicBool::new(true)),
+        control_enabled: AtomicBool::new(true),
+        hud_visible: AtomicBool::new(opts.show_hud),
+        toolbar_visible: AtomicBool::new(opts.show_toolbar),
+        privacy_curtain: AtomicBool::new(opts.privacy_curtain),
+        lock_on_disconnect: AtomicBool::new(opts.lock_on_disconnect),
+        audio_enabled: Arc::new(AtomicBool::new(opts.audio_enabled)),
+        audio_session_id: Arc::new(AtomicU64::new(0)),
+        audio_net_jitter_us: Arc::new(AtomicU32::new(1_000)),
+        audio_telemetry: Arc::new(ViewerAudioTelemetry::default()),
+        allow_tearing: AtomicBool::new(opts.allow_tearing),
+        auto_fitted: AtomicBool::new(false),
+        cursor_shape: AtomicU8::new(0),
+        win_w: AtomicU32::new((screen_w as u32 * 80 / 100).max(1280)),
+        win_h: AtomicU32::new((screen_h as u32 * 80 / 100).max(720)),
+        resize_needed: AtomicBool::new(false),
+        is_fullscreen: AtomicBool::new(false),
+        mouse_seq: AtomicU32::new(0),
+        mouse_buttons: AtomicU8::new(0),
+        ctrl_sock: ctrl_sock.try_clone()?,
+        session: Mutex::new(None),
+        keys: Mutex::new(KeyWindow::new()),
+        view: VideoViewRect::default(),
+        telemetry: SharedTelemetry::default(),
+        host_name: opts.host_name.clone(),
+        hwnd_raw: AtomicU64::new(0),
+        bar_hwnd_raw: AtomicU64::new(0),
+        video_hwnd_raw: AtomicU64::new(0),
+        hud_hwnd_raw: AtomicU64::new(0),
+        bar_hover_id: AtomicU8::new(0),
+        bar_tracking: AtomicBool::new(false),
+        fullscreen_saved_style: AtomicU32::new(0),
+        fullscreen_saved_rect: Mutex::new(RECT::default()),
+        alt_pan_dragging: AtomicBool::new(false),
+        alt_pan_last: Mutex::new((0, 0)),
+        settings_open: AtomicBool::new(false),
+        suppressed_keyups: Mutex::new([false; 256]),
+        file_ui: FileTransferController::new(
+            opts.host_name.clone(),
+            target_ip,
+            opts.video_port.saturating_add(2),
+            WM_APP_HUD,
+            WM_APP_BAR_REFRESH,
+        ),
+        cfg_path: opts.cfg_path.clone(),
+        fatal_error: Mutex::new(None),
+    });
+    *shared.telemetry.status_line.lock().unwrap() = format!("연결 중 ({target_ip})...");
+
+    // Create native Win32 window (or skip visible window in headless loopback benchmark mode).
+    let headless = opts.headless_bench_secs.is_some();
+    let (hwnd, bar_hwnd, video_hwnd, hud_hwnd) = if headless {
+        (null_mut(), null_mut(), null_mut(), null_mut())
+    } else {
+        create_viewer_windows(&shared)?
+    };
+    shared.hwnd_raw.store(hwnd as u64, Ordering::Relaxed);
+    shared.bar_hwnd_raw.store(bar_hwnd as u64, Ordering::Relaxed);
+    shared.video_hwnd_raw.store(video_hwnd as u64, Ordering::Relaxed);
+    shared.hud_hwnd_raw.store(hud_hwnd as u64, Ordering::Relaxed);
+    shared.file_ui.set_main_hwnd(hwnd);
+    if !headless && !hwnd.is_null() {
+        unsafe { layout_viewer_children(hwnd, &shared) };
+    }
+
+    // Channel from Video Receiver -> Hardware Decode & D3D11 Render thread.
+    // Capacity 16 prevents cold-start HEVC D3D11VA init (~60-80ms) from dropping reference P-frames,
+    // while `decode_and_render_loop` drains batches and presents only the newest frame (0ms added latency).
+    let (frame_tx, frame_rx) = mpsc::sync_channel::<AssembledFrame>(16);
+
+    // Spawn Event-Driven Local Clipboard Watcher (ZERO polling!).
+    let clip_rx = if headless {
+        let (_tx, rx) = mpsc::sync_channel(1);
+        rx
+    } else {
+        spawn_clipboard_watcher()
+    };
+
+    // Thread 1: Control Socket (Handshake, Auto-Reconnect, Ping/RTT, Feedback, Cursor, Keys ACK, Async Clipboard)
+    let ctrl_shared = shared.clone();
+    let ctrl_opts = opts.clone();
+    let ctrl_thread = std::thread::spawn(move || {
+        control_loop(
+            ctrl_sock,
+            ctrl_shared,
+            ctrl_opts,
+            req_w,
+            req_h,
+            local_video_port,
+            clip_rx,
+        );
+    });
+
+    // Thread 2: Video & Audio Socket Receiver + RS FEC Reassembler
+    let (audio_tx, audio_thread) = if headless {
+        (None, None)
+    } else {
+        let (atx, arx) = mpsc::sync_channel::<Vec<u8>>(128);
+        let a_running = shared.running.clone();
+        let a_enabled = shared.audio_enabled.clone();
+        let a_sid = shared.audio_session_id.clone();
+        let a_jitter = shared.audio_net_jitter_us.clone();
+        let a_telem = shared.audio_telemetry.clone();
+        let handle = std::thread::spawn(move || {
+            run_wasapi_player(a_running, a_enabled, a_sid, a_jitter, a_telem, arx);
+        });
+        (Some(atx), Some(handle))
+    };
+
+    let vid_shared = shared.clone();
+    let vid_thread = std::thread::spawn(move || {
+        video_recv_loop(video_sock, vid_shared, frame_tx, audio_tx);
+    });
+
+    // Thread 3: Hardware D3D11VA Decode + Flip-Discard Zero-Copy Renderer
+    let rnd_shared = shared.clone();
+    let allow_tearing = opts.allow_tearing;
+    let render_thread = std::thread::spawn(move || {
+        if let Err(e) = decode_and_render_loop(rnd_shared.clone(), frame_rx, headless, allow_tearing) {
+            eprintln!("[viewer render] error: {e}");
+            *rnd_shared.telemetry.status_line.lock().unwrap() = format!("렌더 오류: {e}");
+        }
+    });
+
+    if let Some(secs) = opts.headless_bench_secs {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(secs)
+            && shared.running.load(Ordering::Relaxed)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        shared.running.store(false, Ordering::Relaxed);
+    } else {
+        // Thread 0 (Main): Win32 UI & Sub-millisecond Input Message Loop!
+        // Notice: We intentionally skip `TranslateMessage` while remote control is enabled
+        // so local IME never swallows Hangul or shortcut keys — the remote host's IME composes live!
+        unsafe {
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                let ft = shared.file_ui.window_hwnd();
+                if !ft.is_null() && (msg.hwnd == ft || IsChild(ft, msg.hwnd) != 0) {
+                    if msg.message == WM_KEYDOWN && msg.wParam as u16 == VK_ESCAPE {
+                        PostMessageW(ft, WM_CLOSE, 0, 0);
+                        continue;
+                    }
+                    if IsDialogMessageW(ft, &msg) != 0 {
+                        continue;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    continue;
+                }
+                if !shared.control_enabled.load(Ordering::Relaxed) {
+                    TranslateMessage(&msg);
+                }
+                DispatchMessageW(&msg);
+            }
+        }
+        shared.running.store(false, Ordering::Relaxed);
+    }
+
+    // Graceful Disconnect so host immediately releases any held keys/buttons.
+    if let Some(ref s) = *shared.session.lock().unwrap() {
+        let pkt = encode_simple_ctrl(CtrlOp::Disconnect, &s.nonce, &[]);
+        let _ = shared.ctrl_sock.send(&pkt);
+    }
+
+    let _ = ctrl_thread.join();
+    let _ = vid_thread.join();
+    let _ = render_thread.join();
+    if let Some(at) = audio_thread {
+        let _ = at.join();
+    }
+
+    if let Some(fatal) = shared.fatal_error.lock().unwrap().take() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, fatal));
+    }
+
+    if headless {
+        let rendered = shared.telemetry.frames_rendered.load(Ordering::Relaxed);
+        let fps = shared.telemetry.rx_fps_x10.load(Ordering::Relaxed) as f64 / 10.0;
+        let enc_ms = shared.telemetry.encode_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let dec_ms = shared.telemetry.decode_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let rtt_ms = shared.telemetry.srtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let fec = shared.telemetry.fec_recovered_total.load(Ordering::Relaxed);
+        let enc = shared.telemetry.encoder_name.lock().unwrap().clone();
+        let dec = shared.telemetry.decoder_name.lock().unwrap().clone();
+        println!(
+            "BENCH_SUMMARY frames={rendered} fps={fps:.1} enc_ms={enc_ms:.2} dec_ms={dec_ms:.2} rtt_ms={rtt_ms:.2} fec={fec} encoder=\"{enc}\" decoder=\"{dec}\""
+        );
+        if rendered < 5 {
+            return Err(io::Error::other(format!(
+                "Headless loopback decoded only {rendered} frames"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Control loop: handshake, auto-reconnect, RTT ping, bitrate feedback, cursor updates,
+/// key ACKs, and pipelined event-driven clipboard sync.
+fn control_loop(
+    sock: UdpSocket,
+    shared: Arc<ViewerShared>,
+    opts: ViewerLaunchOptions,
+    req_w: u16,
+    req_h: u16,
+    local_video_port: u16,
+    clip_rx: mpsc::Receiver<ClipboardPayload>,
+) {
+    let req_codec = match opts.codec {
+        CodecChoice::Auto => crate::win_decoder::best_viewer_codec() as u8,
+        CodecChoice::H264 => 1,
+        CodecChoice::Hevc => 2,
+        CodecChoice::Av1 => 3,
+    };
+    let hello = HelloRequest {
+        req_codec,
+        req_width: req_w,
+        req_height: req_h,
+        req_fps: opts.fps,
+        req_bitrate_kbps: u32::from(opts.bitrate_mbps) * 1000,
+        client_video_port: local_video_port,
+        fec_percent: opts.fec_percent,
+    };
+
+    let start_epoch = Instant::now();
+    let mut last_hello = Instant::now() - Duration::from_secs(5);
+    let mut last_ping = Instant::now() - Duration::from_secs(1);
+    let mut last_feedback = Instant::now();
+    let mut last_hud = Instant::now();
+    let mut last_host_activity = Instant::now();
+    let mut feedback_seq = 0u32;
+    let mut srtt_us = 10_000.0f64;
+    let mut jitter_us = 1_000.0f64;
+    let mut last_cursor_seq = 0u32;
+
+    // Pipelined clipboard state (outgoing & incoming).
+    let mut clip_tx_id = 0u32;
+    let mut incoming_clip: Option<(ClipboardMeta, Vec<Option<Vec<u8>>>, usize)> = None;
+
+    let mut buf = [0u8; 2048];
+    while shared.running.load(Ordering::Relaxed) {
+        let connected = shared.telemetry.connected.load(Ordering::Relaxed);
+        if !connected && last_hello.elapsed() >= Duration::from_millis(250) {
+            if let Ok(hello_bytes) = hello.encode_with_psk(&opts.auth_psk) {
+                let _ = sock.send(&hello_bytes);
+            }
+            last_hello = Instant::now();
+        }
+
+        let current_nonce = shared.session.lock().unwrap().as_ref().map(|s| s.nonce);
+
+        if let Some(nonce) = current_nonce {
+            // 1. Retransmit any unacked keys (non-blocking).
+            shared.keys.lock().unwrap().retransmit_if_due(&nonce, &sock);
+
+            // 2. Periodic RTT ping (every 250ms).
+            if last_ping.elapsed() >= Duration::from_millis(250) {
+                let now_us = start_epoch.elapsed().as_micros() as u64;
+                let pkt = encode_simple_ctrl(CtrlOp::Ping, &nonce, &now_us.to_be_bytes());
+                let _ = sock.send(&pkt);
+                last_ping = Instant::now();
+            }
+
+            // 3. Periodic bitrate/telemetry feedback (every 1s).
+            if last_feedback.elapsed() >= Duration::from_secs(1) {
+                feedback_seq = feedback_seq.wrapping_add(1);
+                let fb = BitrateFeedback {
+                    seq: feedback_seq,
+                    srtt_us: shared.telemetry.srtt_us.load(Ordering::Relaxed),
+                    loss_permille: shared.telemetry.loss_permille.load(Ordering::Relaxed) as u16,
+                    fec_recovered: (shared.telemetry.fec_recovered_total.load(Ordering::Relaxed)
+                        & 0xFFFF) as u16,
+                    rx_fps_x10: shared.telemetry.rx_fps_x10.load(Ordering::Relaxed) as u16,
+                    decode_us: shared.telemetry.decode_us.load(Ordering::Relaxed) as u16,
+                };
+                let _ = sock.send(&fb.encode(&nonce));
+                last_feedback = Instant::now();
+            }
+
+            // 4. Event-driven local clipboard push (non-blocking pipelined chunks!).
+            if shared.control_enabled.load(Ordering::Relaxed) {
+                if let Ok(payload) = clip_rx.try_recv() {
+                    clip_tx_id = clip_tx_id.wrapping_add(1);
+                    send_clipboard_pipelined(&sock, &nonce, clip_tx_id, &payload);
+                }
+            }
+
+            // 5. Auto-reconnect if host went silent for >4s!
+            if last_host_activity.elapsed() > Duration::from_secs(4) {
+                shared.telemetry.connected.store(false, Ordering::Relaxed);
+                shared.telemetry.reconnecting.store(true, Ordering::Relaxed);
+                *shared.telemetry.status_line.lock().unwrap() =
+                    "신호 끊김 — 자동 재연결 중...".into();
+                *shared.session.lock().unwrap() = None;
+                shared.audio_session_id.store(0, Ordering::Release);
+                shared.file_ui.clear_session();
+                let hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+                if !hwnd.is_null() {
+                    unsafe {
+                        PostMessageW(hwnd, WM_APP_HUD, 0, 0);
+                    }
+                }
+            }
+        }
+
+        if last_hud.elapsed() >= Duration::from_millis(250) {
+            let hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+            if !hwnd.is_null() {
+                unsafe {
+                    PostMessageW(hwnd, WM_APP_HUD, 0, 0);
+                }
+            }
+            last_hud = Instant::now();
+        }
+
+        let n = match sock.recv(&mut buf) {
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => continue,
+        };
+
+        let Some((op, body)) = parse_ctrl_header(&buf[..n]) else {
+            continue;
+        };
+
+        match op {
+            CtrlOp::AuthRejected => {
+                if current_nonce.is_none() {
+                    let reason = decode_auth_rejected(&buf[..n]).unwrap_or_else(|| {
+                        "호스트 비밀번호(PSK) 인증에 실패했습니다.".into()
+                    });
+                    *shared.fatal_error.lock().unwrap() = Some(reason.clone());
+                    *shared.telemetry.status_line.lock().unwrap() =
+                        format!("인증 실패: {reason}");
+                    shared.running.store(false, Ordering::Release);
+                    let hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+                    if !hwnd.is_null() {
+                        unsafe {
+                            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        }
+                    }
+                    break;
+                }
+            }
+            CtrlOp::HelloAck => {
+                if let Some(ack) = HelloAck::decode(&buf[..n]) {
+                    let is_new = shared
+                        .session
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|s| s.session_id)
+                        != Some(ack.session_id);
+                    if is_new {
+                        // Publish audio_session_id BEFORE `shared.session` so early CMA2 packets never race.
+                        shared
+                            .audio_session_id
+                            .store(ack.session_id, Ordering::Release);
+                        *shared.session.lock().unwrap() = Some(SessionState {
+                            nonce: ack.nonce,
+                            session_id: ack.session_id,
+                        });
+                        shared.file_ui.set_session(ack.session_id, ack.nonce);
+                        shared.keys.lock().unwrap().clear();
+                        last_cursor_seq = 0;
+                    }
+                    shared.telemetry.codec.store(ack.codec as u8, Ordering::Relaxed);
+                    shared
+                        .telemetry
+                        .stream_w
+                        .store(u32::from(ack.width), Ordering::Relaxed);
+                    shared
+                        .telemetry
+                        .stream_h
+                        .store(u32::from(ack.height), Ordering::Relaxed);
+                    shared
+                        .telemetry
+                        .monitor_count
+                        .store(ack.monitor_count, Ordering::Relaxed);
+                    shared
+                        .telemetry
+                        .monitor_idx
+                        .store(ack.monitor_idx, Ordering::Relaxed);
+                    *shared.telemetry.encoder_name.lock().unwrap() = ack.encoder_name;
+                    shared.telemetry.connected.store(true, Ordering::Relaxed);
+                    shared.telemetry.reconnecting.store(false, Ordering::Relaxed);
+                    last_host_activity = Instant::now();
+                    shared.send_host_policy();
+                    let hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+                    if !hwnd.is_null() {
+                        unsafe {
+                            PostMessageW(hwnd, WM_APP_TITLE, 0, 0);
+                            PostMessageW(hwnd, WM_APP_HUD, 0, 0);
+                            PostMessageW(hwnd, WM_APP_BAR_REFRESH, 0, 0);
+                            if !shared.auto_fitted.swap(true, Ordering::AcqRel) {
+                                PostMessageW(hwnd, WM_APP_AUTO_FIT, 0, 0);
+                            }
+                        }
+                    }
+                }
+            }
+            CtrlOp::Pong => {
+                if let Some(nonce) = current_nonce {
+                    if body.len() >= 24 && body[0..16] == nonce {
+                        let sent_us = u64::from_be_bytes(body[16..24].try_into().unwrap());
+                        let now_us = start_epoch.elapsed().as_micros() as u64;
+                        let sample = now_us.saturating_sub(sent_us) as f64;
+                        let diff = (sample - srtt_us).abs();
+                        jitter_us = jitter_us * 0.75 + diff * 0.25;
+                        srtt_us = srtt_us * 0.8 + sample * 0.2;
+                        shared
+                            .telemetry
+                            .srtt_us
+                            .store(srtt_us.round() as u32, Ordering::Relaxed);
+                        shared
+                            .telemetry
+                            .jitter_us
+                            .store(jitter_us.round() as u32, Ordering::Relaxed);
+                        shared
+                            .audio_net_jitter_us
+                            .store(jitter_us.round() as u32, Ordering::Relaxed);
+                        last_host_activity = Instant::now();
+                    }
+                }
+            }
+            CtrlOp::InputAck => {
+                if let Some(nonce) = current_nonce {
+                    if body.len() >= 21 && body[0..16] == nonce {
+                        let ack_seq = u32::from_be_bytes(body[16..20].try_into().unwrap());
+                        let uipi = body[20] != 0;
+                        shared.keys.lock().unwrap().ack(ack_seq);
+                        shared.telemetry.uipi_blocked.store(uipi, Ordering::Relaxed);
+                        last_host_activity = Instant::now();
+                    }
+                }
+            }
+            CtrlOp::CursorShape => {
+                if let Some(nonce) = current_nonce {
+                    if body.len() >= 21 && body[0..16] == nonce {
+                        let seq = u32::from_be_bytes(body[16..20].try_into().unwrap());
+                        let shape = body[20];
+                        if seq.wrapping_sub(last_cursor_seq) < i32::MAX as u32 {
+                            last_cursor_seq = seq;
+                            shared.cursor_shape.store(shape, Ordering::Relaxed);
+                            let hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+                            if !hwnd.is_null() {
+                                unsafe {
+                                    PostMessageW(hwnd, WM_APP_CURSOR, 0, 0);
+                                }
+                            }
+                        }
+                        last_host_activity = Instant::now();
+                    }
+                }
+            }
+            CtrlOp::ClipboardMeta => {
+                if let Some(nonce) = current_nonce {
+                    if let Some(meta) = ClipboardMeta::decode(body, &nonce) {
+                        if (meta.total_len as usize) <= CLIPBOARD_MAX_BYTES && meta.total_len > 0 {
+                            let chunks = ((meta.total_len as usize) + CLIPBOARD_CHUNK_SIZE - 1)
+                                / CLIPBOARD_CHUNK_SIZE;
+                            incoming_clip = Some((meta, vec![None; chunks], 0));
+                        }
+                        last_host_activity = Instant::now();
+                    }
+                }
+            }
+            CtrlOp::ClipboardChunk => {
+                if let Some(nonce) = current_nonce {
+                    if body.len() > 24 && body[0..16] == nonce {
+                        let tid = u32::from_be_bytes(body[16..20].try_into().unwrap());
+                        let idx = u32::from_be_bytes(body[20..24].try_into().unwrap()) as usize;
+                        let chunk_data = &body[24..];
+                        if let Some((meta, ref mut slots, ref mut filled)) = incoming_clip {
+                            if meta.transfer_id == tid
+                                && idx < slots.len()
+                                && slots[idx].is_none()
+                            {
+                                slots[idx] = Some(chunk_data.to_vec());
+                                *filled += 1;
+                                if *filled == slots.len() {
+                                    let mut full = Vec::with_capacity(meta.total_len as usize);
+                                    for s in slots.iter() {
+                                        if let Some(b) = s {
+                                            full.extend_from_slice(b);
+                                        }
+                                    }
+                                    full.truncate(meta.total_len as usize);
+                                    if fnv1a_64(&full) == meta.hash64
+                                        && shared.control_enabled.load(Ordering::Relaxed)
+                                    {
+                                        write_clipboard(meta.format, &full);
+                                    }
+                                    incoming_clip = None;
+                                }
+                            }
+                        }
+                        last_host_activity = Instant::now();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn send_clipboard_pipelined(
+    sock: &UdpSocket,
+    nonce: &[u8; 16],
+    transfer_id: u32,
+    payload: &ClipboardPayload,
+) {
+    let meta = ClipboardMeta {
+        transfer_id,
+        format: payload.format,
+        total_len: payload.data.len() as u32,
+        hash64: payload.hash64,
+    };
+    let meta_pkt = meta.encode(nonce);
+    let _ = sock.send(&meta_pkt);
+    let _ = sock.send(&meta_pkt);
+    for (idx, chunk) in payload.data.chunks(CLIPBOARD_CHUNK_SIZE).enumerate() {
+        let mut extra = Vec::with_capacity(8 + chunk.len());
+        extra.extend_from_slice(&transfer_id.to_be_bytes());
+        extra.extend_from_slice(&(idx as u32).to_be_bytes());
+        extra.extend_from_slice(chunk);
+        let pkt = encode_simple_ctrl(CtrlOp::ClipboardChunk, nonce, &extra);
+        let _ = sock.send(&pkt);
+        // Gentle pacing every 16 chunks so clipboard burst never crowds mouse/keyboard packets.
+        if idx % 16 == 15 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Dedicated Video & Audio Socket receiver + Reed-Solomon FEC reassembler.
+fn video_recv_loop(
+    sock: UdpSocket,
+    shared: Arc<ViewerShared>,
+    frame_tx: mpsc::SyncSender<AssembledFrame>,
+    audio_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+) {
+    let mut reassembler = FrameReassembler::new(0);
+    let mut active_session = 0u64;
+    let mut buf = [0u8; 2048];
+    let mut bytes_window = 0u64;
+    let mut frames_window = 0u32;
+    let mut drops_window = 0u64;
+    let mut win_start = Instant::now();
+    let mut last_pli = Instant::now() - Duration::from_secs(1);
+    let mut last_stale_check = Instant::now();
+    let mut last_punch = Instant::now();
+
+    while shared.running.load(Ordering::Relaxed) {
+        let cur_session = shared
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| (s.session_id, s.nonce));
+        if let Some((sid, nonce)) = cur_session {
+            if sid != active_session {
+                active_session = sid;
+                reassembler.reset(sid);
+                let bind_pkt = encode_video_bind(sid, &nonce);
+                let _ = sock.send(&bind_pkt);
+                let _ = sock.send(&bind_pkt);
+                last_punch = Instant::now();
+            } else if last_punch.elapsed() >= Duration::from_secs(3) {
+                let bind_pkt = encode_video_bind(sid, &nonce);
+                let _ = sock.send(&bind_pkt);
+                last_punch = Instant::now();
+            }
+        } else if last_punch.elapsed() >= Duration::from_secs(2) {
+            let _ = sock.send(b"CMV2PUNCH");
+            last_punch = Instant::now();
+        }
+
+        let srtt_ms = (shared.telemetry.srtt_us.load(Ordering::Relaxed) / 1000).max(8);
+        let max_wait = Duration::from_millis((srtt_ms * 3 / 2).clamp(16, 70) as u64);
+
+        match sock.recv(&mut buf) {
+            Ok(n) if active_session != 0 => {
+                // Fast-path demux: CMA2 audio packets go straight to WASAPI playback thread (0 video HoL!),
+                // without skipping periodic stale-frame expiration or HUD telemetry updates below!
+                if n >= AUDIO_HEADER_LEN && buf[0..4] == AUDIO_MAGIC {
+                    if shared.audio_enabled.load(Ordering::Relaxed) {
+                        if let Some(ref tx) = audio_tx {
+                            let _ = tx.try_send(buf[..n].to_vec());
+                        }
+                    }
+                    if last_stale_check.elapsed() >= max_wait {
+                        reassembler.expire_stale(max_wait);
+                        last_stale_check = Instant::now();
+                    }
+                } else {
+                    bytes_window += n as u64;
+                    let prev_dropped = reassembler.stats.frames_dropped;
+                    let ready = reassembler.push(&buf[..n], max_wait);
+                    drops_window += reassembler.stats.frames_dropped - prev_dropped;
+                    last_stale_check = Instant::now();
+
+                    for frame in ready {
+                        frames_window += 1;
+                        shared
+                            .telemetry
+                            .encode_us
+                            .store(u32::from(frame.encode_us), Ordering::Relaxed);
+                        shared
+                            .telemetry
+                            .fec_recovered_total
+                            .store(reassembler.stats.fec_recovered, Ordering::Relaxed);
+                        shared
+                            .telemetry
+                            .stream_w
+                            .store(u32::from(frame.width), Ordering::Relaxed);
+                        shared
+                            .telemetry
+                            .stream_h
+                            .store(u32::from(frame.height), Ordering::Relaxed);
+                        // Non-blocking send: if decode thread is temporarily stalled and drops a
+                        // reference frame, immediately flag PLI/IDR so HEVC DPB never stalls!
+                        if frame_tx.try_send(frame).is_err() {
+                            reassembler.stats.need_idr = true;
+                            reassembler.stats.frames_dropped += 1;
+                        }
+                    }
+                }
+
+                // Instant PLI/IDR request if a frame was unrecoverably lost or expired!
+                if reassembler.stats.need_idr && last_pli.elapsed() >= Duration::from_millis(120) {
+                    if let Some((_, nonce)) = cur_session {
+                        let pkt = encode_simple_ctrl(CtrlOp::PliIdr, &nonce, &0u32.to_be_bytes());
+                        let _ = shared.ctrl_sock.send(&pkt);
+                        last_pli = Instant::now();
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                if active_session != 0 {
+                    reassembler.expire_stale(max_wait);
+                    last_stale_check = Instant::now();
+                    if reassembler.stats.need_idr
+                        && last_pli.elapsed() >= Duration::from_millis(120)
+                    {
+                        if let Some((_, nonce)) = cur_session {
+                            let pkt =
+                                encode_simple_ctrl(CtrlOp::PliIdr, &nonce, &0u32.to_be_bytes());
+                            let _ = shared.ctrl_sock.send(&pkt);
+                            last_pli = Instant::now();
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+
+        if win_start.elapsed() >= Duration::from_secs(1) {
+            let secs = win_start.elapsed().as_secs_f64().max(0.1);
+            let kbps = ((bytes_window as f64 * 8.0) / (secs * 1000.0)) as u32;
+            let fps_x10 = ((frames_window as f64 / secs) * 10.0) as u32;
+            let total_f = u64::from(frames_window) + drops_window;
+            let loss_pm = if total_f > 0 {
+                ((drops_window * 1000) / total_f).min(1000) as u32
+            } else {
+                0
+            };
+            shared.telemetry.bitrate_kbps.store(kbps, Ordering::Relaxed);
+            shared.telemetry.rx_fps_x10.store(fps_x10, Ordering::Relaxed);
+            shared
+                .telemetry
+                .loss_permille
+                .store(loss_pm, Ordering::Relaxed);
+            bytes_window = 0;
+            frames_window = 0;
+            drops_window = 0;
+            win_start = Instant::now();
+        }
+    }
+}
+
+/// Hardware D3D11VA Zero-Copy Decode + Flip-Discard (`ALLOW_TEARING`) Render thread.
+fn decode_and_render_loop(
+    shared: Arc<ViewerShared>,
+    frame_rx: mpsc::Receiver<AssembledFrame>,
+    headless: bool,
+    allow_tearing_pref: bool,
+) -> io::Result<()> {
+    let _mf = MfGuard::init()?;
+    let d3d = D3dContext::new()?;
+
+    // Optional SwapChain (created when running with a visible Win32 window).
+    let (mut swapchain, tearing_supported, mut sc_w, mut sc_h): (
+        Option<IDXGISwapChain1>,
+        bool,
+        u32,
+        u32,
+    ) = if headless {
+        (None, false, 0, 0)
+    } else {
+        let w = shared.win_w.load(Ordering::Relaxed).max(64);
+        let h = shared.win_h.load(Ordering::Relaxed).max(64);
+        let video_hwnd = shared.video_hwnd_raw.load(Ordering::Relaxed) as *mut std::ffi::c_void;
+        let target_hwnd = if !video_hwnd.is_null() {
+            video_hwnd
+        } else {
+            shared.hwnd_raw.load(Ordering::Relaxed) as *mut std::ffi::c_void
+        };
+        let (sc, tear) = create_swapchain(&d3d, WinHWND(target_hwnd), w, h, allow_tearing_pref)?;
+        (Some(sc), tear, w, h)
+    };
+
+    let mut decoder: Option<HwDecoder> = None;
+    let mut vp: Option<GpuVideoProcessor> = None;
+
+    while shared.running.load(Ordering::Relaxed) {
+        let first = match frame_rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(f) => f,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Handle window resize even while static!
+                if !headless && shared.resize_needed.swap(false, Ordering::AcqRel) {
+                    if let Some(ref sc) = swapchain {
+                        let nw = shared.win_w.load(Ordering::Relaxed).max(64);
+                        let nh = shared.win_h.load(Ordering::Relaxed).max(64);
+                        if nw != sc_w || nh != sc_h {
+                            let flags = if tearing_supported {
+                                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                            } else {
+                                0
+                            };
+                            unsafe {
+                                let _ = sc.ResizeBuffers(2, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(flags as i32));
+                            }
+                            sc_w = nw;
+                            sc_h = nh;
+                            vp = None;
+                        }
+                    }
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+
+        // Drain burst so we decode all reference frames cleanly and present ONLY the newest!
+        let mut batch = vec![first];
+        while let Ok(more) = frame_rx.try_recv() {
+            batch.push(more);
+        }
+
+        let mut latest_decoded = None;
+        for frame in batch {
+            let need_new_dec = match decoder {
+                None => true,
+                Some(ref d) => {
+                    d.codec != frame.codec
+                        || d.input_width != u32::from(frame.width)
+                        || d.input_height != u32::from(frame.height)
+                }
+            };
+            if need_new_dec {
+                let dec = HwDecoder::new(
+                    &d3d,
+                    frame.codec,
+                    u32::from(frame.width),
+                    u32::from(frame.height),
+                    60,
+                )?;
+                *shared.telemetry.decoder_name.lock().unwrap() = format!(
+                    "{} ({})",
+                    dec.name,
+                    if dec.is_hardware { "D3D11VA" } else { "SW" }
+                );
+                decoder = Some(dec);
+                vp = None;
+            }
+
+            if let Some(ref mut dec) = decoder {
+                match dec.decode(&frame.data) {
+                    Ok(mut decoded_list) => {
+                        if let Some(last) = decoded_list.pop() {
+                            shared
+                                .telemetry
+                                .decode_us
+                                .store(u32::from(last.decode_us), Ordering::Relaxed);
+                            latest_decoded = Some(last);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[decoder] decode error: {e} — requesting IDR");
+                        dec.flush();
+                        if let Some(ref s) = *shared.session.lock().unwrap() {
+                            let pkt =
+                                encode_simple_ctrl(CtrlOp::PliIdr, &s.nonce, &0u32.to_be_bytes());
+                            let _ = shared.ctrl_sock.send(&pkt);
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(decoded) = latest_decoded else {
+            continue;
+        };
+        shared
+            .telemetry
+            .frames_rendered
+            .fetch_add(1, Ordering::Relaxed);
+
+        if headless {
+            continue;
+        }
+
+        let t_rnd = Instant::now();
+        if shared.resize_needed.swap(false, Ordering::AcqRel) {
+            if let Some(ref sc) = swapchain {
+                let nw = shared.win_w.load(Ordering::Relaxed).max(64);
+                let nh = shared.win_h.load(Ordering::Relaxed).max(64);
+                if nw != sc_w || nh != sc_h {
+                    let flags = if tearing_supported {
+                        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                    } else {
+                        0
+                    };
+                    unsafe {
+                        let _ = sc.ResizeBuffers(
+                            2,
+                            nw,
+                            nh,
+                            DXGI_FORMAT_B8G8R8A8_UNORM,
+                            DXGI_SWAP_CHAIN_FLAG(flags as i32),
+                        );
+                    }
+                    sc_w = nw;
+                    sc_h = nh;
+                    vp = None;
+                }
+            }
+        }
+
+        let Some(ref sc) = swapchain else {
+            continue;
+        };
+
+        let need_vp = match vp {
+            None => true,
+            Some(ref p) => {
+                p.in_w != decoded.surface_width
+                    || p.in_h != decoded.surface_height
+                    || p.out_w != sc_w
+                    || p.out_h != sc_h
+            }
+        };
+        if need_vp {
+            vp = Some(GpuVideoProcessor::new(
+                d3d.clone(),
+                decoded.surface_width,
+                decoded.surface_height,
+                sc_w,
+                sc_h,
+                60,
+            )?);
+        }
+
+        let dst_rect = compute_aspect_rect(decoded.visible_width, decoded.visible_height, sc_w, sc_h);
+        shared.view.left.store(dst_rect.left, Ordering::Relaxed);
+        shared.view.top.store(dst_rect.top, Ordering::Relaxed);
+        shared.view.right.store(dst_rect.right, Ordering::Relaxed);
+        shared.view.bottom.store(dst_rect.bottom, Ordering::Relaxed);
+
+        let src_rect = compute_zoom_src_rect(
+            decoded.visible_width,
+            decoded.visible_height,
+            shared.view.zoom_pct.load(Ordering::Relaxed),
+            shared.view.pan_x_milli.load(Ordering::Relaxed),
+            shared.view.pan_y_milli.load(Ordering::Relaxed),
+        );
+
+        unsafe {
+            let backbuffer: ID3D11Texture2D = sc
+                .GetBuffer(0)
+                .map_err(|e| win_err("SwapChain::GetBuffer", e))?;
+            if let Some(ref p) = vp {
+                p.blit(
+                    &decoded.texture,
+                    decoded.subresource_index,
+                    &backbuffer,
+                    Some(src_rect),
+                    Some(dst_rect),
+                )?;
+            }
+            let present_flags = if tearing_supported {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let _ = sc.Present(0, present_flags);
+        }
+
+        shared.telemetry.render_us.store(
+            t_rnd.elapsed().as_micros().min(u32::MAX as u128) as u32,
+            Ordering::Relaxed,
+        );
+    }
+    let _ = swapchain.take();
+    Ok(())
+}
+
+fn create_swapchain(
+    d3d: &D3dContext,
+    hwnd: WinHWND,
+    width: u32,
+    height: u32,
+    allow_tearing_pref: bool,
+) -> io::Result<(IDXGISwapChain1, bool)> {
+    unsafe {
+        let dxgi_dev: IDXGIDevice = d3d
+            .device
+            .cast()
+            .map_err(|e| win_err("IDXGIDevice(sc)", e))?;
+        let adapter: IDXGIAdapter = dxgi_dev
+            .GetAdapter()
+            .map_err(|e| win_err("GetAdapter(sc)", e))?;
+        let factory: IDXGIFactory2 = adapter
+            .GetParent()
+            .map_err(|e| win_err("GetParent(IDXGIFactory2)", e))?;
+
+        let mut tearing = false;
+        if allow_tearing_pref {
+            if let Ok(factory5) = factory.cast::<IDXGIFactory5>() {
+                let mut supported = 0u32;
+                if factory5
+                    .CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        (&mut supported as *mut u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    )
+                    .is_ok()
+                {
+                    tearing = supported != 0;
+                }
+            }
+        }
+
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: if tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+            } else {
+                0
+            },
+        };
+
+        let (sc, final_tearing) = match factory.CreateSwapChainForHwnd(&d3d.device, hwnd, &desc, None, None) {
+            Ok(sc) => (sc, tearing),
+            Err(_) if tearing => {
+                let mut fallback = desc;
+                fallback.Flags = 0;
+                let sc = factory
+                    .CreateSwapChainForHwnd(&d3d.device, hwnd, &fallback, None, None)
+                    .map_err(|e| win_err("CreateSwapChainForHwnd", e))?;
+                (sc, false)
+            }
+            Err(e) => return Err(win_err("CreateSwapChainForHwnd", e)),
+        };
+        let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+        Ok((sc, final_tearing))
+    }
+}
+
+fn compute_aspect_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> WinRECT {
+    let sw = src_w.max(1) as f64;
+    let sh = src_h.max(1) as f64;
+    let dw = dst_w.max(1) as f64;
+    let dh = dst_h.max(1) as f64;
+    let scale = (dw / sw).min(dh / sh);
+    let rw = (sw * scale).round() as i32;
+    let rh = (sh * scale).round() as i32;
+    let left = ((dst_w as i32) - rw) / 2;
+    let top = ((dst_h as i32) - rh) / 2;
+    WinRECT {
+        left,
+        top,
+        right: left + rw,
+        bottom: top + rh,
+    }
+}
+
+fn compute_zoom_src_rect(
+    src_w: u32,
+    src_h: u32,
+    zoom_pct: u32,
+    pan_x_milli: i32,
+    pan_y_milli: i32,
+) -> WinRECT {
+    let zoom = (zoom_pct.max(100) as f64) / 100.0;
+    let vis = 1.0 / zoom;
+    let pan_x = pan_x_milli as f64 / 1000.0;
+    let pan_y = pan_y_milli as f64 / 1000.0;
+    let max_off = (1.0 - vis) * 0.5;
+    let cx = (0.5 + pan_x.clamp(-max_off, max_off)).clamp(vis * 0.5, 1.0 - vis * 0.5);
+    let cy = (0.5 + pan_y.clamp(-max_off, max_off)).clamp(vis * 0.5, 1.0 - vis * 0.5);
+    let left = ((cx - vis * 0.5) * src_w as f64).round() as i32;
+    let top = ((cy - vis * 0.5) * src_h as f64).round() as i32;
+    let right = ((cx + vis * 0.5) * src_w as f64).round() as i32;
+    let bottom = ((cy + vis * 0.5) * src_h as f64).round() as i32;
+    WinRECT {
+        left: left.clamp(0, src_w as i32 - 2),
+        top: top.clamp(0, src_h as i32 - 2),
+        right: right.clamp(left + 2, src_w as i32),
+        bottom: bottom.clamp(top + 2, src_h as i32),
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Pure window-fitting geometry calculator that accounts for:
+/// - monitor usable work area (`rcWork`, excluding taskbar),
+/// - Windows non-client titlebar/border overhead (`nc_w`, `nc_h`),
+/// - our non-occluding top control bar height (`bar_h`),
+/// - exact remote video aspect ratio (`src_w : src_h`) so ZERO black letterbox bars remain!
+#[allow(clippy::too_many_arguments)]
+fn compute_fitted_window_rect(
+    work_left: i32,
+    work_top: i32,
+    work_w: i32,
+    work_h: i32,
+    nc_w: i32,
+    nc_h: i32,
+    bar_h: i32,
+    src_w: u32,
+    src_h: u32,
+    cur_vid_w: i32,
+    cur_vid_h: i32,
+    preset: WindowSizePreset,
+) -> RECT {
+    let sw = src_w.max(320) as f64;
+    let sh = src_h.max(240) as f64;
+    let max_vid_w = (work_w - nc_w).max(320) as f64;
+    let max_vid_h = (work_h - nc_h - bar_h).max(240) as f64;
+
+    let (target_w, target_h) = match preset {
+        WindowSizePreset::SmartFit => {
+            // If native 1:1 remote resolution fits comfortably inside ~92% of the work area,
+            // snap to exact 1:1 pixels (zero scaling blur!); otherwise fit cleanly to ~90% of work area.
+            if sw <= max_vid_w * 0.92 && sh <= max_vid_h * 0.92 {
+                (sw, sh)
+            } else {
+                let lim_w = (max_vid_w * 0.90).max(320.0);
+                let lim_h = (max_vid_h * 0.90).max(240.0);
+                let scale = (lim_w / sw).min(lim_h / sh);
+                ((sw * scale).round(), (sh * scale).round())
+            }
+        }
+        WindowSizePreset::MaxFit => {
+            // Leave a tiny 8px breathing edge so DWM drop-shadow doesn't clip into taskbar.
+            let lim_w = (max_vid_w - 8.0).max(320.0);
+            let lim_h = (max_vid_h - 8.0).max(240.0);
+            let scale = (lim_w / sw).min(lim_h / sh);
+            ((sw * scale).round(), (sh * scale).round())
+        }
+        WindowSizePreset::OneToOne => {
+            let scale = (max_vid_w / sw).min(max_vid_h / sh).min(1.0);
+            ((sw * scale).round(), (sh * scale).round())
+        }
+        WindowSizePreset::Compact => {
+            let lim_w = (max_vid_w * 0.65).max(480.0);
+            let lim_h = (max_vid_h * 0.65).max(300.0);
+            let scale = (lim_w / sw).min(lim_h / sh);
+            ((sw * scale).round(), (sh * scale).round())
+        }
+        WindowSizePreset::TrimCurrent => {
+            // Fit inside the current video viewport bounds so ONLY black letterbox/pillarbox bars vanish!
+            let lim_w = (cur_vid_w.max(320) as f64).min(max_vid_w);
+            let lim_h = (cur_vid_h.max(240) as f64).min(max_vid_h);
+            let scale = (lim_w / sw).min(lim_h / sh);
+            ((sw * scale).round(), (sh * scale).round())
+        }
+    };
+
+    let vid_w = (target_w as i32).clamp(320, max_vid_w as i32);
+    let vid_h = (target_h as i32).clamp(240, max_vid_h as i32);
+    let outer_w = (vid_w + nc_w).min(work_w);
+    let outer_h = (vid_h + bar_h + nc_h).min(work_h);
+
+    let left = work_left + ((work_w - outer_w) / 2).max(0);
+    let top = work_top + ((work_h - outer_h) / 2).max(0);
+    RECT {
+        left,
+        top,
+        right: left + outer_w,
+        bottom: top + outer_h,
+    }
+}
+
+unsafe fn window_dpi(hwnd: HWND) -> i32 {
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi >= 96 { dpi as i32 } else { 96 }
+}
+
+unsafe fn active_bar_height(hwnd: HWND, shared: &ViewerShared) -> i32 {
+    if shared.is_fullscreen.load(Ordering::Relaxed)
+        || !shared.toolbar_visible.load(Ordering::Relaxed)
+    {
+        return 0;
+    }
+    let dpi = window_dpi(hwnd);
+    ((BAR_BASE_HEIGHT_PX * dpi) + 48) / 96
+}
+
+unsafe fn refresh_bar(shared: &ViewerShared) {
+    let bar = shared.bar_hwnd_raw.load(Ordering::Relaxed) as HWND;
+    if !bar.is_null() {
+        InvalidateRect(bar, null(), 0);
+    }
+}
+
+unsafe fn layout_viewer_children(hwnd: HWND, shared: &ViewerShared) {
+    let mut cr = RECT::default();
+    GetClientRect(hwnd, &mut cr);
+    let cw = (cr.right - cr.left).max(1);
+    let ch = (cr.bottom - cr.top).max(1);
+    let bar_h = active_bar_height(hwnd, shared).min(ch.saturating_sub(1));
+
+    let bar = shared.bar_hwnd_raw.load(Ordering::Relaxed) as HWND;
+    if !bar.is_null() {
+        if bar_h > 0 {
+            SetWindowPos(
+                bar,
+                null_mut(),
+                0,
+                0,
+                cw,
+                bar_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            InvalidateRect(bar, null(), 0);
+        } else {
+            ShowWindow(bar, SW_HIDE);
+        }
+    }
+
+    let vid_h = (ch - bar_h).max(1);
+    let video = shared.video_hwnd_raw.load(Ordering::Relaxed) as HWND;
+    if !video.is_null() {
+        SetWindowPos(
+            video,
+            null_mut(),
+            0,
+            bar_h,
+            cw,
+            vid_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+
+    if cw >= 64 && vid_h >= 64 {
+        shared.win_w.store(cw as u32, Ordering::Relaxed);
+        shared.win_h.store(vid_h as u32, Ordering::Relaxed);
+        shared.resize_needed.store(true, Ordering::Release);
+    }
+    reposition_hud(hwnd, shared);
+}
+
+unsafe fn toggle_toolbar(hwnd: HWND, shared: &ViewerShared) {
+    let was_vis = shared.toolbar_visible.load(Ordering::Relaxed);
+    let old_bar_h = active_bar_height(hwnd, shared);
+    shared.toolbar_visible.store(!was_vis, Ordering::Relaxed);
+    let new_bar_h = active_bar_height(hwnd, shared);
+
+    // Adjust outer window height by delta bar_h (keeping video canvas pixel size rock-steady!)
+    if !shared.is_fullscreen.load(Ordering::Relaxed)
+        && IsZoomed(hwnd) == 0
+        && IsIconic(hwnd) == 0
+        && old_bar_h != new_bar_h
+    {
+        let mut wr = RECT::default();
+        GetWindowRect(hwnd, &mut wr);
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(mon, &mut mi);
+        let wk = mi.rcWork;
+        let max_h = (wk.bottom - wk.top).max(320);
+        let new_h = ((wr.bottom - wr.top) + (new_bar_h - old_bar_h)).clamp(300, max_h);
+        let mut new_top = wr.top;
+        if new_top + new_h > wk.bottom {
+            new_top = (wk.bottom - new_h).max(wk.top);
+        }
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            wr.left,
+            new_top,
+            wr.right - wr.left,
+            new_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    layout_viewer_children(hwnd, shared);
+}
+
+unsafe fn apply_window_size_preset(hwnd: HWND, shared: &ViewerShared, preset: WindowSizePreset) {
+    if shared.is_fullscreen.load(Ordering::Relaxed) {
+        toggle_fullscreen(hwnd, shared);
+    }
+    if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    GetMonitorInfoW(mon, &mut mi);
+    let wk = mi.rcWork;
+    let work_w = (wk.right - wk.left).max(640);
+    let work_h = (wk.bottom - wk.top).max(480);
+
+    // Measure live exact non-client overhead (DPI-accurate titlebar + DWM borders).
+    let (nc_w, nc_h) = {
+        let mut wr = RECT::default();
+        let mut cr = RECT::default();
+        if IsIconic(hwnd) == 0 && GetWindowRect(hwnd, &mut wr) != 0 && GetClientRect(hwnd, &mut cr) != 0
+        {
+            let nw = ((wr.right - wr.left) - (cr.right - cr.left)).max(0);
+            let nh = ((wr.bottom - wr.top) - (cr.bottom - cr.top)).max(0);
+            (nw, nh)
+        } else {
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: 1000,
+                bottom: 1000,
+            };
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            AdjustWindowRectEx(&mut r, style, 0, ex);
+            ((r.right - r.left - 1000).max(0), (r.bottom - r.top - 1000).max(0))
+        }
+    };
+
+    let bar_h = active_bar_height(hwnd, shared);
+    let mut sw = shared.telemetry.stream_w.load(Ordering::Relaxed);
+    let mut sh = shared.telemetry.stream_h.load(Ordering::Relaxed);
+    if sw < 320 || sh < 240 {
+        sw = 1920;
+        sh = 1080;
+    }
+
+    let cur_vid_w = shared.win_w.load(Ordering::Relaxed) as i32;
+    let cur_vid_h = shared.win_h.load(Ordering::Relaxed) as i32;
+
+    let mut target = compute_fitted_window_rect(
+        wk.left,
+        wk.top,
+        work_w,
+        work_h,
+        nc_w,
+        nc_h,
+        bar_h,
+        sw,
+        sh,
+        cur_vid_w,
+        cur_vid_h,
+        preset,
+    );
+
+    // For TrimCurrent, preserve current window top-left (clamped to work area) rather than jumping to center!
+    if preset == WindowSizePreset::TrimCurrent {
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr) != 0 {
+            let tw = target.right - target.left;
+            let th = target.bottom - target.top;
+            let left = wr.left.clamp(wk.left, (wk.right - tw).max(wk.left));
+            let top = wr.top.clamp(wk.top, (wk.bottom - th).max(wk.top));
+            target = RECT {
+                left,
+                top,
+                right: left + tw,
+                bottom: top + th,
+            };
+        }
+    }
+
+    // Reset zoom/pan when explicitly fitting window so user sees the crisp full frame.
+    if preset != WindowSizePreset::TrimCurrent {
+        shared.view.zoom_pct.store(100, Ordering::Relaxed);
+        shared.view.pan_x_milli.store(0, Ordering::Relaxed);
+        shared.view.pan_y_milli.store(0, Ordering::Relaxed);
+    }
+
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        target.left,
+        target.top,
+        target.right - target.left,
+        target.bottom - target.top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    layout_viewer_children(hwnd, shared);
+}
+
+fn toggle_fullscreen(hwnd: HWND, shared: &ViewerShared) {
+    unsafe {
+        let was_fs = shared.is_fullscreen.load(Ordering::Relaxed);
+        if !was_fs {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            shared.fullscreen_saved_style.store(style, Ordering::Relaxed);
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r);
+            *shared.fullscreen_saved_rect.lock().unwrap() = r;
+
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(mon, &mut mi);
+            let mr = mi.rcMonitor;
+            shared.is_fullscreen.store(true, Ordering::Relaxed);
+            SetWindowLongW(
+                hwnd,
+                GWL_STYLE,
+                (style & !(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) as i32,
+            );
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                mr.left,
+                mr.top,
+                mr.right - mr.left,
+                mr.bottom - mr.top,
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            );
+        } else {
+            shared.is_fullscreen.store(false, Ordering::Relaxed);
+            let style = shared.fullscreen_saved_style.load(Ordering::Relaxed);
+            let r = *shared.fullscreen_saved_rect.lock().unwrap();
+            SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            );
+        }
+        layout_viewer_children(hwnd, shared);
+    }
+}
+
+unsafe fn reposition_hud(hwnd: HWND, shared: &ViewerShared) {
+    let hud = shared.hud_hwnd_raw.load(Ordering::Relaxed) as HWND;
+    if hud.is_null() {
+        return;
+    }
+    let hud_on = shared.hud_visible.load(Ordering::Relaxed);
+    let has_banner = shared.file_ui.active_banner().is_some();
+    if !hud_on && !has_banner {
+        ShowWindow(hud, SW_HIDE);
+        return;
+    }
+    let anchor = {
+        let v = shared.video_hwnd_raw.load(Ordering::Relaxed) as HWND;
+        if !v.is_null() { v } else { hwnd }
+    };
+    let mut pt = POINT { x: 10, y: 10 };
+    ClientToScreen(anchor, &mut pt);
+    let mut cr = RECT::default();
+    GetClientRect(anchor, &mut cr);
+    let hud_w = (cr.right - cr.left - 20).clamp(480, 1240);
+    let hud_h = if hud_on && has_banner {
+        68
+    } else if has_banner {
+        30
+    } else {
+        46
+    };
+    SetWindowPos(
+        hud,
+        HWND_TOPMOST,
+        pt.x,
+        pt.y,
+        hud_w,
+        hud_h,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    InvalidateRect(hud, null(), 1);
+}
+
+#[derive(Clone, Copy)]
+struct BarButton {
+    id: u8,
+    rect: RECT,
+    primary: bool,
+    active: bool,
+    dot_color: Option<u32>,
+    label: &'static str,
+}
+
+fn compute_bar_buttons(w: i32, h: i32, dpi: i32, shared: &ViewerShared) -> Vec<BarButton> {
+    let s = |px: i32| ((px * dpi) + 48) / 96;
+    let pad_x = s(10);
+    let gap = s(6);
+    let btn_top = s(4).max(2);
+    let btn_bot = (h - s(4).max(2)).max(btn_top + 16);
+
+    let mut out = Vec::with_capacity(9);
+
+    // Left group: Window sizing controls (always non-occluding!)
+    let mut lx = pad_x;
+    let left_specs: [(u8, i32, bool, &'static str); 3] = [
+        (BTN_SMART_FIT, s(96), true, "⊞ 적정 맞춤"),
+        (BTN_SIZE_MENU, s(82), false, "창 크기 ▾"),
+        (BTN_TRIM_BARS, s(76), false, "여백 제거"),
+    ];
+    for (id, bw, primary, label) in left_specs {
+        if lx + bw > w - pad_x {
+            break;
+        }
+        out.push(BarButton {
+            id,
+            rect: RECT {
+                left: lx,
+                top: btn_top,
+                right: lx + bw,
+                bottom: btn_bot,
+            },
+            primary,
+            active: false,
+            dot_color: None,
+            label,
+        });
+        lx += bw + gap;
+    }
+
+    // Right group: Quick mode & view toggles (aligned right-to-left, gracefully skipped if window is very narrow)
+    let ctrl_on = shared.control_enabled.load(Ordering::Relaxed);
+    let hud_on = shared.hud_visible.load(Ordering::Relaxed);
+    let audio_on = shared.audio_enabled.load(Ordering::Relaxed);
+    let files_busy = shared.file_ui.is_busy();
+    let mon_count = shared.telemetry.monitor_count.load(Ordering::Relaxed);
+    let mut right_specs: Vec<(u8, i32, bool, Option<u32>, &'static str)> = vec![
+        (BTN_FULLSCREEN, s(74), false, None, "전체화면"),
+        (BTN_SETTINGS, s(66), false, None, "⚙ 설정"),
+        (
+            BTN_FILES,
+            s(72),
+            files_busy,
+            if files_busy { Some(0x00F6_B24A) } else { None },
+            if files_busy { "전송중" } else { "📁 파일" },
+        ),
+        (BTN_HUD, s(54), hud_on, None, "HUD"),
+        (
+            BTN_AUDIO,
+            s(82),
+            audio_on,
+            Some(if audio_on { 0x006A_D33F } else { 0x0078_808A }),
+            if audio_on { "소리 켜짐" } else { "음소거" },
+        ),
+    ];
+    if mon_count > 1 {
+        right_specs.insert(2, (BTN_MONITOR, s(64), false, None, "모니터"));
+    }
+    right_specs.push((
+        BTN_CONTROL,
+        s(88),
+        false,
+        Some(if ctrl_on { 0x006A_D33F } else { 0x0022_A5F5 }), // RGB(63,211,106) emerald / RGB(245,165,34) amber
+        if ctrl_on { "조작 중" } else { "보기 전용" },
+    ));
+
+    let mut rx = w - pad_x;
+    let left_limit = lx + s(8);
+    for (id, bw, active, dot_color, label) in right_specs {
+        if rx - bw < left_limit {
+            break;
+        }
+        out.push(BarButton {
+            id,
+            rect: RECT {
+                left: rx - bw,
+                top: btn_top,
+                right: rx,
+                bottom: btn_bot,
+            },
+            primary: false,
+            active,
+            dot_color,
+            label,
+        });
+        rx -= bw + gap;
+    }
+
+    out
+}
+
+unsafe fn show_size_popup_menu(bar_hwnd: HWND, main_hwnd: HWND, shared: &ViewerShared, btn_rect: RECT) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let items: &[(u32, Option<&str>)] = &[
+        (CMD_FIT_SMART, Some("적정 맞춤 (권장)\tF9")),
+        (CMD_FIT_MAX, Some("작업영역 최대 맞춤\tCtrl+Shift+9")),
+        (CMD_FIT_ONE_TO_ONE, Some("1:1 원본 픽셀")),
+        (CMD_FIT_COMPACT, Some("작게 보기 (65%)")),
+        (0, None),
+        (CMD_FIT_TRIM, Some("현재 크기 비율 맞춤 (검은 여백 제거)")),
+        (0, None),
+        (CMD_TOGGLE_BAR, Some("상단 바 숨기기\tF10 / Ctrl+Shift+B")),
+        (CMD_OPEN_FILES, Some("파일 전송 (보내기/받기)...\tCtrl+Shift+T")),
+        (CMD_OPEN_SETTINGS, Some("환경설정...\tCtrl+,")),
+    ];
+    for &(id, label) in items {
+        if let Some(text) = label {
+            let w = wide(text);
+            AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
+        } else {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
+    }
+
+    let mut pt = POINT {
+        x: btn_rect.left,
+        y: btn_rect.bottom + 2,
+    };
+    ClientToScreen(bar_hwnd, &mut pt);
+
+    SetForegroundWindow(main_hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        main_hwnd,
+        null(),
+    ) as u32;
+    PostMessageW(main_hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    let mut keep_child_focus = false;
+    match cmd {
+        CMD_FIT_SMART => apply_window_size_preset(main_hwnd, shared, WindowSizePreset::SmartFit),
+        CMD_FIT_MAX => apply_window_size_preset(main_hwnd, shared, WindowSizePreset::MaxFit),
+        CMD_FIT_ONE_TO_ONE => apply_window_size_preset(main_hwnd, shared, WindowSizePreset::OneToOne),
+        CMD_FIT_COMPACT => apply_window_size_preset(main_hwnd, shared, WindowSizePreset::Compact),
+        CMD_FIT_TRIM => apply_window_size_preset(main_hwnd, shared, WindowSizePreset::TrimCurrent),
+        CMD_TOGGLE_BAR => toggle_toolbar(main_hwnd, shared),
+        CMD_OPEN_FILES => {
+            shared.release_all_remote();
+            shared.file_ui.open_or_focus_window(main_hwnd);
+            keep_child_focus = true;
+        }
+        CMD_OPEN_SETTINGS => show_settings_modal(main_hwnd, shared),
+        _ => {}
+    }
+    if !keep_child_focus && IsWindow(main_hwnd) != 0 {
+        SetFocus(main_hwnd);
+    }
+}
+
+struct SettingsModalState {
+    owner: HWND,
+    done: bool,
+    saved: bool,
+    privacy: bool,
+    lock: bool,
+    audio: bool,
+    toolbar: bool,
+    hud: bool,
+    tearing: bool,
+}
+
+unsafe extern "system" fn settings_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return 0;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsModalState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as i32;
+            if id == DLG_BTN_SAVE {
+                st.privacy = SendMessageW(GetDlgItem(hwnd, DLG_CHK_PRIVACY), BM_GETCHECK, 0, 0) != 0;
+                st.lock = SendMessageW(GetDlgItem(hwnd, DLG_CHK_LOCK), BM_GETCHECK, 0, 0) != 0;
+                st.audio = SendMessageW(GetDlgItem(hwnd, DLG_CHK_AUDIO), BM_GETCHECK, 0, 0) != 0;
+                st.toolbar = SendMessageW(GetDlgItem(hwnd, DLG_CHK_TOOLBAR), BM_GETCHECK, 0, 0) != 0;
+                st.hud = SendMessageW(GetDlgItem(hwnd, DLG_CHK_HUD), BM_GETCHECK, 0, 0) != 0;
+                st.tearing = SendMessageW(GetDlgItem(hwnd, DLG_CHK_TEARING), BM_GETCHECK, 0, 0) != 0;
+                st.saved = true;
+                st.done = true;
+                // Re-enable owner BEFORE destroying modal so Windows keeps our viewer in foreground!
+                if IsWindow(st.owner) != 0 {
+                    EnableWindow(st.owner, 1);
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if id == DLG_BTN_CANCEL || id == IDCANCEL {
+                st.done = true;
+                if IsWindow(st.owner) != 0 {
+                    EnableWindow(st.owner, 1);
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            0
+        }
+        WM_CLOSE => {
+            st.done = true;
+            if IsWindow(st.owner) != 0 {
+                EnableWindow(st.owner, 1);
+            }
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            st.done = true;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn show_settings_modal(owner: HWND, shared: &ViewerShared) {
+    if shared.settings_open.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct ResetGuard<'a>(&'a AtomicBool);
+    impl Drop for ResetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _guard = ResetGuard(&shared.settings_open);
+
+    shared.release_all_remote();
+
+    let instance = GetModuleHandleW(null());
+    let cls = wide("ComputerMirrorV2SettingsModal");
+    let wc = WNDCLASSW {
+        hInstance: instance,
+        hIcon: LoadIconW(instance, 1usize as _),
+        lpszClassName: cls.as_ptr(),
+        lpfnWndProc: Some(settings_wndproc),
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hbrBackground: (COLOR_WINDOW + 1) as _,
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+
+    let dpi = window_dpi(owner);
+    let s = |px: i32| ((px * dpi) + 48) / 96;
+
+    let mut state = SettingsModalState {
+        owner,
+        done: false,
+        saved: false,
+        privacy: shared.privacy_curtain.load(Ordering::Relaxed),
+        lock: shared.lock_on_disconnect.load(Ordering::Relaxed),
+        audio: shared.audio_enabled.load(Ordering::Relaxed),
+        toolbar: shared.toolbar_visible.load(Ordering::Relaxed),
+        hud: shared.hud_visible.load(Ordering::Relaxed),
+        tearing: shared.allow_tearing.load(Ordering::Relaxed),
+    };
+
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: s(430),
+        bottom: s(320),
+    };
+    AdjustWindowRectEx(&mut rc, style, 0, WS_EX_DLGMODALFRAME);
+    let ww = rc.right - rc.left;
+    let wh = rc.bottom - rc.top;
+
+    let mut owr = RECT::default();
+    GetWindowRect(owner, &mut owr);
+    let mut x = owr.left + ((owr.right - owr.left) - ww) / 2;
+    let mut y = owr.top + ((owr.bottom - owr.top) - wh) / 2;
+    let mon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    if !mon.is_null() {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi) != 0 {
+            let max_x = (mi.rcWork.right - ww).max(mi.rcWork.left);
+            let max_y = (mi.rcWork.bottom - wh).max(mi.rcWork.top);
+            x = x.clamp(mi.rcWork.left, max_x);
+            y = y.clamp(mi.rcWork.top, max_y);
+        }
+    }
+
+    let ft_hwnd = shared.file_ui.window_hwnd();
+    if !ft_hwnd.is_null() && IsWindow(ft_hwnd) != 0 {
+        EnableWindow(ft_hwnd, 0);
+    }
+    EnableWindow(owner, 0);
+    let dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        cls.as_ptr(),
+        wide("Computer Mirror v2 · 환경설정").as_ptr(),
+        style,
+        x,
+        y,
+        ww,
+        wh,
+        owner,
+        null_mut(),
+        instance,
+        (&mut state as *mut SettingsModalState).cast(),
+    );
+    if dlg.is_null() {
+        if !ft_hwnd.is_null() && IsWindow(ft_hwnd) != 0 {
+            EnableWindow(ft_hwnd, 1);
+        }
+        if IsWindow(owner) != 0 {
+            EnableWindow(owner, 1);
+        }
+        return;
+    }
+
+    let font = CreateFontW(
+        -s(13),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        wide("Malgun Gothic").as_ptr(),
+    );
+    let bold_font = CreateFontW(
+        -s(13),
+        0,
+        0,
+        0,
+        700,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        wide("Malgun Gothic").as_ptr(),
+    );
+
+    let add_label = |text: &str, y_px: i32, bold: bool| {
+        let h = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            wide(text).as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            s(20),
+            s(y_px),
+            s(390),
+            s(20),
+            dlg,
+            null_mut(),
+            instance,
+            null(),
+        );
+        SendMessageW(h, WM_SETFONT, (if bold { bold_font } else { font }) as usize, 1);
+    };
+
+    let add_check = |id: i32, text: &str, y_px: i32, checked: bool| {
+        let h = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            s(24),
+            s(y_px),
+            s(384),
+            s(24),
+            dlg,
+            id as usize as _,
+            instance,
+            null(),
+        );
+        SendMessageW(h, WM_SETFONT, font as usize, 1);
+        SendMessageW(h, BM_SETCHECK, if checked { 1 } else { 0 }, 0);
+    };
+
+    add_label("호스트 보안 및 오디오 (실시간 즉시 적용)", 16, true);
+    add_check(
+        DLG_CHK_PRIVACY,
+        "원격 중 호스트 화면 검게 가리기 (긴급 해제: Ctrl+Alt+Shift+P)",
+        40,
+        state.privacy,
+    );
+    add_check(
+        DLG_CHK_LOCK,
+        "원격 종료 시 호스트 PC 자동 잠금 (Win+L / macOS 잠금)",
+        68,
+        state.lock,
+    );
+    add_check(
+        DLG_CHK_AUDIO,
+        "원격 오디오 스트리밍 (48kHz 스테레오 · 단축키: Ctrl+Shift+A)",
+        96,
+        state.audio,
+    );
+
+    add_label("뷰어 표시 및 성능", 136, true);
+    add_check(
+        DLG_CHK_TOOLBAR,
+        "상단 메뉴 바 표시 (단축키: F10 또는 Ctrl+Shift+B)",
+        160,
+        state.toolbar,
+    );
+    add_check(
+        DLG_CHK_HUD,
+        "실시간 성능·지연 HUD 표시 (단축키: Ctrl+Shift+O)",
+        188,
+        state.hud,
+    );
+    add_check(
+        DLG_CHK_TEARING,
+        "즉시 프레젠테이션 허용 (Allow Tearing · 재연결 시 적용)",
+        216,
+        state.tearing,
+    );
+
+    let save_btn = CreateWindowExW(
+        0,
+        wide("BUTTON").as_ptr(),
+        wide("적용 및 저장").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        s(214),
+        s(264),
+        s(106),
+        s(32),
+        dlg,
+        DLG_BTN_SAVE as usize as _,
+        instance,
+        null(),
+    );
+    SendMessageW(save_btn, WM_SETFONT, bold_font as usize, 1);
+
+    let cancel_btn = CreateWindowExW(
+        0,
+        wide("BUTTON").as_ptr(),
+        wide("취소").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+        s(328),
+        s(264),
+        s(82),
+        s(32),
+        dlg,
+        DLG_BTN_CANCEL as usize as _,
+        instance,
+        null(),
+    );
+    SendMessageW(cancel_btn, WM_SETFONT, font as usize, 1);
+
+    ShowWindow(dlg, SW_SHOW);
+    SetForegroundWindow(dlg);
+    SetFocus(save_btn);
+
+    let mut msg = MSG::default();
+    let mut quit_code: Option<i32> = None;
+    while !state.done {
+        let gm = GetMessageW(&mut msg, null_mut(), 0, 0);
+        if gm == 0 {
+            quit_code = Some(msg.wParam as i32);
+            break;
+        }
+        if gm < 0 {
+            break;
+        }
+        if msg.message == WM_KEYDOWN && msg.wParam as u16 == VK_ESCAPE {
+            SendMessageW(dlg, WM_CLOSE, 0, 0);
+            continue;
+        }
+        if msg.message == WM_KEYDOWN && msg.wParam as u16 == VK_RETURN {
+            let cmd = if GetFocus() == cancel_btn {
+                DLG_BTN_CANCEL
+            } else {
+                DLG_BTN_SAVE
+            };
+            SendMessageW(dlg, WM_COMMAND, cmd as usize, 0);
+            continue;
+        }
+        if IsDialogMessageW(dlg, &msg) == 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // Ensure owner & modeless file window are enabled BEFORE destroying modal,
+    // and destroy modal BEFORE freeing fonts / stack state!
+    if !ft_hwnd.is_null() && IsWindow(ft_hwnd) != 0 {
+        EnableWindow(ft_hwnd, 1);
+    }
+    if IsWindow(owner) != 0 {
+        EnableWindow(owner, 1);
+    }
+    if IsWindow(dlg) != 0 {
+        DestroyWindow(dlg);
+    }
+    DeleteObject(font as _);
+    DeleteObject(bold_font as _);
+
+    if let Some(code) = quit_code {
+        PostQuitMessage(code);
+        return;
+    }
+    if IsWindow(owner) != 0 {
+        SetForegroundWindow(owner);
+        SetFocus(owner);
+    }
+
+    if state.saved && IsWindow(owner) != 0 {
+        shared.privacy_curtain.store(state.privacy, Ordering::Relaxed);
+        shared.lock_on_disconnect.store(state.lock, Ordering::Relaxed);
+        shared.audio_enabled.store(state.audio, Ordering::Release);
+        shared.allow_tearing.store(state.tearing, Ordering::Relaxed);
+        shared.send_host_policy();
+
+        if shared.toolbar_visible.load(Ordering::Relaxed) != state.toolbar {
+            toggle_toolbar(owner, shared);
+        }
+        shared.hud_visible.store(state.hud, Ordering::Relaxed);
+        reposition_hud(owner, shared);
+        refresh_bar(shared);
+
+        // Persist ONLY file-backed preferences (never serialize COMPUTER_MIRROR_* env secrets to disk).
+        let mut cfg = AppConfig::load_file_only(shared.cfg_path.as_deref());
+        cfg.privacy_curtain = state.privacy;
+        cfg.lock_on_disconnect = state.lock;
+        cfg.audio_enabled = state.audio;
+        cfg.show_toolbar = state.toolbar;
+        cfg.show_hud = state.hud;
+        cfg.allow_tearing = state.tearing;
+        let _ = cfg.save(shared.cfg_path.as_deref());
+    }
+}
+
+fn create_viewer_windows(shared: &Arc<ViewerShared>) -> io::Result<(HWND, HWND, HWND, HWND)> {
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let main_class = wide("ComputerMirrorV2Viewer");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            hInstance: instance,
+            hIcon: LoadIconW(instance, 1usize as _),
+            lpszClassName: main_class.as_ptr(),
+            lpfnWndProc: Some(viewer_wndproc),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: GetStockObject(BLACK_BRUSH) as _,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let bar_class = wide("ComputerMirrorV2TopBar");
+        let bwc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            hInstance: instance,
+            lpszClassName: bar_class.as_ptr(),
+            lpfnWndProc: Some(bar_wndproc),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            ..Default::default()
+        };
+        RegisterClassW(&bwc);
+
+        let video_class = wide("ComputerMirrorV2VideoPane");
+        let vwc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            hInstance: instance,
+            lpszClassName: video_class.as_ptr(),
+            lpfnWndProc: Some(video_wndproc),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: GetStockObject(BLACK_BRUSH) as _,
+            ..Default::default()
+        };
+        RegisterClassW(&vwc);
+
+        let w = shared.win_w.load(Ordering::Relaxed) as i32;
+        let h = shared.win_h.load(Ordering::Relaxed) as i32;
+        let sx = GetSystemMetrics(SM_CXSCREEN);
+        let sy = GetSystemMetrics(SM_CYSCREEN);
+        let x = ((sx - w) / 2).max(0);
+        let y = ((sy - h) / 2).max(0);
+        let title = wide(&format!(
+            "Computer Mirror v2 · {}   |   조작 중   ·   F9 적정맞춤 · F10 상단바 · F11 전체화면",
+            shared.host_name
+        ));
+        let hwnd = CreateWindowExW(
+            0,
+            main_class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+            x,
+            y,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            instance,
+            Arc::as_ptr(shared) as *const _,
+        );
+        if hwnd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut cr = RECT::default();
+        GetClientRect(hwnd, &mut cr);
+        let cw = (cr.right - cr.left).max(1);
+        let ch = (cr.bottom - cr.top).max(1);
+        let bar_h = active_bar_height(hwnd, shared).min(ch.saturating_sub(1));
+
+        // Non-occluding sleek top bar child window (sits ABOVE the video viewport, never over it).
+        let bar_hwnd = CreateWindowExW(
+            0,
+            bar_class.as_ptr(),
+            wide("TopBar").as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            cw,
+            bar_h,
+            hwnd,
+            null_mut(),
+            instance,
+            Arc::as_ptr(shared) as *const _,
+        );
+
+        // Dedicated video viewport child window owning the D3D11 Flip-Discard SwapChain.
+        let video_hwnd = CreateWindowExW(
+            0,
+            video_class.as_ptr(),
+            wide("VideoPane").as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            bar_h,
+            cw,
+            (ch - bar_h).max(1),
+            hwnd,
+            null_mut(),
+            instance,
+            Arc::as_ptr(shared) as *const _,
+        );
+        if video_hwnd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Translucent click-through HUD overlay window (0 impact on D3D11 SwapChain presentation!).
+        let hud_class = wide("ComputerMirrorV2Hud");
+        let hwc = WNDCLASSW {
+            hInstance: instance,
+            lpszClassName: hud_class.as_ptr(),
+            lpfnWndProc: Some(hud_wndproc),
+            ..Default::default()
+        };
+        RegisterClassW(&hwc);
+        let hud_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            hud_class.as_ptr(),
+            wide("HUD").as_ptr(),
+            WS_POPUP,
+            x + 10,
+            y + bar_h + 10,
+            920,
+            46,
+            hwnd,
+            null_mut(),
+            instance,
+            Arc::as_ptr(shared) as *const _,
+        );
+        if !hud_hwnd.is_null() {
+            SetLayeredWindowAttributes(hud_hwnd, 0, 215, LWA_ALPHA);
+            if shared.hud_visible.load(Ordering::Relaxed) {
+                ShowWindow(hud_hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        // Enable direct Explorer Drag & Drop onto the viewer window and video viewport!
+        enable_drag_drop(hwnd);
+        enable_drag_drop(bar_hwnd);
+        enable_drag_drop(video_hwnd);
+        Ok((hwnd, bar_hwnd, video_hwnd, hud_hwnd))
+    }
+}
+
+unsafe extern "system" fn bar_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return 0;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ViewerShared;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let shared = &*ptr;
+
+    match msg {
+        WM_ERASEBKGND => 1,
+        // Never steal keyboard focus from the main viewer window when clicking toolbar buttons!
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_SETCURSOR => {
+            let hover = shared.bar_hover_id.load(Ordering::Relaxed);
+            let id = if hover != 0 { IDC_HAND } else { IDC_ARROW };
+            let hcur = LoadCursorW(null_mut(), id);
+            if !hcur.is_null() {
+                SetCursor(hcur);
+            }
+            1
+        }
+        WM_MOUSEMOVE => {
+            let cx = (lp & 0xFFFF) as i16 as i32;
+            let cy = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let mut cr = RECT::default();
+            GetClientRect(hwnd, &mut cr);
+            let main_hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+            let dpi = if !main_hwnd.is_null() { window_dpi(main_hwnd) } else { 96 };
+            let btns = compute_bar_buttons(cr.right - cr.left, cr.bottom - cr.top, dpi, shared);
+            let hit = btns
+                .iter()
+                .find(|b| cx >= b.rect.left && cx < b.rect.right && cy >= b.rect.top && cy < b.rect.bottom)
+                .map(|b| b.id)
+                .unwrap_or(0);
+            if shared.bar_hover_id.swap(hit, Ordering::Relaxed) != hit {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            if !shared.bar_tracking.swap(true, Ordering::Relaxed) {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            shared.bar_tracking.store(false, Ordering::Relaxed);
+            if shared.bar_hover_id.swap(0, Ordering::Relaxed) != 0 {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_DROPFILES => {
+            let paths = extract_dropped_paths(wp as HDROP);
+            if !paths.is_empty() {
+                shared.file_ui.enqueue_upload(paths, true);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let cx = (lp & 0xFFFF) as i16 as i32;
+            let cy = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let mut cr = RECT::default();
+            GetClientRect(hwnd, &mut cr);
+            let main_hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+            if main_hwnd.is_null() {
+                return 0;
+            }
+            let dpi = window_dpi(main_hwnd);
+            let btns = compute_bar_buttons(cr.right - cr.left, cr.bottom - cr.top, dpi, shared);
+            if let Some(btn) = btns
+                .iter()
+                .find(|b| cx >= b.rect.left && cx < b.rect.right && cy >= b.rect.top && cy < b.rect.bottom)
+            {
+                match btn.id {
+                    BTN_SMART_FIT => {
+                        apply_window_size_preset(main_hwnd, shared, WindowSizePreset::SmartFit);
+                    }
+                    BTN_SIZE_MENU => {
+                        show_size_popup_menu(hwnd, main_hwnd, shared, btn.rect);
+                    }
+                    BTN_TRIM_BARS => {
+                        apply_window_size_preset(main_hwnd, shared, WindowSizePreset::TrimCurrent);
+                    }
+                    BTN_HUD => {
+                        let next = !shared.hud_visible.load(Ordering::Relaxed);
+                        shared.hud_visible.store(next, Ordering::Relaxed);
+                        reposition_hud(main_hwnd, shared);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    BTN_AUDIO => {
+                        let next = !shared.audio_enabled.load(Ordering::Relaxed);
+                        shared.audio_enabled.store(next, Ordering::Release);
+                        shared.send_host_policy();
+                        reposition_hud(main_hwnd, shared);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    BTN_MONITOR => {
+                        shared.cycle_monitor();
+                    }
+                    BTN_FULLSCREEN => {
+                        toggle_fullscreen(main_hwnd, shared);
+                    }
+                    BTN_SETTINGS => {
+                        show_settings_modal(main_hwnd, shared);
+                    }
+                    BTN_FILES => {
+                        shared.release_all_remote();
+                        shared.file_ui.open_or_focus_window(main_hwnd);
+                        return 0;
+                    }
+                    BTN_CONTROL => {
+                        let next = !shared.control_enabled.load(Ordering::Relaxed);
+                        if !next {
+                            shared.release_all_remote();
+                        }
+                        shared.control_enabled.store(next, Ordering::Relaxed);
+                        PostMessageW(main_hwnd, WM_APP_TITLE, 0, 0);
+                        PostMessageW(main_hwnd, WM_APP_HUD, 0, 0);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    _ => {}
+                }
+                SetFocus(main_hwnd);
+            }
+            0
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mut cr = RECT::default();
+            GetClientRect(hwnd, &mut cr);
+            let w = (cr.right - cr.left).max(1);
+            let h = (cr.bottom - cr.top).max(1);
+            let main_hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+            let dpi = if !main_hwnd.is_null() { window_dpi(main_hwnd) } else { 96 };
+            let s = |px: i32| ((px * dpi) + 48) / 96;
+
+            // Off-screen double buffer for 0-flicker rendering.
+            let mem_dc = CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc, w, h);
+            let old_bmp = SelectObject(mem_dc, bmp as _);
+
+            // Background: sleek dark slate RGB(22, 27, 34) -> COLORREF 0x00221B16
+            let bg_brush = CreateSolidBrush(0x0022_1B16);
+            FillRect(mem_dc, &cr, bg_brush);
+            DeleteObject(bg_brush as _);
+
+            // Subtle 1px bottom hairline RGB(45, 53, 64)
+            let line_pen = CreatePen(PS_SOLID as i32, 1, 0x0040_352D);
+            let old_pen = SelectObject(mem_dc, line_pen as _);
+            MoveToEx(mem_dc, 0, h - 1, null_mut());
+            LineTo(mem_dc, w, h - 1);
+            SelectObject(mem_dc, old_pen);
+            DeleteObject(line_pen as _);
+
+            let font = CreateFontW(
+                -s(12),
+                0,
+                0,
+                0,
+                500,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide("Segoe UI").as_ptr(),
+            );
+            let old_font = SelectObject(mem_dc, font as _);
+            SetBkMode(mem_dc, TRANSPARENT as i32);
+
+            let hover = shared.bar_hover_id.load(Ordering::Relaxed);
+            let btns = compute_bar_buttons(w, h, dpi, shared);
+            let radius = s(6);
+
+            for b in btns {
+                let is_hover = hover == b.id;
+                let (fill_col, border_col, text_col) = if b.primary {
+                    if is_hover {
+                        (0x008A_5728, 0x00B8_7A3D, 0x00FF_FFFF) // Rich steel-blue hover
+                    } else {
+                        (0x006E_441E, 0x0099_642F, 0x00F5_F8FC) // Primary accent pill
+                    }
+                } else if b.active {
+                    if is_hover {
+                        (0x0052_3C29, 0x007E_5E42, 0x00FF_FFFF)
+                    } else {
+                        (0x0042_3020, 0x006A_4E35, 0x00EA_F2FF)
+                    }
+                } else if is_hover {
+                    (0x003D_3128, 0x0058_493C, 0x00FF_FFFF)
+                } else {
+                    (0x002E_251E, 0x0043_372E, 0x00DC_E3EB)
+                };
+
+                let br = CreateSolidBrush(fill_col);
+                let pn = CreatePen(PS_SOLID as i32, 1, border_col);
+                let ob = SelectObject(mem_dc, br as _);
+                let op = SelectObject(mem_dc, pn as _);
+                RoundRect(
+                    mem_dc,
+                    b.rect.left,
+                    b.rect.top,
+                    b.rect.right,
+                    b.rect.bottom,
+                    radius,
+                    radius,
+                );
+                SelectObject(mem_dc, ob);
+                SelectObject(mem_dc, op);
+                DeleteObject(br as _);
+                DeleteObject(pn as _);
+
+                let mut tr = b.rect;
+                if let Some(dot_col) = b.dot_color {
+                    let dot_r = s(4).max(3);
+                    let cy = (b.rect.top + b.rect.bottom) / 2;
+                    let cx = b.rect.left + s(12);
+                    let dbr = CreateSolidBrush(dot_col);
+                    let dpn = CreatePen(PS_SOLID as i32, 1, dot_col);
+                    let odb = SelectObject(mem_dc, dbr as _);
+                    let odp = SelectObject(mem_dc, dpn as _);
+                    Ellipse(mem_dc, cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r);
+                    SelectObject(mem_dc, odb);
+                    SelectObject(mem_dc, odp);
+                    DeleteObject(dbr as _);
+                    DeleteObject(dpn as _);
+                    tr.left += s(14);
+                }
+
+                SetTextColor(mem_dc, text_col);
+                let wlabel = wide(b.label);
+                DrawTextW(
+                    mem_dc,
+                    wlabel.as_ptr(),
+                    -1,
+                    &mut tr,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            SelectObject(mem_dc, old_font);
+            DeleteObject(font as _);
+
+            BitBlt(dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(bmp as _);
+            DeleteDC(mem_dc);
+
+            EndPaint(hwnd, &mut ps);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn video_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return 0;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ViewerShared;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let shared = &*ptr;
+
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_DROPFILES => {
+            let paths = extract_dropped_paths(wp as HDROP);
+            if !paths.is_empty() {
+                shared.file_ui.enqueue_upload(paths, true);
+            }
+            0
+        }
+        WM_APP_CURSOR | WM_SETCURSOR => {
+            if msg == WM_SETCURSOR && (lp & 0xFFFF) as u32 != HTCLIENT {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            let shape = if shared.control_enabled.load(Ordering::Relaxed) {
+                (shared.cursor_shape.load(Ordering::Relaxed) as usize).min(CURSOR_IDS.len() - 1)
+            } else {
+                0
+            };
+            let hcur = LoadCursorW(null_mut(), CURSOR_IDS[shape]);
+            if !hcur.is_null() {
+                SetCursor(hcur);
+            }
+            1
+        }
+        WM_MOUSEMOVE => {
+            let cx = (lp & 0xFFFF) as i16 as i32;
+            let cy = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            if shared.alt_pan_dragging.load(Ordering::Relaxed) {
+                let mut last = shared.alt_pan_last.lock().unwrap();
+                let dx = cx - last.0;
+                let dy = cy - last.1;
+                *last = (cx, cy);
+                let vw = (shared.view.right.load(Ordering::Relaxed)
+                    - shared.view.left.load(Ordering::Relaxed))
+                .max(1);
+                let vh = (shared.view.bottom.load(Ordering::Relaxed)
+                    - shared.view.top.load(Ordering::Relaxed))
+                .max(1);
+                let px = shared.view.pan_x_milli.load(Ordering::Relaxed) - (dx * 1000 / vw);
+                let py = shared.view.pan_y_milli.load(Ordering::Relaxed) - (dy * 1000 / vh);
+                shared.view.pan_x_milli.store(px.clamp(-500, 500), Ordering::Relaxed);
+                shared.view.pan_y_milli.store(py.clamp(-500, 500), Ordering::Relaxed);
+                return 0;
+            }
+            let buttons = shared.mouse_buttons.load(Ordering::Relaxed);
+            if let Some((nx, ny)) = shared.map_client_to_norm(cx, cy, buttons != 0) {
+                shared.send_mouse_packet(MousePacket {
+                    seq: 0,
+                    x_norm: nx,
+                    y_norm: ny,
+                    dx: 0,
+                    dy: 0,
+                    buttons,
+                    wheel_v: 0,
+                    wheel_h: 0,
+                    flags: MOUSE_FLAG_ABS,
+                });
+            }
+            0
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+        | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let main_hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+            let cx = (lp & 0xFFFF) as i16 as i32;
+            let cy = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let (bit, is_down) = match msg {
+                WM_LBUTTONDOWN => (1u8, true),
+                WM_LBUTTONUP => (1u8, false),
+                WM_RBUTTONDOWN => (2u8, true),
+                WM_RBUTTONUP => (2u8, false),
+                WM_MBUTTONDOWN => (4u8, true),
+                WM_MBUTTONUP => (4u8, false),
+                WM_XBUTTONDOWN => (if ((wp >> 16) & 0xFFFF) == 1 { 8 } else { 16 }, true),
+                _ => (if ((wp >> 16) & 0xFFFF) == 1 { 8 } else { 16 }, false),
+            };
+            if is_down && !main_hwnd.is_null() {
+                SetFocus(main_hwnd);
+            }
+            // Alt + Left-Drag pans smoothly when zoomed in!
+            let alt_down = GetKeyState(VK_MENU as i32) < 0;
+            if bit == 1 && is_down && alt_down && shared.view.zoom_pct.load(Ordering::Relaxed) > 100
+            {
+                shared.alt_pan_dragging.store(true, Ordering::Relaxed);
+                *shared.alt_pan_last.lock().unwrap() = (cx, cy);
+                SetCapture(hwnd);
+                return 0;
+            }
+            if bit == 1 && !is_down && shared.alt_pan_dragging.swap(false, Ordering::Relaxed) {
+                ReleaseCapture();
+                return 0;
+            }
+            let prev = shared.mouse_buttons.load(Ordering::Relaxed);
+            let Some((nx, ny)) = shared.map_client_to_norm(cx, cy, !is_down || prev != 0) else {
+                return 0;
+            };
+            if is_down {
+                SetCapture(hwnd);
+            }
+            let next = if is_down { prev | bit } else { prev & !bit };
+            if next == 0 {
+                ReleaseCapture();
+            }
+            shared.mouse_buttons.store(next, Ordering::Relaxed);
+            shared.send_mouse_packet(MousePacket {
+                seq: 0,
+                x_norm: nx,
+                y_norm: ny,
+                dx: 0,
+                dy: 0,
+                buttons: next,
+                wheel_v: 0,
+                wheel_h: 0,
+                flags: MOUSE_FLAG_ABS | MOUSE_FLAG_EDGE,
+            });
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn hud_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return 0;
+    }
+    if msg == WM_PAINT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ViewerShared;
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let bg = CreateSolidBrush(0x001E_1915); // Deep dark slate RGB(21,25,30)
+        FillRect(dc, &ps.rcPaint, bg);
+        DeleteObject(bg as _);
+        if !ptr.is_null() {
+            let shared = &*ptr;
+            let text = shared.hud_text();
+            let font = CreateFontW(
+                -13,
+                0,
+                0,
+                0,
+                500,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide("Consolas").as_ptr(),
+            );
+            let old = SelectObject(dc, font as _);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, 0x00F2_F5F8);
+            let mut r = ps.rcPaint;
+            r.left += 10;
+            r.top += 6;
+            r.right -= 8;
+            let wtext = wide(&text);
+            DrawTextW(dc, wtext.as_ptr(), -1, &mut r, DT_LEFT | DT_NOPREFIX);
+            SelectObject(dc, old);
+            DeleteObject(font as _);
+        }
+        EndPaint(hwnd, &mut ps);
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+unsafe extern "system" fn viewer_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return 0;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ViewerShared;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let shared = &*ptr;
+
+    match msg {
+        WM_SIZE => {
+            layout_viewer_children(hwnd, shared);
+            0
+        }
+        WM_DPICHANGED => {
+            let suggested = lp as *const RECT;
+            if !suggested.is_null() {
+                let r = &*suggested;
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            layout_viewer_children(hwnd, shared);
+            0
+        }
+        WM_MOVE => {
+            reposition_hud(hwnd, shared);
+            0
+        }
+        WM_APP_HUD => {
+            reposition_hud(hwnd, shared);
+            refresh_bar(shared);
+            0
+        }
+        WM_APP_BAR_REFRESH => {
+            refresh_bar(shared);
+            0
+        }
+        WM_APP_AUTO_FIT => {
+            if !shared.is_fullscreen.load(Ordering::Relaxed) && IsZoomed(hwnd) == 0 {
+                apply_window_size_preset(hwnd, shared, WindowSizePreset::SmartFit);
+            }
+            0
+        }
+        WM_APP_TITLE => {
+            let mode = if shared.control_enabled.load(Ordering::Relaxed) {
+                "조작 중 · 클립보드 공유"
+            } else {
+                "보기 전용"
+            };
+            let title = wide(&format!(
+                "Computer Mirror v2 · {}   |   {}   ·   F9 적정맞춤 · F10 상단바 · F11 전체화면",
+                shared.host_name, mode
+            ));
+            SetWindowTextW(hwnd, title.as_ptr());
+            refresh_bar(shared);
+            0
+        }
+        WM_APP_CURSOR => {
+            let v = shared.video_hwnd_raw.load(Ordering::Relaxed) as HWND;
+            if !v.is_null() {
+                PostMessageW(v, WM_APP_CURSOR, 0, 0);
+            }
+            1
+        }
+        WM_DROPFILES => {
+            let paths = extract_dropped_paths(wp as HDROP);
+            if !paths.is_empty() {
+                shared.file_ui.enqueue_upload(paths, true);
+            }
+            0
+        }
+        WM_KILLFOCUS => {
+            shared.release_all_remote();
+            0
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let delta = ((wp >> 16) & 0xFFFF) as i16;
+            let mut pt = POINT {
+                x: (lp & 0xFFFF) as i16 as i32,
+                y: ((lp >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let target = {
+                let v = shared.video_hwnd_raw.load(Ordering::Relaxed) as HWND;
+                if !v.is_null() { v } else { hwnd }
+            };
+            ScreenToClient(target, &mut pt);
+            let buttons = shared.mouse_buttons.load(Ordering::Relaxed);
+            if let Some((nx, ny)) = shared.map_client_to_norm(pt.x, pt.y, true) {
+                let (wv, wh) = if msg == WM_MOUSEWHEEL {
+                    (delta, 0)
+                } else {
+                    (0, delta)
+                };
+                shared.send_mouse_packet(MousePacket {
+                    seq: 0,
+                    x_norm: nx,
+                    y_norm: ny,
+                    dx: 0,
+                    dy: 0,
+                    buttons,
+                    wheel_v: wv,
+                    wheel_h: wh,
+                    flags: MOUSE_FLAG_ABS | MOUSE_FLAG_EDGE,
+                });
+            }
+            0
+        }
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_repeat = is_down && (((lp >> 30) & 1) != 0);
+            let vk = (wp & 0xFFFF) as u16;
+            let scancode = ((lp >> 16) & 0xFF) as u16;
+            let extended = ((lp >> 24) & 1) != 0;
+            let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT as i32) < 0;
+            let alt = GetKeyState(VK_MENU as i32) < 0;
+
+            // Suppress orphan KeyUp for ANY key consumed locally as a viewer hotkey.
+            if !is_down && (vk as usize) < 256 {
+                let mut sup = shared.suppressed_keyups.lock().unwrap();
+                if sup[vk as usize] {
+                    sup[vk as usize] = false;
+                    return 0;
+                }
+            }
+            let mark_suppressed = |v: u16| {
+                if (v as usize) < 256 {
+                    shared.suppressed_keyups.lock().unwrap()[v as usize] = true;
+                }
+            };
+
+            // Local viewer hotkeys (handled on keydown only; ignore key-repeat for toggles/modals).
+            if is_down {
+                if alt && !ctrl && vk == VK_F4 {
+                    mark_suppressed(vk);
+                    if !is_repeat {
+                        DestroyWindow(hwnd);
+                    }
+                    return 0;
+                }
+                if !ctrl && !alt && !shift && vk == VK_F8 {
+                    mark_suppressed(vk);
+                    if !is_repeat {
+                        let next = !shared.control_enabled.load(Ordering::Relaxed);
+                        if !next {
+                            shared.release_all_remote();
+                        }
+                        shared.control_enabled.store(next, Ordering::Relaxed);
+                        PostMessageW(hwnd, WM_APP_TITLE, 0, 0);
+                        PostMessageW(hwnd, WM_APP_HUD, 0, 0);
+                    }
+                    return 0;
+                }
+                if !ctrl && !alt && !shift && vk == VK_F9 {
+                    mark_suppressed(vk);
+                    if !is_repeat {
+                        apply_window_size_preset(hwnd, shared, WindowSizePreset::SmartFit);
+                    }
+                    return 0;
+                }
+                if (!ctrl && !alt && !shift && vk == VK_F10)
+                    || (ctrl && shift && !alt && vk == b'B' as u16)
+                {
+                    mark_suppressed(vk);
+                    if !is_repeat {
+                        if ctrl || shift {
+                            shared.release_all_remote();
+                        }
+                        toggle_toolbar(hwnd, shared);
+                    }
+                    return 0;
+                }
+                if ctrl && !alt && !shift && vk == VK_OEM_COMMA {
+                    mark_suppressed(vk);
+                    if !is_repeat {
+                        show_settings_modal(hwnd, shared);
+                    }
+                    return 0;
+                }
+                if ctrl && shift && !alt && vk == b'9' as u16 {
+                    mark_suppressed(vk);
+                    if !is_repeat {
+                        shared.release_all_remote();
+                        apply_window_size_preset(hwnd, shared, WindowSizePreset::MaxFit);
+                    }
+                    return 0;
+                }
+                if (!ctrl && !alt && !shift && vk == VK_F11)
+                    || (ctrl && alt && !shift && vk == b'F' as u16)
+                {
+                    mark_suppressed(vk);
+                    if !is_repeat {
+                        if ctrl || alt {
+                            shared.release_all_remote();
+                        }
+                        toggle_fullscreen(hwnd, shared);
+                    }
+                    return 0;
+                }
+                if ctrl && shift && !alt && vk == b'O' as u16 {
+                    mark_suppressed(vk);
+                    if !is_repeat {
+                        shared.release_all_remote();
+                        let next = !shared.hud_visible.load(Ordering::Relaxed);
+                        shared.hud_visible.store(next, Ordering::Relaxed);
+                        reposition_hud(hwnd, shared);
+                        refresh_bar(shared);
+                    }
+                    return 0;
+                }
+                if ctrl && shift && !alt && vk == b'A' as u16 {
+                    mark_suppressed(vk);
+                    if !is_repeat {
+                        shared.release_all_remote();
+                        let next = !shared.audio_enabled.load(Ordering::Relaxed);
+                        shared.audio_enabled.store(next, Ordering::Release);
+                        shared.send_host_policy();
+                        reposition_hud(hwnd, shared);
+                        refresh_bar(shared);
+                    }
+                    return 0;
+                }
+                if ctrl && shift && !alt && vk == b'T' as u16 {
+                    mark_suppressed(vk);
+                    if !is_repeat {
+                        shared.release_all_remote();
+                        shared.file_ui.open_or_focus_window(hwnd);
+                    }
+                    return 0;
+                }
+                if ctrl && shift && !alt && vk == b'M' as u16 {
+                    mark_suppressed(vk);
+                    if !is_repeat {
+                        shared.release_all_remote();
+                        shared.cycle_monitor();
+                    }
+                    return 0;
+                }
+                // Zoom controls: Alt+= / Alt+- / Alt+0
+                if alt && !ctrl && !shift && (vk == 0xBB || vk == 0xBD || vk == b'0' as u16) {
+                    mark_suppressed(vk);
+                    if !is_repeat {
+                        shared.release_all_remote();
+                    }
+                    let cur = shared.view.zoom_pct.load(Ordering::Relaxed);
+                    let next = match vk {
+                        0xBB => (cur + 25).min(400),
+                        0xBD => cur.saturating_sub(25).max(100),
+                        _ => 100,
+                    };
+                    shared.view.zoom_pct.store(next, Ordering::Relaxed);
+                    if next == 100 {
+                        shared.view.pan_x_milli.store(0, Ordering::Relaxed);
+                        shared.view.pan_y_milli.store(0, Ordering::Relaxed);
+                    }
+                    return 0;
+                }
+            }
+
+            // Pass physical scancode (and VK for Hangul/Hanja) straight to remote host!
+            let send_scan = if vk == VK_HANGUL || vk == VK_HANJA {
+                0 // Use exact VK for Korean IME toggle so it works across any physical layout.
+            } else {
+                scancode
+            };
+            let mut flags = 0u8;
+            if is_down {
+                flags |= KEY_FLAG_DOWN;
+            }
+            if extended {
+                flags |= KEY_FLAG_EXTENDED;
+            }
+            shared.send_key(KeyEvent {
+                flags,
+                scancode: send_scan,
+                vk,
+            });
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            shared.running.store(false, Ordering::Relaxed);
+            shared.file_ui.close_window();
+            let hud = shared.hud_hwnd_raw.load(Ordering::Relaxed) as HWND;
+            if !hud.is_null() {
+                DestroyWindow(hud);
+            }
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_imports(_: HashMap<u32, u32>, _: AppConfig, _: SocketAddr) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_fit_accounts_for_toolbar_and_work_area_without_letterbox() {
+        // 1920x1200 screen with 48px taskbar -> work area 1920x1152; nc=(16,39), bar=34.
+        let r = compute_fitted_window_rect(
+            0, 0, 1920, 1152, 16, 39, 34, 1920, 1080, 1280, 720, WindowSizePreset::SmartFit,
+        );
+        let outer_w = r.right - r.left;
+        let outer_h = r.bottom - r.top;
+        let vid_w = outer_w - 16;
+        let vid_h = outer_h - 39 - 34;
+
+        assert!(r.left >= 0 && r.top >= 0 && r.right <= 1920 && r.bottom <= 1152);
+        let aspect = vid_w as f64 / vid_h as f64;
+        assert!((aspect - (16.0 / 9.0)).abs() < 0.01, "aspect={aspect}");
+        assert!(vid_h <= ((1152 - 39 - 34) as f64 * 0.91) as i32);
+    }
+
+    #[test]
+    fn smart_fit_uses_pixel_perfect_1to1_on_larger_monitor() {
+        // 2560x1600 monitor (work 2560x1528), 150% DPI bar=51, nc=(24,58); remote 1920x1080.
+        let r = compute_fitted_window_rect(
+            0, 0, 2560, 1528, 24, 58, 51, 1920, 1080, 1280, 720, WindowSizePreset::SmartFit,
+        );
+        assert_eq!((r.right - r.left) - 24, 1920);
+        assert_eq!((r.bottom - r.top) - 58 - 51, 1080);
+    }
+
+    #[test]
+    fn max_fit_and_trim_current_stay_inside_work_area() {
+        let max_r = compute_fitted_window_rect(
+            100, 40, 1920, 1152, 16, 39, 34, 1920, 1080, 1280, 720, WindowSizePreset::MaxFit,
+        );
+        assert!(max_r.left >= 100 && max_r.top >= 40);
+        assert!(max_r.right <= 100 + 1920 && max_r.bottom <= 40 + 1152);
+
+        // User dragged window to a tall square 1200x1000 -> TrimCurrent removes top/bottom black bars.
+        let trim_r = compute_fitted_window_rect(
+            0, 0, 1920, 1152, 16, 39, 34, 1920, 1080, 1200, 1000, WindowSizePreset::TrimCurrent,
+        );
+        let vid_w = (trim_r.right - trim_r.left) - 16;
+        let vid_h = (trim_r.bottom - trim_r.top) - 39 - 34;
+        assert_eq!(vid_w, 1200);
+        assert_eq!(vid_h, 675); // exact 16:9 for width 1200!
+    }
+}

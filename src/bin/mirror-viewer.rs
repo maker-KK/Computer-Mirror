@@ -1,0 +1,435 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(windows)]
+#[path = "viewer/launcher.rs"]
+mod launcher;
+
+use computer_mirror::config::{AppConfig, CodecChoice};
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_owned());
+        }
+    }
+    None
+}
+
+fn parse_explicit_port(args: &[String]) -> Result<Option<u16>, String> {
+    let Some(raw) = arg_value(args, "--port") else {
+        return Ok(None);
+    };
+    let port = raw
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| format!("Invalid port for --port: '{raw}' (expected 1024..=65533)"))?;
+    if !(1024..=65533).contains(&port) {
+        return Err(format!(
+            "Port {port} out of range (expected 1024..=65533; control uses port+1, file transfer uses port+2)"
+        ));
+    }
+    Ok(Some(port))
+}
+
+fn parse_explicit_host(args: &[String]) -> Result<Option<Ipv4Addr>, String> {
+    let Some(raw) = arg_value(args, "--host") else {
+        return Ok(None);
+    };
+    raw.trim()
+        .parse::<Ipv4Addr>()
+        .map(Some)
+        .map_err(|_| format!("Invalid IPv4 address for --host: '{raw}'"))
+}
+
+fn write_sample_config_cli(force: bool) -> Result<PathBuf, String> {
+    let dest = PathBuf::from("computer-mirror.toml");
+    if dest.exists() && !force {
+        return Err(format!(
+            "{} already exists (pass --force to overwrite).",
+            dest.display()
+        ));
+    }
+    std::fs::write(&dest, AppConfig::sample_toml())
+        .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
+    Ok(dest)
+}
+
+#[cfg(windows)]
+fn main() {
+    use computer_mirror::win_audio::probe_default_audio_endpoint;
+    use computer_mirror::win_d3d::{D3dContext, MfGuard};
+    use computer_mirror::win_decoder::probe_hardware_decoders;
+    use computer_mirror::win_encoder::probe_hardware_encoders;
+    use computer_mirror::win_host_ui::attach_parent_console_if_needed;
+    use computer_mirror::win_viewer::{run_viewer, ViewerLaunchOptions};
+
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--probe-hw") {
+        attach_parent_console_if_needed();
+        if let Ok(_mf) = MfGuard::init() {
+            if let Ok(d3d) = D3dContext::new() {
+                println!("Viewer GPU: {}", d3d.adapter_name);
+            }
+            for e in probe_hardware_encoders() {
+                println!("ENC {:?}: {} (async={})", e.codec, e.name, e.is_async);
+            }
+            for (c, name, a) in probe_hardware_decoders() {
+                println!("DEC {:?}: {} (async={})", c, name, a);
+            }
+            println!(
+                "AUDIO: {}",
+                probe_default_audio_endpoint().unwrap_or_else(|| "None".into())
+            );
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--write-sample-config") {
+        attach_parent_console_if_needed();
+        let force = args.iter().any(|a| a == "--force");
+        match write_sample_config_cli(force) {
+            Ok(dest) => println!("Wrote {}", dest.display()),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let cfg_path = arg_value(&args, "--config").map(PathBuf::from);
+    let loopback = args.iter().any(|a| a == "--loopback-test");
+    let headless_secs = arg_value(&args, "--headless-bench").and_then(|s| s.parse::<u64>().ok());
+    if loopback || headless_secs.is_some() {
+        attach_parent_console_if_needed();
+    }
+    let cli_codec = arg_value(&args, "--codec").map(|s| CodecChoice::parse(&s));
+    let cli_fps = arg_value(&args, "--fps").and_then(|s| s.parse::<u16>().ok());
+    let cli_bitrate = arg_value(&args, "--bitrate").and_then(|s| s.parse::<u16>().ok());
+    let cli_port = match parse_explicit_port(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            attach_parent_console_if_needed();
+            eprintln!("{e}");
+            if !loopback && headless_secs.is_none() {
+                launcher::error(&e);
+            }
+            std::process::exit(2);
+        }
+    };
+    let cli_psk = arg_value(&args, "--psk");
+    let cli_target = arg_value(&args, "--target");
+    let no_hud = args.iter().any(|a| a == "--no-hud");
+    let no_tearing = args.iter().any(|a| a == "--no-tearing");
+    let no_audio = args.iter().any(|a| a == "--no-audio");
+    let explicit_host = match parse_explicit_host(&args) {
+        Ok(h) => h,
+        Err(e) => {
+            attach_parent_console_if_needed();
+            eprintln!("{e}");
+            if !loopback && headless_secs.is_none() {
+                launcher::error(&e);
+            }
+            std::process::exit(2);
+        }
+    };
+
+    let interactive = !loopback && explicit_host.is_none() && cli_target.is_none();
+
+    loop {
+        let mut cfg = AppConfig::load(cfg_path.as_deref());
+        let opts = if loopback {
+            ViewerLaunchOptions {
+                host_name: "Loopback".into(),
+                host_ip: Ipv4Addr::LOCALHOST,
+                lan_ip: None,
+                video_port: cli_port.unwrap_or(cfg.video_port),
+                codec: cli_codec.unwrap_or(cfg.codec),
+                fps: cli_fps.unwrap_or(cfg.fps),
+                bitrate_mbps: cli_bitrate.unwrap_or(cfg.bitrate_mbps),
+                fec_percent: cfg.fec_percent,
+                match_viewer_resolution: false,
+                allow_tearing: !no_tearing && cfg.allow_tearing,
+                show_hud: !no_hud && cfg.show_hud,
+                show_toolbar: cfg.show_toolbar,
+                privacy_curtain: false,
+                lock_on_disconnect: false,
+                audio_enabled: false,
+                auth_psk: String::new(),
+                cfg_path: cfg_path.clone(),
+                headless_bench_secs: headless_secs,
+            }
+        } else if let Some(ip) = explicit_host {
+            ViewerLaunchOptions {
+                host_name: ip.to_string(),
+                host_ip: ip,
+                lan_ip: None,
+                video_port: cli_port.unwrap_or(cfg.video_port),
+                codec: cli_codec.unwrap_or(cfg.codec),
+                fps: cli_fps.unwrap_or(cfg.fps),
+                bitrate_mbps: cli_bitrate.unwrap_or(cfg.bitrate_mbps),
+                fec_percent: cfg.fec_percent,
+                match_viewer_resolution: true,
+                allow_tearing: !no_tearing && cfg.allow_tearing,
+                show_hud: !no_hud && cfg.show_hud,
+                show_toolbar: cfg.show_toolbar,
+                privacy_curtain: cfg.privacy_curtain,
+                lock_on_disconnect: cfg.lock_on_disconnect,
+                audio_enabled: !no_audio && cfg.audio_enabled,
+                auth_psk: cli_psk.clone().unwrap_or_else(|| cfg.auth_psk.clone()),
+                cfg_path: cfg_path.clone(),
+                headless_bench_secs: headless_secs,
+            }
+        } else {
+            let idx = if let Some(ref wanted) = cli_target {
+                match cfg
+                    .targets
+                    .iter()
+                    .position(|t| t.id.eq_ignore_ascii_case(wanted))
+                {
+                    Some(i) => i,
+                    None => {
+                        launcher::error(&format!("설정에 '{}' 대상 호스트가 없습니다.", wanted));
+                        return;
+                    }
+                }
+            } else {
+                match launcher::choose(&mut cfg, cfg_path.as_deref()) {
+                    Some(i) => i,
+                    None => return,
+                }
+            };
+            let t = &cfg.targets[idx];
+            ViewerLaunchOptions {
+                host_name: t.name.clone(),
+                host_ip: t.ip,
+                lan_ip: t.lan_ip,
+                video_port: cli_port.unwrap_or(t.port),
+                codec: cli_codec.unwrap_or(t.codec),
+                fps: cli_fps.unwrap_or(t.fps),
+                bitrate_mbps: cli_bitrate.unwrap_or(t.bitrate_mbps),
+                fec_percent: cfg.fec_percent,
+                match_viewer_resolution: t.match_viewer_resolution,
+                allow_tearing: !no_tearing && cfg.allow_tearing,
+                show_hud: !no_hud && cfg.show_hud,
+                show_toolbar: cfg.show_toolbar,
+                privacy_curtain: cfg.privacy_curtain,
+                lock_on_disconnect: cfg.lock_on_disconnect,
+                audio_enabled: !no_audio && cfg.audio_enabled,
+                auth_psk: cli_psk
+                    .clone()
+                    .unwrap_or_else(|| t.effective_psk(&cfg.auth_psk).to_owned()),
+                cfg_path: cfg_path.clone(),
+                headless_bench_secs: headless_secs,
+            }
+        };
+
+        if let Err(e) = run_viewer(opts) {
+            if loopback || headless_secs.is_some() {
+                eprintln!("{e}");
+                std::process::exit(1);
+            } else {
+                launcher::error(&format!("연결 오류가 발생했습니다.\n{e}"));
+            }
+        }
+        if !interactive {
+            break;
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn main() {
+    use computer_mirror::protocol::VideoCodec;
+    use computer_mirror::viewer_core::CoreViewerOptions;
+
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--probe-hw") {
+        #[cfg(target_os = "macos")]
+        {
+            println!("Computer Mirror v2.0 macOS Viewer (VideoToolbox HW HEVC/H.264 + IOSurface + AudioQueue)");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            computer_mirror::linux_viewer::probe_hw();
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--write-sample-config") {
+        let force = args.iter().any(|a| a == "--force");
+        match write_sample_config_cli(force) {
+            Ok(dest) => println!("Wrote {}", dest.display()),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let cfg_path = arg_value(&args, "--config").map(PathBuf::from);
+    let loopback = args.iter().any(|a| a == "--loopback-test");
+    let headless_secs = arg_value(&args, "--headless-bench").and_then(|s| s.parse::<u64>().ok());
+    let cli_codec = arg_value(&args, "--codec").map(|s| CodecChoice::parse(&s));
+    let cli_fps = arg_value(&args, "--fps").and_then(|s| s.parse::<u16>().ok());
+    let cli_bitrate = arg_value(&args, "--bitrate").and_then(|s| s.parse::<u16>().ok());
+    let cli_port = match parse_explicit_port(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            if !loopback && headless_secs.is_none() {
+                #[cfg(target_os = "macos")]
+                computer_mirror::mac_viewer::show_alert("Invalid Argument", &e, true);
+                #[cfg(target_os = "linux")]
+                computer_mirror::linux_viewer::show_error_linux(&e);
+            }
+            std::process::exit(2);
+        }
+    };
+    let cli_psk = arg_value(&args, "--psk");
+    let cli_target = arg_value(&args, "--target");
+    let no_audio = args.iter().any(|a| a == "--no-audio");
+    let explicit_host = match parse_explicit_host(&args) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+
+    let preferred_auto_codec = if cfg!(target_os = "macos") {
+        VideoCodec::Hevc
+    } else {
+        VideoCodec::H264
+    };
+    let interactive = !loopback && explicit_host.is_none() && cli_target.is_none();
+
+    loop {
+        let mut cfg = AppConfig::load(cfg_path.as_deref());
+        let opts = if loopback {
+            CoreViewerOptions {
+                host_name: "Loopback".into(),
+                host_ip: Ipv4Addr::LOCALHOST,
+                lan_ip: None,
+                video_port: cli_port.unwrap_or(cfg.video_port),
+                codec: cli_codec.unwrap_or(cfg.codec),
+                preferred_auto_codec,
+                fps: cli_fps.unwrap_or(cfg.fps),
+                bitrate_mbps: cli_bitrate.unwrap_or(cfg.bitrate_mbps),
+                fec_percent: cfg.fec_percent,
+                req_width: 0,
+                req_height: 0,
+                privacy_curtain: false,
+                lock_on_disconnect: false,
+                audio_enabled: false,
+                auth_psk: String::new(),
+                headless_bench_secs: headless_secs,
+            }
+        } else if let Some(ip) = explicit_host {
+            CoreViewerOptions {
+                host_name: ip.to_string(),
+                host_ip: ip,
+                lan_ip: None,
+                video_port: cli_port.unwrap_or(cfg.video_port),
+                codec: cli_codec.unwrap_or(cfg.codec),
+                preferred_auto_codec,
+                fps: cli_fps.unwrap_or(cfg.fps),
+                bitrate_mbps: cli_bitrate.unwrap_or(cfg.bitrate_mbps),
+                fec_percent: cfg.fec_percent,
+                req_width: 0,
+                req_height: 0,
+                privacy_curtain: cfg.privacy_curtain,
+                lock_on_disconnect: cfg.lock_on_disconnect,
+                audio_enabled: !no_audio && cfg.audio_enabled,
+                auth_psk: cli_psk.clone().unwrap_or_else(|| cfg.auth_psk.clone()),
+                headless_bench_secs: headless_secs,
+            }
+        } else {
+            let idx = if let Some(ref wanted) = cli_target {
+                match cfg
+                    .targets
+                    .iter()
+                    .position(|t| t.id.eq_ignore_ascii_case(wanted))
+                {
+                    Some(i) => i,
+                    None => {
+                        eprintln!("Target '{}' not found in computer-mirror.toml", wanted);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                #[cfg(target_os = "macos")]
+                let picked =
+                    computer_mirror::mac_viewer::choose_host_mac(&mut cfg, cfg_path.as_deref());
+                #[cfg(target_os = "linux")]
+                let picked =
+                    computer_mirror::linux_viewer::choose_host_linux(&mut cfg, cfg_path.as_deref());
+                match picked {
+                    Some(i) => i,
+                    None => return,
+                }
+            };
+            let t = &cfg.targets[idx];
+            CoreViewerOptions {
+                host_name: t.name.clone(),
+                host_ip: t.ip,
+                lan_ip: t.lan_ip,
+                video_port: cli_port.unwrap_or(t.port),
+                codec: cli_codec.unwrap_or(t.codec),
+                preferred_auto_codec,
+                fps: cli_fps.unwrap_or(t.fps),
+                bitrate_mbps: cli_bitrate.unwrap_or(t.bitrate_mbps),
+                fec_percent: cfg.fec_percent,
+                req_width: 0,
+                req_height: 0,
+                privacy_curtain: cfg.privacy_curtain,
+                lock_on_disconnect: cfg.lock_on_disconnect,
+                audio_enabled: !no_audio && cfg.audio_enabled,
+                auth_psk: cli_psk
+                    .clone()
+                    .unwrap_or_else(|| t.effective_psk(&cfg.auth_psk).to_owned()),
+                headless_bench_secs: headless_secs,
+            }
+        };
+
+        #[cfg(target_os = "macos")]
+        let res = computer_mirror::mac_viewer::run_mac_viewer(opts);
+        #[cfg(target_os = "linux")]
+        let res = computer_mirror::linux_viewer::run_linux_viewer(opts);
+
+        if let Err(e) = res {
+            eprintln!("Viewer error: {e}");
+            #[cfg(target_os = "macos")]
+            if !loopback && headless_secs.is_none() {
+                computer_mirror::mac_viewer::show_alert(
+                    "Connection Error",
+                    &format!("{e}"),
+                    true,
+                );
+            }
+            #[cfg(target_os = "linux")]
+            if !loopback && headless_secs.is_none() {
+                computer_mirror::linux_viewer::show_error_linux(&format!("{e}"));
+            }
+            if loopback || headless_secs.is_some() {
+                std::process::exit(1);
+            }
+        }
+        if !interactive {
+            break;
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn main() {
+    eprintln!("Unsupported platform for mirror-viewer.");
+}
