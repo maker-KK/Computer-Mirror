@@ -930,6 +930,8 @@ static int cm_wire_to_evdev(uint16_t sc, uint16_t vk, bool ext) {
         case 0x08: return 14;  // Backspace
         case 0x09: return 15;  // Tab
         case 0x0D: return 28;  // Enter
+        case 0x15: return 122; // KEY_HANGEUL (Korean Hangul toggle)
+        case 0x19: return 123; // KEY_HANJA (Korean Hanja)
         case 0x1B: return 1;   // Esc
         case 0x20: return 57;  // Space
         case 0x5B: return 125; // Super

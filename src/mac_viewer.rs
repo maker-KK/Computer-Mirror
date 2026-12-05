@@ -483,8 +483,10 @@ pub fn show_alert(title: &str, msg: &str, is_error: bool) {
 /// Interactive native macOS Host Launcher with RTT probes and `+ Add Host`.
 pub fn choose_host_mac(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<usize> {
     loop {
-        let mut labels: Vec<String> = Vec::with_capacity(cfg.targets.len());
-        for t in &cfg.targets {
+        let remote_indices = cfg.remote_target_indices();
+        let mut labels: Vec<String> = Vec::with_capacity(remote_indices.len());
+        for &real_idx in &remote_indices {
+            let t = &cfg.targets[real_idx];
             let rtt = t
                 .lan_ip
                 .and_then(|lan| probe_host_rtt(lan, t.port, Duration::from_millis(100)))
@@ -524,8 +526,10 @@ pub fn choose_host_mac(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<u
                 psk_buf.len(),
             )
         };
-        if res >= 0 && (res as usize) < cfg.targets.len() {
-            return Some(res as usize);
+        if res >= 0 {
+            if let Some(&real_idx) = remote_indices.get(res as usize) {
+                return Some(real_idx);
+            }
         }
         if res == -2 {
             let name = unsafe { CStr::from_ptr(name_buf.as_ptr()) }

@@ -51,6 +51,13 @@ const WM_APP_TITLE: u32 = WM_APP + 3;
 const WM_APP_AUTO_FIT: u32 = WM_APP + 4;
 const WM_APP_BAR_REFRESH: u32 = WM_APP + 5;
 
+const TIMER_SHIFT_SYNC: usize = 9001;
+
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmAssociateContext(hwnd: HWND, himc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+}
+
 const BAR_BASE_HEIGHT_PX: i32 = 34;
 
 // Toolbar button IDs (0 = none)
@@ -234,6 +241,11 @@ impl KeyWindow {
         self.pending.clear();
     }
 
+    fn reset(&mut self) {
+        self.seq = 0;
+        self.pending.clear();
+    }
+
     fn retransmit_if_due(&mut self, nonce: &[u8; 16], sock: &UdpSocket) {
         if !self.pending.is_empty() && self.last_tx.elapsed() >= Duration::from_millis(20) {
             self.flush(nonce, sock);
@@ -310,10 +322,15 @@ struct ViewerShared {
     open_launcher_requested: AtomicBool,
     hwnd_raw: AtomicU64,
     bar_hwnd_raw: AtomicU64,
+    fs_bar_hwnd_raw: AtomicU64,
     video_hwnd_raw: AtomicU64,
     hud_hwnd_raw: AtomicU64,
     bar_hover_id: AtomicU8,
-    bar_tracking: AtomicBool,
+    bar_tracking_hwnd: AtomicU64,
+    fs_bar_revealed: AtomicBool,
+    bar_popup_open: AtomicBool,
+    remote_lshift_down: AtomicBool,
+    remote_rshift_down: AtomicBool,
     fullscreen_saved_style: AtomicU32,
     fullscreen_saved_rect: Mutex<RECT>,
     alt_pan_dragging: AtomicBool,
@@ -387,7 +404,9 @@ impl ViewerShared {
         self.audio_session_id.store(0, Ordering::Release);
         self.file_ui.clear_session();
         self.mouse_buttons.store(0, Ordering::Relaxed);
-        self.keys.lock().unwrap().clear();
+        self.remote_lshift_down.store(false, Ordering::Relaxed);
+        self.remote_rshift_down.store(false, Ordering::Relaxed);
+        self.keys.lock().unwrap().reset();
         if let Some(s) = sess {
             if suppress_lock {
                 let rel = encode_simple_ctrl(CtrlOp::ReleaseAll, &s.nonce, &[]);
@@ -444,6 +463,8 @@ impl ViewerShared {
 
     fn release_all_remote(&self) {
         self.mouse_buttons.store(0, Ordering::Relaxed);
+        self.remote_lshift_down.store(false, Ordering::Relaxed);
+        self.remote_rshift_down.store(false, Ordering::Relaxed);
         let Some((nonce, sock)) = self.active_session_sock() else {
             return;
         };
@@ -822,10 +843,15 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
         open_launcher_requested: AtomicBool::new(false),
         hwnd_raw: AtomicU64::new(0),
         bar_hwnd_raw: AtomicU64::new(0),
+        fs_bar_hwnd_raw: AtomicU64::new(0),
         video_hwnd_raw: AtomicU64::new(0),
         hud_hwnd_raw: AtomicU64::new(0),
         bar_hover_id: AtomicU8::new(0),
-        bar_tracking: AtomicBool::new(false),
+        bar_tracking_hwnd: AtomicU64::new(0),
+        fs_bar_revealed: AtomicBool::new(false),
+        bar_popup_open: AtomicBool::new(false),
+        remote_lshift_down: AtomicBool::new(false),
+        remote_rshift_down: AtomicBool::new(false),
         fullscreen_saved_style: AtomicU32::new(0),
         fullscreen_saved_rect: Mutex::new(RECT::default()),
         alt_pan_dragging: AtomicBool::new(false),
@@ -846,13 +872,16 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
 
     // Create native Win32 window (or skip visible window in headless loopback benchmark mode).
     let headless = opts.headless_bench_secs.is_some();
-    let (hwnd, bar_hwnd, video_hwnd, hud_hwnd) = if headless {
-        (null_mut(), null_mut(), null_mut(), null_mut())
+    let (hwnd, bar_hwnd, fs_bar_hwnd, video_hwnd, hud_hwnd) = if headless {
+        (null_mut(), null_mut(), null_mut(), null_mut(), null_mut())
     } else {
         create_viewer_windows(&shared)?
     };
     shared.hwnd_raw.store(hwnd as u64, Ordering::Relaxed);
     shared.bar_hwnd_raw.store(bar_hwnd as u64, Ordering::Relaxed);
+    shared
+        .fs_bar_hwnd_raw
+        .store(fs_bar_hwnd as u64, Ordering::Relaxed);
     shared.video_hwnd_raw.store(video_hwnd as u64, Ordering::Relaxed);
     shared.hud_hwnd_raw.store(hud_hwnd as u64, Ordering::Relaxed);
     shared.file_ui.set_main_hwnd(hwnd);
@@ -1287,6 +1316,9 @@ fn control_loop(
                     "신호 끊김 — 자동 재연결 중...".into();
                 *shared.session.lock().unwrap() = None;
                 shared.audio_session_id.store(0, Ordering::Release);
+                shared.keys.lock().unwrap().reset();
+                shared.remote_lshift_down.store(false, Ordering::Relaxed);
+                shared.remote_rshift_down.store(false, Ordering::Relaxed);
                 shared.file_ui.clear_session();
                 let hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
                 if !hwnd.is_null() {
@@ -1390,6 +1422,12 @@ fn control_loop(
                         .map(|s| s.session_id)
                         != Some(ack.session_id);
                     if is_new {
+                        // Reset KeyWindow & Shift state BEFORE publishing `shared.session` so the
+                        // UI thread cannot push a high-seq key before `reset()` zeroes `seq`!
+                        shared.keys.lock().unwrap().reset();
+                        shared.remote_lshift_down.store(false, Ordering::Relaxed);
+                        shared.remote_rshift_down.store(false, Ordering::Relaxed);
+                        last_cursor_seq = 0;
                         // Publish audio_session_id BEFORE `shared.session` so early CMA2 packets never race.
                         shared
                             .audio_session_id
@@ -1400,8 +1438,6 @@ fn control_loop(
                             ctrl_sock: sock.clone(),
                         });
                         shared.file_ui.set_session(ack.session_id, ack.nonce);
-                        shared.keys.lock().unwrap().clear();
-                        last_cursor_seq = 0;
                     }
                     shared.telemetry.codec.store(ack.codec as u8, Ordering::Relaxed);
                     shared
@@ -2241,14 +2277,18 @@ unsafe fn window_dpi(hwnd: HWND) -> i32 {
     if dpi >= 96 { dpi as i32 } else { 96 }
 }
 
+unsafe fn toolbar_height_px(hwnd: HWND) -> i32 {
+    let dpi = window_dpi(hwnd);
+    ((BAR_BASE_HEIGHT_PX * dpi) + 48) / 96
+}
+
 unsafe fn active_bar_height(hwnd: HWND, shared: &ViewerShared) -> i32 {
     if shared.is_fullscreen.load(Ordering::Relaxed)
         || !shared.toolbar_visible.load(Ordering::Relaxed)
     {
         return 0;
     }
-    let dpi = window_dpi(hwnd);
-    ((BAR_BASE_HEIGHT_PX * dpi) + 48) / 96
+    toolbar_height_px(hwnd)
 }
 
 unsafe fn refresh_bar(shared: &ViewerShared) {
@@ -2256,6 +2296,65 @@ unsafe fn refresh_bar(shared: &ViewerShared) {
     if !bar.is_null() {
         InvalidateRect(bar, null(), 0);
     }
+    let fs_bar = shared.fs_bar_hwnd_raw.load(Ordering::Relaxed) as HWND;
+    if !fs_bar.is_null() && shared.fs_bar_revealed.load(Ordering::Relaxed) {
+        InvalidateRect(fs_bar, null(), 0);
+    }
+}
+
+/// Aligns `fs_bar_hwnd` to `main_hwnd`'s current screen bounds and DPI height when revealed.
+unsafe fn reposition_fullscreen_bar(main_hwnd: HWND, shared: &ViewerShared) {
+    let fs_bar = shared.fs_bar_hwnd_raw.load(Ordering::Relaxed) as HWND;
+    if fs_bar.is_null()
+        || !shared.is_fullscreen.load(Ordering::Relaxed)
+        || !shared.fs_bar_revealed.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let mut wr = RECT::default();
+    GetWindowRect(main_hwnd, &mut wr);
+    let w = (wr.right - wr.left).max(1);
+    let bar_h = toolbar_height_px(main_hwnd);
+    SetWindowPos(
+        fs_bar,
+        HWND_TOPMOST,
+        wr.left,
+        wr.top,
+        w,
+        bar_h,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    InvalidateRect(fs_bar, null(), 0);
+}
+
+/// Shows or hides the floating top control bar while in fullscreen mode without resizing the
+/// D3D11 SwapChain (uses an owned `WS_POPUP` window so Flip-Discard DWM z-order stays rock solid).
+unsafe fn set_fullscreen_bar_revealed(main_hwnd: HWND, shared: &ViewerShared, show: bool) {
+    let fs_bar = shared.fs_bar_hwnd_raw.load(Ordering::Relaxed) as HWND;
+    if fs_bar.is_null() {
+        shared.fs_bar_revealed.store(false, Ordering::Release);
+        return;
+    }
+    let want = show && shared.is_fullscreen.load(Ordering::Relaxed);
+    if shared.fs_bar_revealed.swap(want, Ordering::AcqRel) == want {
+        if want {
+            reposition_fullscreen_bar(main_hwnd, shared);
+        }
+        return;
+    }
+    if want {
+        reposition_fullscreen_bar(main_hwnd, shared);
+    } else {
+        shared.bar_hover_id.store(0, Ordering::Relaxed);
+        let _ = shared.bar_tracking_hwnd.compare_exchange(
+            fs_bar as u64,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        ShowWindow(fs_bar, SW_HIDE);
+    }
+    reposition_hud(main_hwnd, shared);
 }
 
 unsafe fn layout_viewer_children(hwnd: HWND, shared: &ViewerShared) {
@@ -2279,6 +2378,13 @@ unsafe fn layout_viewer_children(hwnd: HWND, shared: &ViewerShared) {
             );
             InvalidateRect(bar, null(), 0);
         } else {
+            shared.bar_hover_id.store(0, Ordering::Relaxed);
+            let _ = shared.bar_tracking_hwnd.compare_exchange(
+                bar as u64,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
             ShowWindow(bar, SW_HIDE);
         }
     }
@@ -2302,6 +2408,7 @@ unsafe fn layout_viewer_children(hwnd: HWND, shared: &ViewerShared) {
         shared.win_h.store(vid_h as u32, Ordering::Relaxed);
         shared.resize_needed.store(true, Ordering::Release);
     }
+    reposition_fullscreen_bar(hwnd, shared);
     reposition_hud(hwnd, shared);
 }
 
@@ -2465,6 +2572,9 @@ fn toggle_fullscreen(hwnd: HWND, shared: &ViewerShared) {
             };
             GetMonitorInfoW(mon, &mut mi);
             let mr = mi.rcMonitor;
+            set_fullscreen_bar_revealed(hwnd, shared, false);
+            shared.bar_hover_id.store(0, Ordering::Relaxed);
+            shared.bar_tracking_hwnd.store(0, Ordering::Release);
             shared.is_fullscreen.store(true, Ordering::Relaxed);
             SetWindowLongW(
                 hwnd,
@@ -2481,6 +2591,7 @@ fn toggle_fullscreen(hwnd: HWND, shared: &ViewerShared) {
                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
             );
         } else {
+            set_fullscreen_bar_revealed(hwnd, shared, false);
             shared.is_fullscreen.store(false, Ordering::Relaxed);
             let style = shared.fullscreen_saved_style.load(Ordering::Relaxed);
             let r = *shared.fullscreen_saved_rect.lock().unwrap();
@@ -2515,7 +2626,14 @@ unsafe fn reposition_hud(hwnd: HWND, shared: &ViewerShared) {
         let v = shared.video_hwnd_raw.load(Ordering::Relaxed) as HWND;
         if !v.is_null() { v } else { hwnd }
     };
-    let mut pt = POINT { x: 10, y: 10 };
+    let top_pad = if shared.is_fullscreen.load(Ordering::Relaxed)
+        && shared.fs_bar_revealed.load(Ordering::Relaxed)
+    {
+        toolbar_height_px(hwnd) + 10
+    } else {
+        10
+    };
+    let mut pt = POINT { x: 10, y: top_pad };
     ClientToScreen(anchor, &mut pt);
     let mut cr = RECT::default();
     GetClientRect(anchor, &mut cr);
@@ -2625,8 +2743,15 @@ fn compute_bar_buttons(w: i32, h: i32, dpi: i32, shared: &ViewerShared) -> Vec<B
     let audio_on = shared.audio_enabled.load(Ordering::Relaxed);
     let files_busy = shared.file_ui.is_busy();
     let mon_count = shared.telemetry.monitor_count.load(Ordering::Relaxed);
+    let is_fs = shared.is_fullscreen.load(Ordering::Relaxed);
     let mut right_specs: Vec<(u8, i32, bool, Option<u32>, &'static str)> = vec![
-        (BTN_FULLSCREEN, s(74), false, None, "전체화면"),
+        (
+            BTN_FULLSCREEN,
+            s(74),
+            is_fs,
+            None,
+            if is_fs { "창 모드" } else { "전체화면" },
+        ),
         (BTN_SETTINGS, s(66), false, None, "⚙ 설정"),
         (
             BTN_FILES,
@@ -2740,6 +2865,14 @@ unsafe fn show_host_switch_popup_menu(
     ClientToScreen(bar_hwnd, &mut pt);
 
     SetForegroundWindow(main_hwnd);
+    struct PopupGuard<'a>(&'a AtomicBool);
+    impl Drop for PopupGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    shared.bar_popup_open.store(true, Ordering::Release);
+    let _popup_guard = PopupGuard(&shared.bar_popup_open);
     let cmd = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
@@ -2751,18 +2884,24 @@ unsafe fn show_host_switch_popup_menu(
     ) as u32;
     PostMessageW(main_hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+    drop(_popup_guard);
 
     if (CMD_SWITCH_HOST_BASE..CMD_SWITCH_HOST_MAX).contains(&cmd) {
         let idx = (cmd - CMD_SWITCH_HOST_BASE) as usize;
         shared.release_all_remote();
         shared.request_host_switch(HostSwitchAction::Index(idx));
+        set_fullscreen_bar_revealed(main_hwnd, shared, false);
     } else if cmd == CMD_SWITCH_HOST_TOGGLE {
         shared.release_all_remote();
         shared.request_host_switch(HostSwitchAction::TogglePrevious);
+        set_fullscreen_bar_revealed(main_hwnd, shared, false);
     } else if cmd == CMD_OPEN_LAUNCHER {
+        set_fullscreen_bar_revealed(main_hwnd, shared, false);
         shared.open_launcher_requested.store(true, Ordering::Release);
         DestroyWindow(main_hwnd);
         return;
+    } else if shared.is_fullscreen.load(Ordering::Relaxed) {
+        set_fullscreen_bar_revealed(main_hwnd, shared, false);
     }
 
     if IsWindow(main_hwnd) != 0 {
@@ -2803,6 +2942,14 @@ unsafe fn show_size_popup_menu(bar_hwnd: HWND, main_hwnd: HWND, shared: &ViewerS
     ClientToScreen(bar_hwnd, &mut pt);
 
     SetForegroundWindow(main_hwnd);
+    struct SizePopupGuard<'a>(&'a AtomicBool);
+    impl Drop for SizePopupGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    shared.bar_popup_open.store(true, Ordering::Release);
+    let _popup_guard = SizePopupGuard(&shared.bar_popup_open);
     let cmd = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
@@ -2814,6 +2961,11 @@ unsafe fn show_size_popup_menu(bar_hwnd: HWND, main_hwnd: HWND, shared: &ViewerS
     ) as u32;
     PostMessageW(main_hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+    drop(_popup_guard);
+
+    if shared.is_fullscreen.load(Ordering::Relaxed) {
+        set_fullscreen_bar_revealed(main_hwnd, shared, false);
+    }
 
     let mut keep_child_focus = false;
     match cmd {
@@ -3236,7 +3388,9 @@ unsafe fn show_settings_modal(owner: HWND, shared: &ViewerShared) {
     }
 }
 
-fn create_viewer_windows(shared: &Arc<ViewerShared>) -> io::Result<(HWND, HWND, HWND, HWND)> {
+fn create_viewer_windows(
+    shared: &Arc<ViewerShared>,
+) -> io::Result<(HWND, HWND, HWND, HWND, HWND)> {
     unsafe {
         let instance = GetModuleHandleW(null());
         let main_class = wide("ComputerMirrorV2Viewer");
@@ -3379,13 +3533,37 @@ fn create_viewer_windows(shared: &Arc<ViewerShared>) -> io::Result<(HWND, HWND, 
             }
         }
 
+        // Owned floating top bar shown when the cursor touches the top-left corner in fullscreen.
+        let fs_bar_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            bar_class.as_ptr(),
+            wide("FullscreenTopBar").as_ptr(),
+            WS_POPUP,
+            x,
+            y,
+            cw,
+            toolbar_height_px(hwnd),
+            hwnd,
+            null_mut(),
+            instance,
+            Arc::as_ptr(shared) as *const _,
+        );
+
+        // Detach local Windows IME from viewer HWNDs so Korean IME/TSF on the local PC never
+        // intercepts Shift, Hangul, or shortcuts meant for the remote host.
+        let _ = ImmAssociateContext(hwnd, null_mut());
+        let _ = ImmAssociateContext(video_hwnd, null_mut());
+
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         // Enable direct Explorer Drag & Drop onto the viewer window and video viewport!
         enable_drag_drop(hwnd);
         enable_drag_drop(bar_hwnd);
+        if !fs_bar_hwnd.is_null() {
+            enable_drag_drop(fs_bar_hwnd);
+        }
         enable_drag_drop(video_hwnd);
-        Ok((hwnd, bar_hwnd, video_hwnd, hud_hwnd))
+        Ok((hwnd, bar_hwnd, fs_bar_hwnd, video_hwnd, hud_hwnd))
     }
 }
 
@@ -3435,7 +3613,7 @@ unsafe extern "system" fn bar_wndproc(
             if shared.bar_hover_id.swap(hit, Ordering::Relaxed) != hit {
                 InvalidateRect(hwnd, null(), 0);
             }
-            if !shared.bar_tracking.swap(true, Ordering::Relaxed) {
+            if shared.bar_tracking_hwnd.swap(hwnd as u64, Ordering::AcqRel) != hwnd as u64 {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -3447,9 +3625,34 @@ unsafe extern "system" fn bar_wndproc(
             0
         }
         WM_MOUSELEAVE => {
-            shared.bar_tracking.store(false, Ordering::Relaxed);
-            if shared.bar_hover_id.swap(0, Ordering::Relaxed) != 0 {
+            let was_active = shared
+                .bar_tracking_hwnd
+                .compare_exchange(hwnd as u64, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok();
+            if was_active && shared.bar_hover_id.swap(0, Ordering::Relaxed) != 0 {
                 InvalidateRect(hwnd, null(), 0);
+            }
+            let fs_bar = shared.fs_bar_hwnd_raw.load(Ordering::Relaxed) as HWND;
+            if hwnd == fs_bar
+                && shared.is_fullscreen.load(Ordering::Relaxed)
+                && !shared.bar_popup_open.load(Ordering::Relaxed)
+            {
+                let main_hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+                if !main_hwnd.is_null() {
+                    let mut pt = POINT::default();
+                    let mut br = RECT::default();
+                    if GetCursorPos(&mut pt) != 0 && GetWindowRect(hwnd, &mut br) != 0 {
+                        let dpi = window_dpi(main_hwnd);
+                        let margin = ((12 * dpi) + 48) / 96;
+                        if pt.y > br.bottom + margin
+                            || pt.x < br.left
+                            || pt.x > br.right
+                            || pt.y < br.top
+                        {
+                            set_fullscreen_bar_revealed(main_hwnd, shared, false);
+                        }
+                    }
+                }
             }
             0
         }
@@ -3510,9 +3713,11 @@ unsafe extern "system" fn bar_wndproc(
                         toggle_fullscreen(main_hwnd, shared);
                     }
                     BTN_SETTINGS => {
+                        set_fullscreen_bar_revealed(main_hwnd, shared, false);
                         show_settings_modal(main_hwnd, shared);
                     }
                     BTN_FILES => {
+                        set_fullscreen_bar_revealed(main_hwnd, shared, false);
                         shared.release_all_remote();
                         shared.file_ui.open_or_focus_window(main_hwnd);
                         return 0;
@@ -3712,6 +3917,30 @@ unsafe extern "system" fn video_wndproc(
         WM_MOUSEMOVE => {
             let cx = (lp & 0xFFFF) as i16 as i32;
             let cy = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let buttons = shared.mouse_buttons.load(Ordering::Relaxed);
+            if shared.is_fullscreen.load(Ordering::Relaxed) {
+                let main_hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+                if !main_hwnd.is_null() {
+                    let dpi = window_dpi(main_hwnd);
+                    let s = |px: i32| ((px * dpi) + 48) / 96;
+                    if buttons == 0
+                        && cx >= 0
+                        && cy >= 0
+                        && cx <= s(72)
+                        && cy <= s(12)
+                        && GetForegroundWindow() == main_hwnd
+                    {
+                        set_fullscreen_bar_revealed(main_hwnd, shared, true);
+                    } else if shared.fs_bar_revealed.load(Ordering::Relaxed)
+                        && !shared.bar_popup_open.load(Ordering::Relaxed)
+                    {
+                        let bar_h = toolbar_height_px(main_hwnd);
+                        if cy > bar_h + s(12) {
+                            set_fullscreen_bar_revealed(main_hwnd, shared, false);
+                        }
+                    }
+                }
+            }
             if shared.alt_pan_dragging.load(Ordering::Relaxed) {
                 let mut last = shared.alt_pan_last.lock().unwrap();
                 let dx = cx - last.0;
@@ -3729,7 +3958,6 @@ unsafe extern "system" fn video_wndproc(
                 shared.view.pan_y_milli.store(py.clamp(-500, 500), Ordering::Relaxed);
                 return 0;
             }
-            let buttons = shared.mouse_buttons.load(Ordering::Relaxed);
             if let Some((nx, ny)) = shared.map_client_to_norm(cx, cy, buttons != 0) {
                 shared.send_mouse_packet(MousePacket {
                     seq: 0,
@@ -3764,6 +3992,12 @@ unsafe extern "system" fn video_wndproc(
                 if IsWindow(main_hwnd) != 0 {
                     SetFocus(main_hwnd);
                 }
+                if shared.is_fullscreen.load(Ordering::Relaxed)
+                    && !shared.bar_popup_open.load(Ordering::Relaxed)
+                {
+                    set_fullscreen_bar_revealed(main_hwnd, shared, false);
+                }
+                sync_shift_modifiers(main_hwnd, shared, false);
             }
             // Alt + Left-Drag pans smoothly when zoomed in!
             let alt_down = GetKeyState(VK_MENU as i32) < 0;
@@ -3902,6 +4136,7 @@ unsafe extern "system" fn viewer_wndproc(
             0
         }
         WM_MOVE => {
+            reposition_fullscreen_bar(hwnd, shared);
             reposition_hud(hwnd, shared);
             0
         }
@@ -3955,7 +4190,22 @@ unsafe extern "system" fn viewer_wndproc(
             0
         }
         WM_KILLFOCUS => {
+            if !shared.bar_popup_open.load(Ordering::Relaxed) {
+                set_fullscreen_bar_revealed(hwnd, shared, false);
+            }
+            KillTimer(hwnd, TIMER_SHIFT_SYNC);
             shared.release_all_remote();
+            0
+        }
+        WM_TIMER => {
+            if wp == TIMER_SHIFT_SYNC {
+                sync_shift_modifiers(hwnd, shared, true);
+                if !shared.remote_lshift_down.load(Ordering::Relaxed)
+                    && !shared.remote_rshift_down.load(Ordering::Relaxed)
+                {
+                    KillTimer(hwnd, TIMER_SHIFT_SYNC);
+                }
+            }
             0
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -3993,9 +4243,10 @@ unsafe extern "system" fn viewer_wndproc(
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_repeat = is_down && (((lp >> 30) & 1) != 0);
-            let vk = (wp & 0xFFFF) as u16;
-            let scancode = ((lp >> 16) & 0xFF) as u16;
-            let extended = ((lp >> 24) & 1) != 0;
+            let raw_vk = (wp & 0xFFFF) as u16;
+            let raw_scan = ((lp >> 16) & 0xFF) as u16;
+            let raw_ext = ((lp >> 24) & 1) != 0;
+            let (vk, scancode, extended) = normalize_win32_key(raw_vk, raw_scan, raw_ext);
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             let shift = GetKeyState(VK_SHIFT as i32) < 0;
             let alt = GetKeyState(VK_MENU as i32) < 0;
@@ -4167,12 +4418,42 @@ unsafe extern "system" fn viewer_wndproc(
                 }
             }
 
-            // Pass physical scancode (and VK for Hangul/Hanja) straight to remote host!
-            let send_scan = if vk == VK_HANGUL || vk == VK_HANJA {
-                0 // Use exact VK for Korean IME toggle so it works across any physical layout.
+            // Filter OS auto-repeat on pure modifiers and Korean IME toggle keys so macOS/Windows
+            // hosts never receive spurious repeated modifier transitions or double Hangul toggles.
+            let is_lshift = vk == VK_LSHIFT;
+            let is_rshift = vk == VK_RSHIFT;
+            let is_pure_mod = matches!(
+                vk,
+                VK_LSHIFT
+                    | VK_RSHIFT
+                    | VK_LCONTROL
+                    | VK_RCONTROL
+                    | VK_LMENU
+                    | VK_RMENU
+                    | VK_LWIN
+                    | VK_RWIN
+            );
+            if is_repeat && (is_pure_mod || vk == VK_HANGUL || vk == VK_HANJA) {
+                return 0;
+            }
+
+            if is_lshift {
+                shared.remote_lshift_down.store(is_down, Ordering::Relaxed);
+                if is_down {
+                    SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+                }
+            } else if is_rshift {
+                shared.remote_rshift_down.store(is_down, Ordering::Relaxed);
+                if is_down {
+                    SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+                }
             } else {
-                scancode
-            };
+                // Cross-sync queue-synchronized Shift state before every non-Shift key so
+                // fast typing never reorders Shift ahead of queued characters while still
+                // catching any dropped Shift transition.
+                sync_shift_modifiers(hwnd, shared, false);
+            }
+
             let mut flags = 0u8;
             if is_down {
                 flags |= KEY_FLAG_DOWN;
@@ -4182,7 +4463,7 @@ unsafe extern "system" fn viewer_wndproc(
             }
             shared.send_key(KeyEvent {
                 flags,
-                scancode: send_scan,
+                scancode,
                 vk,
             });
             0
@@ -4193,15 +4474,104 @@ unsafe extern "system" fn viewer_wndproc(
         }
         WM_DESTROY => {
             shared.running.store(false, Ordering::Release);
+            KillTimer(hwnd, TIMER_SHIFT_SYNC);
             shared.file_ui.close_window();
-            let hud = shared.hud_hwnd_raw.load(Ordering::Relaxed) as HWND;
-            if !hud.is_null() {
+            let fs_bar = shared.fs_bar_hwnd_raw.swap(0, Ordering::AcqRel) as HWND;
+            if !fs_bar.is_null() && IsWindow(fs_bar) != 0 {
+                DestroyWindow(fs_bar);
+            }
+            let hud = shared.hud_hwnd_raw.swap(0, Ordering::AcqRel) as HWND;
+            if !hud.is_null() && IsWindow(hud) != 0 {
                 DestroyWindow(hud);
             }
             PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Normalizes Win32 `WM_KEYDOWN`/`WM_KEYUP` virtual-key codes, hardware scancodes, and extended
+/// flags so Left/Right Shift, Left/Right Ctrl/Alt, and Korean Hangul/Hanja always reach remote
+/// Windows/macOS/Linux hosts unambiguously.
+fn normalize_win32_key(vk: u16, scancode: u16, extended: bool) -> (u16, u16, bool) {
+    // Korean Hangul / Hanja keys (101-key Type 1 Right-Alt = VK_HANGUL, 103-key = 0x72/0xF2).
+    if vk == VK_HANGUL || (!extended && (scancode == 0x72 || scancode == 0xF2)) {
+        return (VK_HANGUL, 0, false);
+    }
+    if vk == VK_HANJA || (!extended && (scancode == 0x71 || scancode == 0xF1)) {
+        return (VK_HANJA, 0, false);
+    }
+    // Shift keys MUST never carry the extended bit (Windows MapVirtualKeyW(0xE036) == 0).
+    if vk == VK_RSHIFT || scancode == 0x36 {
+        return (VK_RSHIFT, 0x36, false);
+    }
+    if vk == VK_LSHIFT || vk == VK_SHIFT || scancode == 0x2A {
+        return (VK_LSHIFT, 0x2A, false);
+    }
+    if vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL {
+        return if extended || vk == VK_RCONTROL {
+            (VK_RCONTROL, 0x1D, true)
+        } else {
+            (VK_LCONTROL, 0x1D, false)
+        };
+    }
+    if vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU {
+        return if extended || vk == VK_RMENU {
+            (VK_RMENU, 0x38, true)
+        } else {
+            (VK_LMENU, 0x38, false)
+        };
+    }
+    (vk, scancode, extended)
+}
+
+/// Synchronizes remote Shift modifier state against either:
+/// - `use_async_state = false`: `GetKeyState` (thread message-queue-synchronized, SAFE inside
+///   `WM_KEYDOWN`/`WM_KEYUP`/`WM_*BUTTONDOWN` so fast typing never reorders Shift ahead of queued keys)
+/// - `use_async_state = true`: `GetAsyncKeyState` (live hardware state, ONLY used inside `WM_TIMER`,
+///   which Windows delivers only when no higher-priority keyboard messages are pending, catching the
+///   Win32 dual-Shift dropped `WM_KEYUP` quirk within 40ms).
+unsafe fn sync_shift_modifiers(hwnd: HWND, shared: &ViewerShared, use_async_state: bool) {
+    if !shared.control_enabled.load(Ordering::Relaxed) {
+        return;
+    }
+    let (phys_l, phys_r) = if use_async_state {
+        (
+            GetAsyncKeyState(VK_LSHIFT as i32) < 0,
+            GetAsyncKeyState(VK_RSHIFT as i32) < 0,
+        )
+    } else {
+        (
+            GetKeyState(VK_LSHIFT as i32) < 0,
+            GetKeyState(VK_RSHIFT as i32) < 0,
+        )
+    };
+
+    let rem_l = shared.remote_lshift_down.load(Ordering::Relaxed);
+    if phys_l != rem_l {
+        shared.remote_lshift_down.store(phys_l, Ordering::Relaxed);
+        shared.send_key(KeyEvent {
+            flags: if phys_l { KEY_FLAG_DOWN } else { 0 },
+            scancode: 0x2A,
+            vk: VK_LSHIFT,
+        });
+        if phys_l && !hwnd.is_null() {
+            SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+        }
+    }
+
+    let rem_r = shared.remote_rshift_down.load(Ordering::Relaxed);
+    if phys_r != rem_r {
+        shared.remote_rshift_down.store(phys_r, Ordering::Relaxed);
+        shared.send_key(KeyEvent {
+            flags: if phys_r { KEY_FLAG_DOWN } else { 0 },
+            scancode: 0x36,
+            vk: VK_RSHIFT,
+        });
+        if phys_r && !hwnd.is_null() {
+            SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+        }
     }
 }
 
@@ -4282,5 +4652,33 @@ mod tests {
             short_host_label("VeryLongWorkstationName2026"),
             "VeryLongWork… ▾"
         );
+    }
+
+    #[test]
+    fn normalize_win32_key_handles_shifts_and_korean_hangul() {
+        assert_eq!(normalize_win32_key(VK_SHIFT, 0x2A, false), (VK_LSHIFT, 0x2A, false));
+        assert_eq!(normalize_win32_key(VK_SHIFT, 0x36, true), (VK_RSHIFT, 0x36, false));
+        assert_eq!(normalize_win32_key(VK_SHIFT, 0x36, false), (VK_RSHIFT, 0x36, false));
+        assert_eq!(normalize_win32_key(VK_HANGUL, 0x38, true), (VK_HANGUL, 0, false));
+        assert_eq!(normalize_win32_key(0xFF, 0x72, false), (VK_HANGUL, 0, false));
+        assert_eq!(normalize_win32_key(VK_CONTROL, 0x1D, true), (VK_RCONTROL, 0x1D, true));
+        assert_eq!(normalize_win32_key(VK_CONTROL, 0x1D, false), (VK_LCONTROL, 0x1D, false));
+    }
+
+    #[test]
+    fn key_window_reset_zeroes_sequence_and_clears_pending() {
+        let mut kw = KeyWindow::new();
+        kw.seq = 42;
+        kw.pending.push_back((
+            42,
+            KeyEvent {
+                flags: KEY_FLAG_DOWN,
+                scancode: 0x2A,
+                vk: VK_LSHIFT,
+            },
+        ));
+        kw.reset();
+        assert_eq!(kw.seq, 0);
+        assert!(kw.pending.is_empty());
     }
 }

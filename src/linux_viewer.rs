@@ -317,7 +317,8 @@ pub fn choose_host_linux(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option
 
 fn choose_host_zenity(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<usize> {
     loop {
-        if !cfg.targets.is_empty() {
+        let remote_indices = cfg.remote_target_indices();
+        if !remote_indices.is_empty() {
             let mut cmd = Command::new("zenity");
             cmd.args([
                 "--list",
@@ -332,7 +333,8 @@ fn choose_host_zenity(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<us
                 "--height=380",
                 "--",
             ]);
-            for (i, t) in cfg.targets.iter().enumerate() {
+            for (row, &real_idx) in remote_indices.iter().enumerate() {
+                let t = &cfg.targets[real_idx];
                 let rtt = t
                     .lan_ip
                     .and_then(|lan| probe_host_rtt(lan, t.port, Duration::from_millis(100)))
@@ -341,7 +343,7 @@ fn choose_host_zenity(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<us
                     .map(|ms| format!("Online ({ms} ms)"))
                     .unwrap_or_else(|| "Idle/Offline".into());
                 cmd.args([
-                    i.to_string(),
+                    row.to_string(),
                     t.name.clone(),
                     t.os.clone(),
                     t.ip.to_string(),
@@ -357,9 +359,9 @@ fn choose_host_zenity(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<us
             }
             let sel = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             if sel != "ADD" {
-                if let Ok(idx) = sel.parse::<usize>() {
-                    if idx < cfg.targets.len() {
-                        return Some(idx);
+                if let Ok(row) = sel.parse::<usize>() {
+                    if let Some(&real_idx) = remote_indices.get(row) {
+                        return Some(real_idx);
                     }
                 }
                 return None;
@@ -383,7 +385,7 @@ fn choose_host_zenity(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<us
             return None;
         };
         if !out.status.success() {
-            if cfg.targets.is_empty() {
+            if remote_indices.is_empty() {
                 return None;
             }
             continue;
@@ -430,13 +432,15 @@ fn choose_host_zenity(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<us
 }
 
 fn choose_host_cli(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<usize> {
+    let remote_indices = cfg.remote_target_indices();
     println!("=== Computer Mirror v2.0 (Ubuntu/Linux Viewer) ===");
-    for (i, t) in cfg.targets.iter().enumerate() {
+    for (row, &real_idx) in remote_indices.iter().enumerate() {
+        let t = &cfg.targets[real_idx];
         let rtt = probe_host_rtt(t.ip, t.port, Duration::from_millis(180));
         let st = rtt
             .map(|ms| format!("{ms} ms"))
             .unwrap_or_else(|| "idle/offline".into());
-        println!("  [{}] {} ({}) - {} [{}]", i + 1, t.name, t.os, t.ip, st);
+        println!("  [{}] {} ({}) - {} [{}]", row + 1, t.name, t.os, t.ip, st);
     }
     println!("  [a] Add a new host");
     println!("  [q] Quit");
@@ -501,8 +505,10 @@ fn choose_host_cli(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<usize
         return Some(cfg.targets.len() - 1);
     }
     if let Ok(num) = choice.parse::<usize>() {
-        if num >= 1 && num <= cfg.targets.len() {
-            return Some(num - 1);
+        if num >= 1 {
+            if let Some(&real_idx) = remote_indices.get(num - 1) {
+                return Some(real_idx);
+            }
         }
     }
     None

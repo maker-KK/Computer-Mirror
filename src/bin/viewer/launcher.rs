@@ -1075,17 +1075,21 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
         let dpi = GetDeviceCaps(dc, LOGPIXELSX as i32).max(96);
         ReleaseDC(null_mut(), dc);
 
-        let visible_targets: Vec<HostTarget> = cfg
-            .targets
+        let remote_indices = cfg.remote_target_indices();
+        let visible_indices: Vec<usize> = remote_indices
             .iter()
+            .copied()
             .take(MAX_VISIBLE_TARGETS)
-            .cloned()
+            .collect();
+        let visible_targets: Vec<HostTarget> = visible_indices
+            .iter()
+            .map(|&i| cfg.targets[i].clone())
             .collect();
         let visible_count = visible_targets.len();
 
         let state = Arc::new(LauncherState {
             targets: visible_targets.clone(),
-            total_target_count: cfg.targets.len(),
+            total_target_count: remote_indices.len(),
             pings: Mutex::new(vec![None; visible_count]),
             choice: AtomicI32::new(-1),
             pending_action: Mutex::new(None),
@@ -1259,7 +1263,7 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                 let action = state.pending_action.lock().unwrap().take();
                 match action {
                     Some(PendingUiAction::Add) => {
-                        if cfg.targets.len() >= MAX_VISIBLE_TARGETS {
+                        if remote_indices.len() >= MAX_VISIBLE_TARGETS {
                             error_owned(
                                 hwnd,
                                 &format!(
@@ -1280,45 +1284,51 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                             }
                         }
                     }
-                    Some(PendingUiAction::Edit(idx)) => {
-                        if let Some(existing) = cfg.targets.get(idx).cloned() {
-                            if let Some(updated) = show_host_editor_modal(
-                                hwnd,
-                                Some(&existing),
-                                cfg.video_port,
-                                cfg.codec,
-                            ) {
-                                cfg.targets[idx] = updated;
-                                if let Err(e) = persist_targets_cleanly(&cfg.targets, cfg_path) {
-                                    error_owned(hwnd, &format!("설정 저장 실패:\n{e}"));
-                                }
-                                if IsWindow(hwnd) != 0 {
-                                    reload_requested = true;
-                                    DestroyWindow(hwnd);
+                    Some(PendingUiAction::Edit(row_idx)) => {
+                        if let Some(&idx) = visible_indices.get(row_idx) {
+                            if let Some(existing) = cfg.targets.get(idx).cloned() {
+                                if let Some(updated) = show_host_editor_modal(
+                                    hwnd,
+                                    Some(&existing),
+                                    cfg.video_port,
+                                    cfg.codec,
+                                ) {
+                                    cfg.targets[idx] = updated;
+                                    if let Err(e) = persist_targets_cleanly(&cfg.targets, cfg_path)
+                                    {
+                                        error_owned(hwnd, &format!("설정 저장 실패:\n{e}"));
+                                    }
+                                    if IsWindow(hwnd) != 0 {
+                                        reload_requested = true;
+                                        DestroyWindow(hwnd);
+                                    }
                                 }
                             }
                         }
                     }
-                    Some(PendingUiAction::Delete(idx)) => {
-                        if let Some(target) = cfg.targets.get(idx) {
-                            let prompt = format!(
-                                "'{}' ({}) 호스트를 목록에서 삭제할까요?",
-                                target.name, target.ip
-                            );
-                            let res = MessageBoxW(
-                                hwnd,
-                                wide(&prompt).as_ptr(),
-                                wide("호스트 삭제").as_ptr(),
-                                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                            );
-                            if res == IDYES {
-                                cfg.targets.remove(idx);
-                                if let Err(e) = persist_targets_cleanly(&cfg.targets, cfg_path) {
-                                    error_owned(hwnd, &format!("설정 저장 실패:\n{e}"));
-                                }
-                                if IsWindow(hwnd) != 0 {
-                                    reload_requested = true;
-                                    DestroyWindow(hwnd);
+                    Some(PendingUiAction::Delete(row_idx)) => {
+                        if let Some(&idx) = visible_indices.get(row_idx) {
+                            if let Some(target) = cfg.targets.get(idx) {
+                                let prompt = format!(
+                                    "'{}' ({}) 호스트를 목록에서 삭제할까요?",
+                                    target.name, target.ip
+                                );
+                                let res = MessageBoxW(
+                                    hwnd,
+                                    wide(&prompt).as_ptr(),
+                                    wide("호스트 삭제").as_ptr(),
+                                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                                );
+                                if res == IDYES {
+                                    cfg.targets.remove(idx);
+                                    if let Err(e) = persist_targets_cleanly(&cfg.targets, cfg_path)
+                                    {
+                                        error_owned(hwnd, &format!("설정 저장 실패:\n{e}"));
+                                    }
+                                    if IsWindow(hwnd) != 0 {
+                                        reload_requested = true;
+                                        DestroyWindow(hwnd);
+                                    }
                                 }
                             }
                         }
@@ -1384,10 +1394,11 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
             return LauncherExit::Reload;
         }
         let picked = state.choice.load(Ordering::Relaxed);
-        if picked >= 0 && (picked as usize) < cfg.targets.len() {
-            LauncherExit::Connect(picked as usize)
-        } else {
-            LauncherExit::Closed
+        if picked >= 0 {
+            if let Some(&real_idx) = visible_indices.get(picked as usize) {
+                return LauncherExit::Connect(real_idx);
+            }
         }
+        LauncherExit::Closed
     }
 }

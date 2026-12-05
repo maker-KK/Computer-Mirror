@@ -150,7 +150,7 @@ sh packaging/build-ubuntu.sh
 | `F8` | Toggle input control / view-only mode |
 | `F9` *(Windows)* | Smart aspect-ratio window fit (zero black bars) |
 | `F10` / `Ctrl+Shift+B` *(Windows)* | Show / hide top toolbar |
-| `F11` / `Ctrl+Alt+F` | Toggle fullscreen |
+| `F11` / `Ctrl+Alt+F` | Toggle fullscreen *(Windows: move cursor to the top-left corner to reveal the floating host-switcher toolbar)* |
 | `Ctrl+,` *(Windows)* | Open Preferences modal |
 | `Ctrl+Shift+T` | File Transfer (File Manager on Windows; Upload picker on macOS/Ubuntu; Drag & Drop works on all 3 OSes) |
 | `Ctrl+Shift+A` | Toggle remote audio on / mute |

@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub struct NativeInput {
     simulate: bool,
     buttons: u8,
-    pressed_keys: HashSet<(u16, bool)>, // (scancode, extended)
+    pressed_keys: HashSet<(u16, u16, bool)>, // (scancode, vk, extended)
     pub monitor_left: i32,
     pub monitor_top: i32,
     pub monitor_width: i32,
@@ -25,6 +25,151 @@ pub struct NativeInput {
     pub uipi_blocked: bool,
     last_desktop_sync: Instant,
     last_sas: Option<Instant>,
+}
+
+/// Resolves modifier keys (Shift / Ctrl / Alt / Win) to their explicit left/right Win32
+/// virtual-key code, hardware scan code, and extended flag.
+///
+/// Injecting modifiers via explicit `wVk` + `wScan` (without `KEYEVENTF_SCANCODE`) guarantees
+/// reliable kernel modifier state updates across Windows 11, ARM64, `SYSTEM` service sessions,
+/// Electron/Chromium, and TSF/Korean IME (while still populating `wScan` in `lParam` / hooks).
+/// Crucially, Right Shift (`0x36`) NEVER sets `KEYEVENTF_EXTENDEDKEY` because `MapVirtualKeyW(0xE036)` is 0.
+fn resolve_modifier_key(scancode: u16, vk: u16, extended: bool) -> Option<(u16, u16, bool)> {
+    // Korean Hangul/Hanja keys use dedicated VKs (never map Hangul to Right Alt!).
+    if vk == VK_HANGUL || vk == VK_HANJA {
+        return None;
+    }
+    if scancode == 0x36 || vk == VK_RSHIFT {
+        return Some((VK_RSHIFT, 0x36, false));
+    }
+    if scancode == 0x2A || vk == VK_LSHIFT || vk == VK_SHIFT {
+        return Some((VK_LSHIFT, 0x2A, false));
+    }
+    if vk == VK_RCONTROL || ((scancode == 0x1D || vk == VK_CONTROL) && extended) {
+        return Some((VK_RCONTROL, 0x1D, true));
+    }
+    if vk == VK_LCONTROL || vk == VK_CONTROL || (scancode == 0x1D && !extended) {
+        return Some((VK_LCONTROL, 0x1D, false));
+    }
+    if vk == VK_RMENU || ((scancode == 0x38 || vk == VK_MENU) && extended) {
+        return Some((VK_RMENU, 0x38, true));
+    }
+    if vk == VK_LMENU || vk == VK_MENU || (scancode == 0x38 && !extended) {
+        return Some((VK_LMENU, 0x38, false));
+    }
+    if vk == VK_LWIN || (scancode == 0x5B && extended) {
+        return Some((VK_LWIN, 0x5B, true));
+    }
+    if vk == VK_RWIN || (scancode == 0x5C && extended) {
+        return Some((VK_RWIN, 0x5C, true));
+    }
+    None
+}
+
+fn build_keyboard_input(ev: KeyEvent) -> INPUT {
+    let down = ev.is_down();
+    let extended = ev.is_extended();
+
+    if ev.is_unicode() {
+        let mut flags = KEYEVENTF_UNICODE;
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        return INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: ev.scancode,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+    }
+
+    if let Some((mod_vk, mod_scan, mod_ext)) = resolve_modifier_key(ev.scancode, ev.vk, extended) {
+        let mut flags = 0u32;
+        if mod_ext {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        return INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: mod_vk,
+                    wScan: mod_scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+    }
+
+    if ev.vk == VK_HANGUL || ev.vk == VK_HANJA || ev.scancode == 0 {
+        let mut flags = 0u32;
+        if extended && ev.vk != VK_HANGUL && ev.vk != VK_HANJA {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        return INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: ev.vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+    }
+
+    let mut flags = KEYEVENTF_SCANCODE;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: 0,
+                wScan: ev.scancode,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn tracked_key_tuple(ev: KeyEvent) -> Option<(u16, u16, bool)> {
+    if ev.is_unicode() || ev.vk == VK_HANGUL || ev.vk == VK_HANJA {
+        return None;
+    }
+    if let Some((mod_vk, mod_scan, mod_ext)) =
+        resolve_modifier_key(ev.scancode, ev.vk, ev.is_extended())
+    {
+        return Some((mod_scan, mod_vk, mod_ext));
+    }
+    if ev.scancode != 0 {
+        Some((ev.scancode, 0, ev.is_extended()))
+    } else if ev.vk != 0 {
+        Some((0, ev.vk, ev.is_extended()))
+    } else {
+        None
+    }
 }
 
 impl NativeInput {
@@ -58,10 +203,10 @@ impl NativeInput {
     }
 
     fn is_ctrl_alt_held(&self) -> bool {
-        let ctrl = self.pressed_keys.contains(&(0x1D, false))
-            || self.pressed_keys.contains(&(0x1D, true));
-        let alt = self.pressed_keys.contains(&(0x38, false))
-            || self.pressed_keys.contains(&(0x38, true));
+        let ctrl = self.pressed_keys.contains(&(0x1D, VK_LCONTROL, false))
+            || self.pressed_keys.contains(&(0x1D, VK_RCONTROL, true));
+        let alt = self.pressed_keys.contains(&(0x38, VK_LMENU, false))
+            || self.pressed_keys.contains(&(0x38, VK_RMENU, true));
         ctrl && alt
     }
 
@@ -208,70 +353,14 @@ impl NativeInput {
             }
         }
 
-        let input = if ev.is_unicode() {
-            let mut flags = KEYEVENTF_UNICODE;
-            if !down {
-                flags |= KEYEVENTF_KEYUP;
-            }
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: 0,
-                        wScan: ev.scancode,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            }
-        } else if ev.scancode != 0 {
-            let mut flags = KEYEVENTF_SCANCODE;
-            if extended {
-                flags |= KEYEVENTF_EXTENDEDKEY;
-            }
-            if !down {
-                flags |= KEYEVENTF_KEYUP;
-            }
+        if let Some(key) = tracked_key_tuple(ev) {
             if down {
-                self.pressed_keys.insert((ev.scancode, extended));
+                self.pressed_keys.insert(key);
             } else {
-                self.pressed_keys.remove(&(ev.scancode, extended));
+                self.pressed_keys.remove(&key);
             }
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: 0,
-                        wScan: ev.scancode,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            }
-        } else {
-            // Fallback for virtual-key-only events (e.g., Hangul/Hanja keys without standard scan).
-            let mut flags = 0u32;
-            if extended {
-                flags |= KEYEVENTF_EXTENDEDKEY;
-            }
-            if !down {
-                flags |= KEYEVENTF_KEYUP;
-            }
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: ev.vk,
-                        wScan: 0,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            }
-        };
+        }
+        let input = build_keyboard_input(ev);
 
         let mut ok = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 };
         if !ok && self.ensure_input_desktop(true) {
@@ -296,25 +385,18 @@ impl NativeInput {
             };
             let _ = self.apply_mouse(&release);
         }
-        let held: Vec<(u16, bool)> = self.pressed_keys.drain().collect();
-        for (scancode, extended) in held {
-            let mut flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
-            if extended {
-                flags |= KEYEVENTF_EXTENDEDKEY;
-            }
+        let held: Vec<(u16, u16, bool)> = self.pressed_keys.drain().collect();
+        for (scancode, vk, extended) in held {
             if !self.simulate {
-                let input = INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: 0,
-                            wScan: scancode,
-                            dwFlags: flags,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                };
+                let mut flags = 0u8;
+                if extended {
+                    flags |= crate::protocol::KEY_FLAG_EXTENDED;
+                }
+                let input = build_keyboard_input(KeyEvent {
+                    flags,
+                    scancode,
+                    vk,
+                });
                 unsafe {
                     let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
                 }
@@ -398,5 +480,102 @@ impl CursorTracker {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{KEY_FLAG_DOWN, KEY_FLAG_EXTENDED};
+
+    #[test]
+    fn shift_modifiers_use_explicit_vk_and_never_extended() {
+        let ldown = build_keyboard_input(KeyEvent {
+            flags: KEY_FLAG_DOWN,
+            scancode: 0x2A,
+            vk: VK_SHIFT,
+        });
+        unsafe {
+            assert_eq!(ldown.Anonymous.ki.wVk, VK_LSHIFT);
+            assert_eq!(ldown.Anonymous.ki.wScan, 0x2A);
+            assert_eq!(ldown.Anonymous.ki.dwFlags, 0);
+        }
+
+        // Right Shift must NEVER get KEYEVENTF_EXTENDEDKEY even if sender set extended=true!
+        let rdown = build_keyboard_input(KeyEvent {
+            flags: KEY_FLAG_DOWN | KEY_FLAG_EXTENDED,
+            scancode: 0x36,
+            vk: VK_SHIFT,
+        });
+        unsafe {
+            assert_eq!(rdown.Anonymous.ki.wVk, VK_RSHIFT);
+            assert_eq!(rdown.Anonymous.ki.wScan, 0x36);
+            assert_eq!(rdown.Anonymous.ki.dwFlags, 0);
+        }
+
+        let rup = build_keyboard_input(KeyEvent {
+            flags: 0,
+            scancode: 0x36,
+            vk: VK_RSHIFT,
+        });
+        unsafe {
+            assert_eq!(rup.Anonymous.ki.wVk, VK_RSHIFT);
+            assert_eq!(rup.Anonymous.ki.wScan, 0x36);
+            assert_eq!(rup.Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        }
+    }
+
+    #[test]
+    fn normal_keys_keep_scancode_and_hangul_keeps_vk() {
+        let slash = build_keyboard_input(KeyEvent {
+            flags: KEY_FLAG_DOWN,
+            scancode: 0x35,
+            vk: 0xBF,
+        });
+        unsafe {
+            assert_eq!(slash.Anonymous.ki.wVk, 0);
+            assert_eq!(slash.Anonymous.ki.wScan, 0x35);
+            assert_eq!(slash.Anonymous.ki.dwFlags, KEYEVENTF_SCANCODE);
+        }
+
+        let hangul = build_keyboard_input(KeyEvent {
+            flags: KEY_FLAG_DOWN | KEY_FLAG_EXTENDED,
+            scancode: 0x38,
+            vk: VK_HANGUL,
+        });
+        unsafe {
+            assert_eq!(hangul.Anonymous.ki.wVk, VK_HANGUL);
+            assert_eq!(hangul.Anonymous.ki.wScan, 0);
+            assert_eq!(hangul.Anonymous.ki.dwFlags, 0);
+        }
+    }
+
+    #[test]
+    fn ctrl_alt_tracking_sas_and_release_all_stay_consistent() {
+        let mut inp = NativeInput::new(true, 0, 0, 1920, 1080);
+        let lctrl_down = KeyEvent {
+            flags: KEY_FLAG_DOWN,
+            scancode: 0x1D,
+            vk: VK_CONTROL,
+        };
+        let ralt_down = KeyEvent {
+            flags: KEY_FLAG_DOWN | KEY_FLAG_EXTENDED,
+            scancode: 0,
+            vk: VK_MENU,
+        };
+        assert_eq!(tracked_key_tuple(lctrl_down), Some((0x1D, VK_LCONTROL, false)));
+        assert_eq!(tracked_key_tuple(ralt_down), Some((0x38, VK_RMENU, true)));
+        // Simulate mode returns early in apply_key; exercise tracking + release_all directly.
+        if let Some(k) = tracked_key_tuple(lctrl_down) {
+            inp.pressed_keys.insert(k);
+        }
+        assert!(!inp.is_ctrl_alt_held());
+        if let Some(k) = tracked_key_tuple(ralt_down) {
+            inp.pressed_keys.insert(k);
+        }
+        assert!(inp.is_ctrl_alt_held());
+        inp.release_all();
+        assert!(inp.pressed_keys.is_empty());
+        assert!(!inp.is_ctrl_alt_held());
     }
 }

@@ -177,17 +177,23 @@ fn main() {
             }
         } else if use_cli_initial && explicit_host.is_some() {
             let ip = explicit_host.unwrap();
-            let matched_idx = cfg
-                .targets
+            let remote_targets = cfg.remote_targets();
+            let matched_idx = remote_targets
                 .iter()
                 .position(|t| t.ip == ip || t.lan_ip == Some(ip));
             let host_name = matched_idx
-                .map(|i| cfg.targets[i].name.clone())
+                .map(|i| remote_targets[i].name.clone())
+                .or_else(|| {
+                    cfg.targets
+                        .iter()
+                        .find(|t| t.ip == ip || t.lan_ip == Some(ip))
+                        .map(|t| t.name.clone())
+                })
                 .unwrap_or_else(|| ip.to_string());
             let targets = if headless_secs.is_some() {
                 Vec::new()
             } else {
-                cfg.targets.clone()
+                remote_targets
             };
             ViewerLaunchOptions {
                 host_name,
@@ -238,10 +244,15 @@ fn main() {
                 }
             };
             let t = &cfg.targets[idx];
+            let remote_indices = cfg.remote_target_indices();
+            let initial_remote_idx = remote_indices.iter().position(|&ri| ri == idx);
             let targets = if headless_secs.is_some() {
                 Vec::new()
             } else {
-                cfg.targets.clone()
+                remote_indices
+                    .into_iter()
+                    .map(|ri| cfg.targets[ri].clone())
+                    .collect()
             };
             ViewerLaunchOptions {
                 host_name: t.name.clone(),
@@ -265,7 +276,11 @@ fn main() {
                 cfg_path: cfg_path.clone(),
                 headless_bench_secs: headless_secs,
                 targets,
-                initial_target_idx: if headless_secs.is_some() { None } else { Some(idx) },
+                initial_target_idx: if headless_secs.is_some() {
+                    None
+                } else {
+                    initial_remote_idx
+                },
                 global_psk: cfg.auth_psk.clone(),
                 cli_port,
                 cli_codec,
@@ -371,13 +386,14 @@ fn main() {
         let mut cfg = AppConfig::load(cfg_path.as_deref());
         let (opts, current_idx_for_run) =
             if let Some((idx, prev_idx, ws, bridged_clip)) = pending_switch.take() {
-            if idx >= cfg.targets.len() {
+            let remote_targets = cfg.remote_targets();
+            if idx >= remote_targets.len() {
                 if !interactive {
                     break;
                 }
                 continue;
             }
-            let t = &cfg.targets[idx];
+            let t = &remote_targets[idx];
             (
                 CoreViewerOptions {
                     host_name: t.name.clone(),
@@ -398,7 +414,7 @@ fn main() {
                         .clone()
                         .unwrap_or_else(|| t.effective_psk(&cfg.auth_psk).to_owned()),
                     headless_bench_secs: None,
-                    targets: cfg.targets.clone(),
+                    targets: remote_targets.clone(),
                     current_target_idx: Some(idx),
                     previous_target_idx: prev_idx,
                     window_state: ws,
@@ -436,17 +452,23 @@ fn main() {
                 None,
             )
         } else if let Some(ip) = explicit_host {
-            let matched_idx = cfg
-                .targets
+            let remote_targets = cfg.remote_targets();
+            let matched_idx = remote_targets
                 .iter()
                 .position(|t| t.ip == ip || t.lan_ip == Some(ip));
             let host_name = matched_idx
-                .map(|i| cfg.targets[i].name.clone())
+                .map(|i| remote_targets[i].name.clone())
+                .or_else(|| {
+                    cfg.targets
+                        .iter()
+                        .find(|t| t.ip == ip || t.lan_ip == Some(ip))
+                        .map(|t| t.name.clone())
+                })
                 .unwrap_or_else(|| ip.to_string());
             let targets = if headless_secs.is_some() {
                 Vec::new()
             } else {
-                cfg.targets.clone()
+                remote_targets
             };
             let cur_idx = if headless_secs.is_some() {
                 None
@@ -506,15 +528,20 @@ fn main() {
                 }
             };
             let t = &cfg.targets[idx];
+            let remote_indices = cfg.remote_target_indices();
+            let initial_remote_idx = remote_indices.iter().position(|&ri| ri == idx);
             let targets = if headless_secs.is_some() {
                 Vec::new()
             } else {
-                cfg.targets.clone()
+                remote_indices
+                    .into_iter()
+                    .map(|ri| cfg.targets[ri].clone())
+                    .collect()
             };
             let cur_idx = if headless_secs.is_some() {
                 None
             } else {
-                Some(idx)
+                initial_remote_idx
             };
             (
                 CoreViewerOptions {

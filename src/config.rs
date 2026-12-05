@@ -17,6 +17,27 @@ pub fn is_private_or_vpn_ip(ip: Ipv4Addr) -> bool {
     ip.is_loopback() || ip.is_private() || ip.is_link_local() || is_cgnat
 }
 
+/// Returns `true` if `ip` is in RFC 6598 CGNAT (`100.64.0.0/10`, Tailscale / WireGuard mesh).
+fn is_cgnat_ip(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0xC0) == 64
+}
+
+/// Returns `true` if `ip` is currently assigned to a non-loopback local network interface
+/// on this machine (e.g., this device's own Tailscale or LAN IP).
+/// Loopback (`127.0.0.0/8`), unspecified (`0.0.0.0`), multicast, and broadcast always return
+/// `false` so explicit loopback tests are never hidden.
+pub fn is_local_ipv4(ip: Ipv4Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        return false;
+    }
+    // Guard against Linux `net.ipv4.ip_nonlocal_bind=1` where any arbitrary IPv4 can bind.
+    if std::net::UdpSocket::bind((Ipv4Addr::new(192, 0, 2, 1), 0)).is_ok() {
+        return false;
+    }
+    std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
 /// Fail-closed peer IP allowlist shared across video/control UDP and file-transfer TCP.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeerPolicy {
@@ -116,6 +137,12 @@ impl HostTarget {
         } else {
             global_psk
         }
+    }
+
+    /// Returns `true` if this target's primary IP or LAN IP belongs to the local machine
+    /// running the viewer (so a shared `computer-mirror.toml` never lists this PC to itself).
+    pub fn is_local_machine(&self) -> bool {
+        is_local_ipv4(self.ip) || self.lan_ip.is_some_and(is_local_ipv4)
     }
 }
 
@@ -349,6 +376,45 @@ impl AppConfig {
         let mut cfg = Self::load_file_only(path);
         cfg.apply_env();
         cfg
+    }
+
+    /// Indices into `self.targets` for remote machines only (automatically hides the local PC
+    /// while preserving all entries in `self.targets` when saving shared configs).
+    ///
+    /// When this machine matches a CGNAT/Tailscale target IP (`100.64.0.0/10`), other CGNAT
+    /// targets are checked strictly by their primary `ip` so a colliding hotel/office RFC 1918
+    /// `lan_ip` on a traveling laptop can never falsely hide a reachable home host.
+    pub fn remote_target_indices(&self) -> Vec<usize> {
+        Self::filter_remote_target_indices(&self.targets, is_local_ipv4)
+    }
+
+    fn filter_remote_target_indices<F>(targets: &[HostTarget], is_local: F) -> Vec<usize>
+    where
+        F: Fn(Ipv4Addr) -> bool,
+    {
+        let has_local_cgnat = targets.iter().any(|t| is_cgnat_ip(t.ip) && is_local(t.ip));
+        targets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                if is_local(t.ip) {
+                    return false;
+                }
+                if (!has_local_cgnat || !is_cgnat_ip(t.ip)) && t.lan_ip.is_some_and(&is_local) {
+                    return false;
+                }
+                true
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Cloned remote targets excluding the local machine itself.
+    pub fn remote_targets(&self) -> Vec<HostTarget> {
+        self.remote_target_indices()
+            .into_iter()
+            .map(|i| self.targets[i].clone())
+            .collect()
     }
 
     pub fn apply_env(&mut self) {
@@ -867,5 +933,50 @@ mod tests {
         assert!(!reloaded.show_hud);
         assert!(!reloaded.allow_tearing);
         assert_eq!(reloaded.targets, cfg.targets);
+    }
+
+    #[test]
+    fn is_local_ipv4_excludes_loopback_and_unowned_ips() {
+        assert!(!is_local_ipv4(Ipv4Addr::LOCALHOST));
+        assert!(!is_local_ipv4(Ipv4Addr::UNSPECIFIED));
+        assert!(!is_local_ipv4(Ipv4Addr::BROADCAST));
+        assert!(!is_local_ipv4(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(!is_local_ipv4(Ipv4Addr::new(192, 0, 2, 42)));
+        assert!(!is_local_ipv4(Ipv4Addr::new(198, 51, 100, 7)));
+    }
+
+    #[test]
+    fn remote_target_indices_hides_self_without_false_positive_on_travel_lan_collision() {
+        let mk = |id: &str, ip: Ipv4Addr, lan_ip: Option<Ipv4Addr>| HostTarget {
+            id: id.into(),
+            name: id.into(),
+            os: "Windows".into(),
+            ip,
+            lan_ip,
+            port: 48760,
+            codec: CodecChoice::Auto,
+            fps: 60,
+            bitrate_mbps: 20,
+            match_viewer_resolution: true,
+            auth_psk: String::new(),
+        };
+        let targets = vec![
+            mk("home-pc", Ipv4Addr::new(100, 64, 0, 10), Some(Ipv4Addr::new(192, 168, 1, 50))),
+            mk("mac", Ipv4Addr::new(100, 64, 0, 20), Some(Ipv4Addr::new(192, 168, 1, 60))),
+            mk("laptop", Ipv4Addr::new(100, 64, 0, 30), Some(Ipv4Addr::new(192, 168, 1, 70))),
+            mk("loopback", Ipv4Addr::LOCALHOST, None),
+        ];
+
+        // Laptop is on hotel Wi-Fi that assigned 192.168.1.50 (same as home-pc's home LAN IP),
+        // while Tailscale identifies it unambiguously as 100.64.0.30.
+        let local_ips = [Ipv4Addr::new(100, 64, 0, 30), Ipv4Addr::new(192, 168, 1, 50)];
+        let kept = AppConfig::filter_remote_target_indices(&targets, |ip| local_ips.contains(&ip));
+        // Only "laptop" (index 2) is hidden; "home-pc" (0), "mac" (1), and "loopback" (3) stay visible!
+        assert_eq!(kept, vec![0, 1, 3]);
+
+        // When Tailscale is offline on home LAN (only 192.168.1.70 is local), lan_ip still hides self!
+        let lan_only = [Ipv4Addr::new(192, 168, 1, 70)];
+        let kept_lan = AppConfig::filter_remote_target_indices(&targets, |ip| lan_only.contains(&ip));
+        assert_eq!(kept_lan, vec![0, 1, 3]);
     }
 }

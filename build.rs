@@ -94,6 +94,7 @@ fn main() {
                 "CoreFoundation",
                 "Foundation",
                 "AppKit",
+                "Carbon",
                 "QuartzCore",
                 "Metal",
             ] {

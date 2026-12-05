@@ -6,6 +6,7 @@
 //   -> Annex-B NAL bitstream with VPS/SPS/PPS headers -> Rust CMV2/CMC2 + RS FEC UDP transport.
 
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <CoreAudio/CoreAudioTypes.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -23,6 +24,7 @@
 #import <stdint.h>
 #import <stdlib.h>
 #import <string.h>
+#import <unistd.h>
 
 // Codec IDs matching Rust `protocol::VideoCodec`
 #define CM_CODEC_H264 1
@@ -1448,6 +1450,8 @@ typedef struct {
     int64_t click_state;
     uint8_t last_click_btn;
     uint64_t mod_flags;
+    uint64_t last_hangul_toggle_us;
+    CGEventSourceRef event_source;
     uint8_t pressed_keys[128];
 } CmMacInput;
 
@@ -1461,6 +1465,10 @@ CmMacInput *cm_mac_input_new(uint8_t simulate, int32_t left, int32_t top, int32_
     inp->mon_height = height > 0 ? height : 1080;
     inp->cur_x = (double)left + (double)inp->mon_width * 0.5;
     inp->cur_y = (double)top + (double)inp->mon_height * 0.5;
+    inp->mod_flags = kCGEventFlagMaskNonCoalesced;
+    if (!simulate) {
+        inp->event_source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    }
     return inp;
 }
 
@@ -1541,7 +1549,7 @@ uint8_t cm_mac_input_apply_mouse(
             mtype = kCGEventOtherMouseDragged;
             mbtn = (old_btn & 4) ? kCGMouseButtonCenter : ((old_btn & 8) ? (CGMouseButton)3 : (CGMouseButton)4);
         }
-        CGEventRef ev = CGEventCreateMouseEvent(NULL, mtype, pt, mbtn);
+        CGEventRef ev = CGEventCreateMouseEvent(inp->event_source, mtype, pt, mbtn);
         cm_post_cg_event(inp, ev);
     }
 
@@ -1569,7 +1577,7 @@ uint8_t cm_mac_input_apply_mouse(
                 inp->last_click_y = pt.y;
                 inp->last_click_btn = map[i].mask;
             }
-            CGEventRef ev = CGEventCreateMouseEvent(NULL, is_down ? map[i].down : map[i].up, pt, map[i].btn);
+            CGEventRef ev = CGEventCreateMouseEvent(inp->event_source, is_down ? map[i].down : map[i].up, pt, map[i].btn);
             if (ev) {
                 CGEventSetIntegerValueField(ev, kCGMouseEventClickState, inp->click_state > 0 ? inp->click_state : 1);
                 if (map[i].mask >= 4) {
@@ -1588,7 +1596,7 @@ uint8_t cm_mac_input_apply_mouse(
         int32_t sh = (wheel_h != 0) ? (-(int32_t)wheel_h * 42) / 120 : 0;
         if (wheel_h != 0 && sh == 0) sh = (wheel_h > 0) ? -12 : 12;
 
-        CGEventRef ev = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, sv, sh, 0);
+        CGEventRef ev = CGEventCreateScrollWheelEvent2(inp->event_source, kCGScrollEventUnitPixel, 2, sv, sh, 0);
         cm_post_cg_event(inp, ev);
     }
     return 1;
@@ -1746,13 +1754,205 @@ static int cm_translate_key_to_mac(uint16_t scancode, uint16_t vk, bool extended
     }
 }
 
+// Standard IOKit/NeXT device-dependent modifier bits preserved on real macOS keyboard events.
+#define CM_NX_DEVICELCTLKEYMASK   0x00000001ULL
+#define CM_NX_DEVICELSHIFTKEYMASK 0x00000002ULL
+#define CM_NX_DEVICERSHIFTKEYMASK 0x00000004ULL
+#define CM_NX_DEVICELCMDKEYMASK   0x00000008ULL
+#define CM_NX_DEVICERCMDKEYMASK   0x00000010ULL
+#define CM_NX_DEVICELALTKEYMASK   0x00000020ULL
+#define CM_NX_DEVICERALTKEYMASK   0x00000040ULL
+#define CM_NX_DEVICERCTLKEYMASK   0x00002000ULL
+
+static bool cm_mac_is_modifier_kc(int kc) {
+    // Exclude CapsLock (57), which macOS handles as a toggle via AlphaShift.
+    return (kc == 54 || kc == 55 || kc == 56 || kc == 58 || kc == 59 || kc == 60 || kc == 61 || kc == 62);
+}
+
 static void cm_update_mod_flags(CmMacInput *inp) {
-    uint64_t f = 0;
-    if (inp->pressed_keys[56] || inp->pressed_keys[60]) f |= kCGEventFlagMaskShift;
-    if (inp->pressed_keys[59] || inp->pressed_keys[62]) f |= kCGEventFlagMaskControl;
-    if (inp->pressed_keys[58] || inp->pressed_keys[61]) f |= kCGEventFlagMaskAlternate;
-    if (inp->pressed_keys[55] || inp->pressed_keys[54]) f |= kCGEventFlagMaskCommand;
+    uint64_t f = kCGEventFlagMaskNonCoalesced;
+    // Preserve live Caps Lock state so synthetic events never clear AlphaShift.
+    f |= (uint64_t)(CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskAlphaShift);
+    if (inp->pressed_keys[56]) f |= kCGEventFlagMaskShift | CM_NX_DEVICELSHIFTKEYMASK;
+    if (inp->pressed_keys[60]) f |= kCGEventFlagMaskShift | CM_NX_DEVICERSHIFTKEYMASK;
+    if (inp->pressed_keys[59]) f |= kCGEventFlagMaskControl | CM_NX_DEVICELCTLKEYMASK;
+    if (inp->pressed_keys[62]) f |= kCGEventFlagMaskControl | CM_NX_DEVICERCTLKEYMASK;
+    if (inp->pressed_keys[58]) f |= kCGEventFlagMaskAlternate | CM_NX_DEVICELALTKEYMASK;
+    if (inp->pressed_keys[61]) f |= kCGEventFlagMaskAlternate | CM_NX_DEVICERALTKEYMASK;
+    if (inp->pressed_keys[55]) f |= kCGEventFlagMaskCommand | CM_NX_DEVICELCMDKEYMASK;
+    if (inp->pressed_keys[54]) f |= kCGEventFlagMaskCommand | CM_NX_DEVICERCMDKEYMASK;
     inp->mod_flags = f;
+}
+
+static bool cm_mac_read_input_switch_hotkey(int *out_kc, uint64_t *out_mods) {
+    @autoreleasepool {
+        NSDictionary *prefs = [[NSUserDefaults standardUserDefaults] persistentDomainForName:@"com.apple.symbolichotkeys"];
+        id hotkeysObj = [prefs isKindOfClass:[NSDictionary class]] ? [prefs objectForKey:@"AppleSymbolicHotKeys"] : nil;
+        NSDictionary *hotkeys = [hotkeysObj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)hotkeysObj : nil;
+        // Symbolic Hotkey 60 = "Select the previous input source" (default: Control+Space).
+        id hk60Obj = hotkeys ? [hotkeys objectForKey:@"60"] : nil;
+        if (![hk60Obj isKindOfClass:[NSDictionary class]]) {
+            // Default macOS shortcut if preference was never customized.
+            *out_kc = 49;
+            *out_mods = kCGEventFlagMaskControl;
+            return true;
+        }
+        NSDictionary *hk60 = (NSDictionary *)hk60Obj;
+        id enabledObj = [hk60 objectForKey:@"enabled"];
+        if ([enabledObj isKindOfClass:[NSNumber class]] && ![(NSNumber *)enabledObj boolValue]) {
+            return false;
+        }
+        id valObj = [hk60 objectForKey:@"value"];
+        id paramsObj = [valObj isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)valObj objectForKey:@"parameters"] : nil;
+        if ([paramsObj isKindOfClass:[NSArray class]] && [(NSArray *)paramsObj count] >= 3) {
+            NSArray *params = (NSArray *)paramsObj;
+            id kcObj = [params objectAtIndex:1];
+            id modsObj = [params objectAtIndex:2];
+            if ([kcObj isKindOfClass:[NSNumber class]] && [modsObj isKindOfClass:[NSNumber class]]) {
+                int kc = [(NSNumber *)kcObj intValue];
+                uint64_t mods = (uint64_t)[(NSNumber *)modsObj unsignedLongLongValue];
+                const uint64_t supported = kCGEventFlagMaskControl
+                    | kCGEventFlagMaskAlternate
+                    | kCGEventFlagMaskCommand
+                    | kCGEventFlagMaskShift;
+                // Only synthesize when keycode is valid and modifiers are non-empty and fully supported
+                // (never inject a bare unmodified key like Space if the user bound Fn/Globe!).
+                if (kc >= 0 && kc < 128 && (mods & supported) != 0 && (mods & ~supported) == 0) {
+                    *out_kc = kc;
+                    *out_mods = mods;
+                    return true;
+                }
+            }
+            return false;
+        }
+        *out_kc = 49;
+        *out_mods = kCGEventFlagMaskControl;
+        return true;
+    }
+}
+
+static void cm_mac_toggle_input_source_tis_on_main(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            TISInputSourceRef cur = TISCopyCurrentKeyboardInputSource();
+            CFStringRef cur_id = cur ? (CFStringRef)TISGetInputSourceProperty(cur, kTISPropertyInputSourceID) : NULL;
+
+            NSDictionary *filter = @{
+                (__bridge NSString *)kTISPropertyInputSourceCategory: (__bridge NSString *)kTISCategoryKeyboardInputSource,
+                (__bridge NSString *)kTISPropertyInputSourceIsSelectCapable: @YES,
+                (__bridge NSString *)kTISPropertyInputSourceIsEnabled: @YES,
+            };
+            CFArrayRef list = TISCreateInputSourceList((__bridge CFDictionaryRef)filter, false);
+            if (list) {
+                CFIndex count = CFArrayGetCount(list);
+                if (count >= 2) {
+                    CFIndex cur_idx = -1;
+                    for (CFIndex i = 0; i < count; i++) {
+                        TISInputSourceRef item = (TISInputSourceRef)CFArrayGetValueAtIndex(list, i);
+                        CFStringRef iid = (CFStringRef)TISGetInputSourceProperty(item, kTISPropertyInputSourceID);
+                        if (cur_id && iid && CFEqual(cur_id, iid)) {
+                            cur_idx = i;
+                            break;
+                        }
+                    }
+                    CFIndex next_idx = (cur_idx >= 0) ? ((cur_idx + 1) % count) : 0;
+                    TISInputSourceRef next_src = (TISInputSourceRef)CFArrayGetValueAtIndex(list, next_idx);
+                    if (next_src) {
+                        TISSelectInputSource(next_src);
+                    }
+                }
+                CFRelease(list);
+            }
+            if (cur) CFRelease(cur);
+        }
+    });
+}
+
+static void cm_mac_toggle_input_source(CmMacInput *inp) {
+    uint64_t now_us = cm_monotonic_us();
+    if (inp->last_hangul_toggle_us != 0 && (now_us - inp->last_hangul_toggle_us) < 120000ULL) {
+        return;
+    }
+    inp->last_hangul_toggle_us = now_us;
+
+    int hk_kc = 49;
+    uint64_t hk_mods = kCGEventFlagMaskControl;
+    if (cm_mac_read_input_switch_hotkey(&hk_kc, &hk_mods)) {
+        uint64_t base_flags = kCGEventFlagMaskNonCoalesced
+            | (uint64_t)(CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskAlphaShift);
+        int mod_kcs[4];
+        uint64_t mod_bits[4];
+        int mod_count = 0;
+        if (hk_mods & kCGEventFlagMaskControl) {
+            mod_kcs[mod_count] = 59; // kVK_Control
+            mod_bits[mod_count] = kCGEventFlagMaskControl | CM_NX_DEVICELCTLKEYMASK;
+            mod_count++;
+        }
+        if (hk_mods & kCGEventFlagMaskAlternate) {
+            mod_kcs[mod_count] = 58; // kVK_Option
+            mod_bits[mod_count] = kCGEventFlagMaskAlternate | CM_NX_DEVICELALTKEYMASK;
+            mod_count++;
+        }
+        if (hk_mods & kCGEventFlagMaskCommand) {
+            mod_kcs[mod_count] = 55; // kVK_Command
+            mod_bits[mod_count] = kCGEventFlagMaskCommand | CM_NX_DEVICELCMDKEYMASK;
+            mod_count++;
+        }
+        if (hk_mods & kCGEventFlagMaskShift) {
+            mod_kcs[mod_count] = 56; // kVK_Shift
+            mod_bits[mod_count] = kCGEventFlagMaskShift | CM_NX_DEVICELSHIFTKEYMASK;
+            mod_count++;
+        }
+        if (mod_count == 0) {
+            cm_mac_toggle_input_source_tis_on_main();
+            return;
+        }
+
+        // Send full hardware-authentic sequence (modifier down -> trigger key down/up -> modifier up)
+        // so macOS WindowServer handles Symbolic Hotkey 60 cleanly with zero CJKV focus lag.
+        uint64_t accum_flags = base_flags;
+        for (int i = 0; i < mod_count; i++) {
+            accum_flags |= mod_bits[i];
+            CGEventRef md = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)mod_kcs[i], true);
+            if (md) {
+                CGEventSetType(md, kCGEventFlagsChanged);
+                CGEventSetFlags(md, (CGEventFlags)accum_flags);
+                CGEventPost(kCGHIDEventTap, md);
+                CFRelease(md);
+            }
+        }
+        usleep(4000);
+        CGEventRef kd = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)hk_kc, true);
+        if (kd) {
+            CGEventSetFlags(kd, (CGEventFlags)accum_flags);
+            CGEventPost(kCGHIDEventTap, kd);
+            CFRelease(kd);
+        }
+        usleep(4000);
+        CGEventRef ku = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)hk_kc, false);
+        if (ku) {
+            CGEventSetFlags(ku, (CGEventFlags)accum_flags);
+            CGEventPost(kCGHIDEventTap, ku);
+            CFRelease(ku);
+        }
+        usleep(4000);
+        cm_update_mod_flags(inp);
+        for (int i = mod_count - 1; i >= 0; i--) {
+            accum_flags &= ~mod_bits[i];
+            uint64_t restore = (i == 0) ? inp->mod_flags : (accum_flags | inp->mod_flags);
+            CGEventRef mu = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)mod_kcs[i], false);
+            if (mu) {
+                CGEventSetType(mu, kCGEventFlagsChanged);
+                CGEventSetFlags(mu, (CGEventFlags)restore);
+                CGEventPost(kCGHIDEventTap, mu);
+                CFRelease(mu);
+            }
+        }
+        return;
+    }
+
+    // Fallback when Symbolic Hotkey 60 is disabled in macOS System Settings.
+    cm_mac_toggle_input_source_tis_on_main();
 }
 
 uint8_t cm_mac_input_apply_key(CmMacInput *inp, uint8_t flags, uint16_t scancode, uint16_t vk) {
@@ -1771,13 +1971,13 @@ uint8_t cm_mac_input_apply_key(CmMacInput *inp, uint8_t flags, uint16_t scancode
     if (unicode) {
         if (down && scancode != 0) {
             UniChar ch = (UniChar)scancode;
-            CGEventRef d = CGEventCreateKeyboardEvent(NULL, 0, true);
+            CGEventRef d = CGEventCreateKeyboardEvent(inp->event_source, 0, true);
             if (d) {
                 CGEventKeyboardSetUnicodeString(d, 1, &ch);
                 CGEventPost(kCGHIDEventTap, d);
                 CFRelease(d);
             }
-            CGEventRef u = CGEventCreateKeyboardEvent(NULL, 0, false);
+            CGEventRef u = CGEventCreateKeyboardEvent(inp->event_source, 0, false);
             if (u) {
                 CGEventKeyboardSetUnicodeString(u, 1, &ch);
                 CGEventPost(kCGHIDEventTap, u);
@@ -1787,21 +1987,10 @@ uint8_t cm_mac_input_apply_key(CmMacInput *inp, uint8_t flags, uint16_t scancode
         return 1;
     }
 
-    // Korean Hangul toggle (VK_HANGUL = 0x15): trigger macOS input source switch (Control + Space)
-    if (vk == 0x15) {
+    // Korean Hangul toggle (VK_HANGUL = 0x15 or physical Korean Hangul scancodes 0x72 / 0xF2)
+    if (vk == 0x15 || (!extended && (scancode == 0x72 || scancode == 0xF2))) {
         if (down) {
-            CGEventRef sp_down = CGEventCreateKeyboardEvent(NULL, 49, true);
-            if (sp_down) {
-                CGEventSetFlags(sp_down, kCGEventFlagMaskControl);
-                CGEventPost(kCGHIDEventTap, sp_down);
-                CFRelease(sp_down);
-            }
-            CGEventRef sp_up = CGEventCreateKeyboardEvent(NULL, 49, false);
-            if (sp_up) {
-                CGEventSetFlags(sp_up, kCGEventFlagMaskControl);
-                CGEventPost(kCGHIDEventTap, sp_up);
-                CFRelease(sp_up);
-            }
+            cm_mac_toggle_input_source(inp);
         }
         return 1;
     }
@@ -1811,14 +2000,30 @@ uint8_t cm_mac_input_apply_key(CmMacInput *inp, uint8_t flags, uint16_t scancode
         return 1;
     }
 
+    bool is_mod = cm_mac_is_modifier_kc(mac_kc);
     inp->pressed_keys[mac_kc] = down ? 1 : 0;
     cm_update_mod_flags(inp);
 
-    CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)mac_kc, down);
+    CGEventRef ev = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)mac_kc, down);
     if (ev) {
-        CGEventSetFlags(ev, (CGEventFlags)inp->mod_flags);
+        if (is_mod) {
+            CGEventSetType(ev, kCGEventFlagsChanged);
+            CGEventSetFlags(ev, (CGEventFlags)inp->mod_flags);
+        } else if (mac_kc == 57) {
+            // Preserve macOS's newly toggled CapsLock state without re-ORing the stale pre-toggle bit.
+            CGEventSetFlags(
+                ev,
+                CGEventGetFlags(ev) | (CGEventFlags)(inp->mod_flags & ~kCGEventFlagMaskAlphaShift)
+            );
+        } else {
+            CGEventSetFlags(ev, (CGEventFlags)inp->mod_flags);
+        }
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
+        if (is_mod) {
+            // Brief settle so WindowServer commits the HID modifier transition before a bundled character key.
+            usleep(1000);
+        }
     }
     return 1;
 }
@@ -1831,21 +2036,30 @@ void cm_mac_input_release_all(CmMacInput *inp) {
     for (int kc = 0; kc < 128; kc++) {
         if (inp->pressed_keys[kc]) {
             inp->pressed_keys[kc] = 0;
+            cm_update_mod_flags(inp);
             if (!inp->simulate && CGPreflightPostEventAccess()) {
-                CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)kc, false);
+                CGEventRef ev = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)kc, false);
                 if (ev) {
+                    if (cm_mac_is_modifier_kc(kc)) {
+                        CGEventSetType(ev, kCGEventFlagsChanged);
+                    }
+                    CGEventSetFlags(ev, (CGEventFlags)inp->mod_flags);
                     CGEventPost(kCGHIDEventTap, ev);
                     CFRelease(ev);
                 }
             }
         }
     }
-    inp->mod_flags = 0;
+    inp->mod_flags = kCGEventFlagMaskNonCoalesced;
 }
 
 void cm_mac_input_destroy(CmMacInput *inp) {
     if (!inp) return;
     cm_mac_input_release_all(inp);
+    if (inp->event_source) {
+        CFRelease(inp->event_source);
+        inp->event_source = NULL;
+    }
     free(inp);
 }
 

@@ -105,12 +105,16 @@ sh packaging/build-ubuntu.sh
 | `F8` | 조작 모드 / 보기 전용 전환 |
 | `F9` *(Windows)* | 적정 창 맞춤 (검은 여백 0) |
 | `F10` / `Ctrl+Shift+B` *(Windows)* | 상단 바 숨기기 / 보이기 |
-| `F11` / `Ctrl+Alt+F` | 전체 화면 전환 |
+| `F11` / `Ctrl+Alt+F` | 전체 화면 전환 *(Windows: 마우스를 좌상단 모서리에 갖다 대면 호스트 전환 상단바가 자동 표시됩니다)* |
 | `Ctrl+,` *(Windows)* | 환경설정 모달 |
 | `Ctrl+Shift+T` | 양방향 파일 전송 (Windows 파일 매니저 / macOS·Ubuntu 업로드 선택기, 3개 OS 모두 드래그앤드랍 지원) |
 | `Ctrl+Shift+A` | 원격 오디오 켜기 / 음소거 |
 | `Ctrl+Shift+O` | 실시간 성능·지연 HUD (`Enc / Net / Dec / E2E ms`, `FPS`, `FEC`) |
 | `Ctrl+Shift+M` | 원격 다중 모니터 전환 |
+| `Ctrl+Alt+\`` *(macOS: `Ctrl+Opt+\``)* | **소프트웨어 KVM**: 직전 호스트와 즉시 왕복 전환 (화면 잠금 없이 전환 + 클립보드 자동 동기화) |
+| `Ctrl+Alt+1` .. `9` *(macOS: `Ctrl+Opt+1..9`)* | **소프트웨어 KVM**: `computer-mirror.toml`의 `#1`..`#9` 호스트로 즉시 점프 (자기 자신 PC는 자동 숨김) |
+| `Ctrl+Alt+[` / `Ctrl+Alt+]` *(macOS: `Ctrl+Opt+[/]`)* | **소프트웨어 KVM**: 이전 / 다음 호스트 순환 전환 |
+| `한/영` *(Windows → macOS)* | macOS 입력 소스(한글/영문) 자동 전환 |
 | `Alt+=` / `Alt+-` / `Alt+0` *(Windows)* | 최대 400% 확대 / 축소 / 초기화 (`Alt+좌클릭 드래그` 패닝) |
 | `Ctrl+Alt+Shift+P` *(Windows 호스트)* | Windows 프라이버시 블랙 스크린 긴급 해제 |
 
