@@ -183,8 +183,11 @@ extern "C" {
 
 fn codec_choice_to_id(c: CodecChoice) -> u8 {
     match c {
-        CodecChoice::H264 => VideoCodec::H264 as u8,
-        CodecChoice::Auto | CodecChoice::Hevc | CodecChoice::Av1 => VideoCodec::Hevc as u8,
+        // Viewers requesting AV1 often lack an HEVC decoder (e.g. Windows 11 with AV1VideoExtension
+        // but no Win32-exposed HEVC MFT). macOS VideoToolbox has no AV1 HW encoder, so fall back
+        // to universal H.264 rather than HEVC!
+        CodecChoice::H264 | CodecChoice::Av1 => VideoCodec::H264 as u8,
+        CodecChoice::Auto | CodecChoice::Hevc => VideoCodec::Hevc as u8,
     }
 }
 
@@ -1549,4 +1552,17 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn av1_request_falls_back_to_h264_not_hevc() {
+        assert_eq!(codec_choice_to_id(CodecChoice::Av1), VideoCodec::H264 as u8);
+        assert_eq!(codec_choice_to_id(CodecChoice::H264), VideoCodec::H264 as u8);
+        assert_eq!(codec_choice_to_id(CodecChoice::Hevc), VideoCodec::Hevc as u8);
+        assert_eq!(codec_choice_to_id(CodecChoice::Auto), VideoCodec::Hevc as u8);
+    }
 }

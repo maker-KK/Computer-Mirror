@@ -676,7 +676,8 @@ static void cm_encode_pixel_buffer(CmMacPipeline *pipe, CVPixelBufferRef pb, boo
         return;
     }
 
-    bool need_idr = force_idr_now || atomic_exchange(&pipe->force_idr, false);
+    bool pending_idr = atomic_exchange(&pipe->force_idr, false);
+    bool need_idr = force_idr_now || pending_idr;
     NSDictionary *frame_props = need_idr
         ? @{ (__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES }
         : nil;

@@ -677,6 +677,12 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<()> {
         if let Err(e) = decode_and_render_loop(rnd_shared.clone(), frame_rx, headless, allow_tearing) {
             eprintln!("[viewer render] error: {e}");
             *rnd_shared.telemetry.status_line.lock().unwrap() = format!("렌더 오류: {e}");
+            let hwnd = rnd_shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+            if !hwnd.is_null() {
+                unsafe {
+                    PostMessageW(hwnd, WM_APP_HUD, 0, 0);
+                }
+            }
         }
     });
 
@@ -756,6 +762,41 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<()> {
     Ok(())
 }
 
+/// Resolves the requested video codec against locally available Windows decoder MFTs so a
+/// viewer without HEVC or AV1 extensions never requests an undecodable stream.
+fn resolve_requested_codec(choice: CodecChoice, has_hevc: bool, has_av1: bool) -> VideoCodec {
+    match choice {
+        CodecChoice::H264 => VideoCodec::H264,
+        CodecChoice::Hevc => {
+            if has_hevc {
+                VideoCodec::Hevc
+            } else if has_av1 {
+                VideoCodec::Av1
+            } else {
+                VideoCodec::H264
+            }
+        }
+        CodecChoice::Av1 => {
+            if has_av1 {
+                VideoCodec::Av1
+            } else if has_hevc {
+                VideoCodec::Hevc
+            } else {
+                VideoCodec::H264
+            }
+        }
+        CodecChoice::Auto => {
+            if has_hevc {
+                VideoCodec::Hevc
+            } else if has_av1 {
+                VideoCodec::Av1
+            } else {
+                VideoCodec::H264
+            }
+        }
+    }
+}
+
 /// Control loop: handshake, auto-reconnect, RTT ping, bitrate feedback, cursor updates,
 /// key ACKs, and pipelined event-driven clipboard sync.
 fn control_loop(
@@ -767,13 +808,10 @@ fn control_loop(
     local_video_port: u16,
     clip_rx: mpsc::Receiver<ClipboardPayload>,
 ) {
-    let req_codec = match opts.codec {
-        CodecChoice::Auto => crate::win_decoder::best_viewer_codec() as u8,
-        CodecChoice::H264 => 1,
-        CodecChoice::Hevc => 2,
-        CodecChoice::Av1 => 3,
-    };
-    let hello = HelloRequest {
+    let has_hevc = crate::win_decoder::has_decoder(VideoCodec::Hevc);
+    let has_av1 = crate::win_decoder::has_decoder(VideoCodec::Av1);
+    let req_codec = resolve_requested_codec(opts.codec, has_hevc, has_av1) as u8;
+    let mut hello = HelloRequest {
         req_codec,
         req_width: req_w,
         req_height: req_h,
@@ -914,6 +952,28 @@ fn control_loop(
             }
             CtrlOp::HelloAck => {
                 if let Some(ack) = HelloAck::decode(&buf[..n]) {
+                    let codec_ok = match ack.codec {
+                        VideoCodec::H264 => true,
+                        VideoCodec::Hevc => has_hevc,
+                        VideoCodec::Av1 => has_av1,
+                    };
+                    if !codec_ok && hello.req_codec != VideoCodec::H264 as u8 {
+                        eprintln!(
+                            "[viewer] Host selected {:?} which has no local decoder MFT — renegotiating H.264",
+                            ack.codec
+                        );
+                        // Clear lock_on_disconnect before ending the incompatible session so host does not lock screen.
+                        let no_lock_policy = encode_simple_ctrl(CtrlOp::HostPolicy, &ack.nonce, &[0u8]);
+                        let _ = sock.send(&no_lock_policy);
+                        let disc = encode_simple_ctrl(CtrlOp::Disconnect, &ack.nonce, &[]);
+                        let _ = sock.send(&disc);
+                        hello.req_codec = VideoCodec::H264 as u8;
+                        *shared.session.lock().unwrap() = None;
+                        shared.audio_session_id.store(0, Ordering::Release);
+                        shared.telemetry.connected.store(false, Ordering::Relaxed);
+                        last_hello = Instant::now() - Duration::from_millis(180);
+                        continue;
+                    }
                     let is_new = shared
                         .session
                         .lock()
@@ -1190,9 +1250,16 @@ fn video_recv_loop(
                             .store(u32::from(frame.height), Ordering::Relaxed);
                         // Non-blocking send: if decode thread is temporarily stalled and drops a
                         // reference frame, immediately flag PLI/IDR so HEVC DPB never stalls!
-                        if frame_tx.try_send(frame).is_err() {
-                            reassembler.stats.need_idr = true;
-                            reassembler.stats.frames_dropped += 1;
+                        match frame_tx.try_send(frame) {
+                            Ok(()) => {}
+                            Err(mpsc::TrySendError::Full(_)) => {
+                                reassembler.stats.need_idr = true;
+                                reassembler.stats.frames_dropped += 1;
+                                drops_window += 1;
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                return;
+                            }
                         }
                     }
                 }
@@ -3534,5 +3601,22 @@ mod tests {
         let vid_h = (trim_r.bottom - trim_r.top) - 39 - 34;
         assert_eq!(vid_w, 1200);
         assert_eq!(vid_h, 675); // exact 16:9 for width 1200!
+    }
+
+    #[test]
+    fn resolve_requested_codec_respects_local_decoder_support() {
+        // ZBook-like Windows 11 PC: AV1 + H.264 exposed, no Win32 HEVC decoder MFT.
+        assert_eq!(resolve_requested_codec(CodecChoice::Hevc, false, true), VideoCodec::Av1);
+        assert_eq!(resolve_requested_codec(CodecChoice::Auto, false, true), VideoCodec::Av1);
+        assert_eq!(resolve_requested_codec(CodecChoice::H264, false, true), VideoCodec::H264);
+
+        // H.264-only Windows PC: never requests HEVC or AV1.
+        assert_eq!(resolve_requested_codec(CodecChoice::Hevc, false, false), VideoCodec::H264);
+        assert_eq!(resolve_requested_codec(CodecChoice::Av1, false, false), VideoCodec::H264);
+        assert_eq!(resolve_requested_codec(CodecChoice::Auto, false, false), VideoCodec::H264);
+
+        // Full-capability Windows PC (Surface RTX): honors HEVC & AV1.
+        assert_eq!(resolve_requested_codec(CodecChoice::Hevc, true, true), VideoCodec::Hevc);
+        assert_eq!(resolve_requested_codec(CodecChoice::Av1, true, true), VideoCodec::Av1);
     }
 }

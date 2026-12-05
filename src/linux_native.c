@@ -259,7 +259,8 @@ CmLinuxEncoder *cm_linux_encoder_create(
         {"libx264", 1}, {"libopenh264", 1},
     };
     const Cand av1_list[] = {
-        {"av1_nvenc", 3}, {"av1_vaapi", 3}, {"hevc_nvenc", 2}, {"hevc_vaapi", 2}, {"libx264", 1},
+        {"av1_nvenc", 3}, {"av1_vaapi", 3},
+        {"h264_nvenc", 1}, {"h264_vaapi", 1}, {"h264_v4l2m2m", 1}, {"libx264", 1}, {"libopenh264", 1},
     };
 
     const Cand *list = auto_list;

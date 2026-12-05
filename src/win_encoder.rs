@@ -197,7 +197,8 @@ impl HwEncoder {
             CodecChoice::Auto => vec![VideoCodec::Hevc, VideoCodec::H264],
             CodecChoice::Hevc => vec![VideoCodec::Hevc, VideoCodec::H264],
             CodecChoice::H264 => vec![VideoCodec::H264],
-            CodecChoice::Av1 => vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+            // Viewers requesting AV1 may lack an HEVC decoder, so fall back to universal H.264.
+            CodecChoice::Av1 => vec![VideoCodec::Av1, VideoCodec::H264],
         };
 
         let mut last_err = io::Error::other("No hardware video encoder MFT found");
