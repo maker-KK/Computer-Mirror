@@ -156,6 +156,9 @@ sh packaging/build-ubuntu.sh
 | `Ctrl+Shift+A` | Toggle remote audio on / mute |
 | `Ctrl+Shift+O` | Toggle live telemetry HUD (`Enc / Net / Dec / E2E ms`, `FPS`, `FEC`) |
 | `Ctrl+Shift+M` | Cycle remote monitors |
+| `Ctrl+Alt+\`` *(macOS: `Ctrl+Opt+\``)* | **Software KVM**: instant ping-pong toggle with the previously viewed host (without locking it, plus automatic cross-host clipboard sync) |
+| `Ctrl+Alt+1` .. `9` *(macOS: `Ctrl+Opt+1..9`)* | **Software KVM**: jump directly to configured host `#1`..`#9` in `computer-mirror.toml` |
+| `Ctrl+Alt+[` / `Ctrl+Alt+]` *(macOS: `Ctrl+Opt+[/]`)* | **Software KVM**: cycle previous / next configured host |
 | `Alt+=` / `Alt+-` / `Alt+0` *(Windows)* | Zoom in / out / reset up to 400% (`Alt+Left Drag` to pan) |
 | `Ctrl+Alt+Shift+P` *(Windows Host)* | Emergency dismiss for Privacy Curtain |
 

@@ -11,7 +11,10 @@ use crate::audio::{AudioJitterBuffer, AUDIO_FRAME_I16_COUNT};
 use crate::config::{AppConfig, CodecChoice, HostTarget};
 use crate::file_transfer::{format_bytes, TransferProgress};
 use crate::protocol::{ClipboardFormat, KeyEvent, VideoCodec};
-use crate::viewer_core::{probe_host_rtt, CoreViewerOptions, ViewerCoreSession, ViewerCoreState};
+use crate::viewer_core::{
+    probe_host_rtt, resolve_host_switch, CoreViewerOptions, HostSwitchAction, ViewerCoreSession,
+    ViewerCoreState, ViewerExit, ViewerWindowState,
+};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
@@ -26,6 +29,10 @@ const CM_LIN_ACT_TOGGLE_AUDIO: u32 = 2;
 const CM_LIN_ACT_TOGGLE_HUD: u32 = 3;
 const CM_LIN_ACT_SWITCH_MONITOR: u32 = 4;
 const CM_LIN_ACT_UPLOAD_FILES: u32 = 5;
+const CM_LIN_ACT_SWITCH_HOST_TOGGLE: u32 = 100;
+const CM_LIN_ACT_SWITCH_HOST_PREV: u32 = 101;
+const CM_LIN_ACT_SWITCH_HOST_NEXT: u32 = 102;
+const CM_LIN_ACT_SWITCH_HOST_BASE: u32 = 200;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -57,7 +64,27 @@ extern "C" {
     fn cm_linux_audio_player_write(pa: *mut c_void, samples: *const i16, count: usize) -> i32;
     fn cm_linux_audio_player_close(pa: *mut c_void);
 
-    fn cm_linux_viewer_open(title: *const c_char, cbs: CmLinuxViewerCallbacks) -> *mut c_void;
+    fn cm_linux_viewer_open(
+        title: *const c_char,
+        cbs: CmLinuxViewerCallbacks,
+        has_multi_hosts: u8,
+        use_rect: u8,
+        rx: i32,
+        ry: i32,
+        rw: i32,
+        rh: i32,
+        start_fullscreen: u8,
+    ) -> *mut c_void;
+    fn cm_linux_viewer_get_rect(
+        w: *mut c_void,
+        out_x: *mut i32,
+        out_y: *mut i32,
+        out_w: *mut i32,
+        out_h: *mut i32,
+        out_fullscreen: *mut u8,
+    );
+    fn cm_linux_viewer_get_clipboard() -> *mut c_char;
+    fn cm_linux_viewer_free_clipboard(ptr: *mut c_char);
     fn cm_linux_viewer_set_title(w: *mut c_void, title: *const c_char);
     fn cm_linux_viewer_set_clipboard(utf8: *const c_char);
     fn cm_linux_viewer_present(w: *mut c_void, bgra: *const u8, fw: u32, fh: u32);
@@ -74,6 +101,10 @@ struct LinuxUiCtx {
     hud_visible: AtomicBool,
     file_status: Mutex<Option<(String, Instant)>>,
     last_written_clip: Mutex<String>,
+    targets: Vec<HostTarget>,
+    current_target_idx: Option<usize>,
+    previous_target_idx: Option<usize>,
+    switch_target: Mutex<Option<usize>>,
 }
 
 impl LinuxUiCtx {
@@ -199,6 +230,27 @@ extern "C" fn cb_action(raw: *mut c_void, action_id: u32) {
                     }
                 }
             });
+        }
+        CM_LIN_ACT_SWITCH_HOST_TOGGLE
+        | CM_LIN_ACT_SWITCH_HOST_PREV
+        | CM_LIN_ACT_SWITCH_HOST_NEXT
+        | CM_LIN_ACT_SWITCH_HOST_BASE..=208 => {
+            let action = match action_id {
+                CM_LIN_ACT_SWITCH_HOST_TOGGLE => HostSwitchAction::TogglePrevious,
+                CM_LIN_ACT_SWITCH_HOST_PREV => HostSwitchAction::Prev,
+                CM_LIN_ACT_SWITCH_HOST_NEXT => HostSwitchAction::Next,
+                id => HostSwitchAction::Index((id - CM_LIN_ACT_SWITCH_HOST_BASE) as usize),
+            };
+            if let Some(next_idx) = resolve_host_switch(
+                action,
+                ctx.targets.len(),
+                ctx.current_target_idx,
+                ctx.previous_target_idx,
+            ) {
+                ctx.state.release_all();
+                *ctx.switch_target.lock().unwrap() = Some(next_idx);
+                ctx.state.stop();
+            }
         }
         _ => {}
     }
@@ -456,25 +508,40 @@ fn choose_host_cli(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<usize
     None
 }
 
-pub fn run_linux_viewer(opts: CoreViewerOptions) -> io::Result<()> {
+pub fn run_linux_viewer(opts: CoreViewerOptions) -> io::Result<ViewerExit> {
     let headless = opts.headless_bench_secs.is_some();
     let mut session = ViewerCoreSession::start(opts.clone())?;
     let (frame_rx, audio_rx) = session.take_receivers();
     let state = session.state.clone();
+    if let Some(ws) = opts.window_state {
+        state.control_enabled.store(ws.control_enabled, Ordering::Relaxed);
+        state.audio_enabled.store(ws.audio_enabled, Ordering::Relaxed);
+    }
 
+    let initial_hud = opts.window_state.map(|ws| ws.hud_visible).unwrap_or(true);
+    let has_multi_hosts = !headless && opts.targets.len() >= 2;
     let ui_ctx = Arc::new(LinuxUiCtx {
         state: state.clone(),
-        hud_visible: AtomicBool::new(true),
+        hud_visible: AtomicBool::new(initial_hud),
         file_status: Mutex::new(None),
         last_written_clip: Mutex::new(String::new()),
+        targets: opts.targets.clone(),
+        current_target_idx: opts.current_target_idx,
+        previous_target_idx: opts.previous_target_idx,
+        switch_target: Mutex::new(None),
     });
     let raw_ctx: *mut Arc<LinuxUiCtx> = Box::into_raw(Box::new(ui_ctx.clone()));
 
     let win = if headless {
         std::ptr::null_mut()
     } else {
+        let kvm_hint = if has_multi_hosts {
+            "Ctrl+Alt+` Switch Host · "
+        } else {
+            ""
+        };
         let title = CString::new(format!(
-            "Computer Mirror v2 · {} | F8 Control · Ctrl+Shift+T Upload · F11 Fullscreen",
+            "Computer Mirror v2 · {} | {kvm_hint}F8 Control · Ctrl+Shift+T Upload · F11 Fullscreen",
             opts.host_name
         ))
         .unwrap_or_else(|_| CString::new("Computer Mirror v2").unwrap());
@@ -487,7 +554,23 @@ pub fn run_linux_viewer(opts: CoreViewerOptions) -> io::Result<()> {
             on_drop_file: cb_drop_file,
             on_clipboard_text: cb_clipboard_text,
         };
-        let w = unsafe { cm_linux_viewer_open(title.as_ptr(), cbs) };
+        let (use_rect, rx, ry, rw, rh, start_fs) = match opts.window_state {
+            Some(ws) => (1u8, ws.x, ws.y, ws.width, ws.height, ws.fullscreen as u8),
+            None => (0u8, 0, 0, 0, 0, 0u8),
+        };
+        let w = unsafe {
+            cm_linux_viewer_open(
+                title.as_ptr(),
+                cbs,
+                has_multi_hosts as u8,
+                use_rect,
+                rx,
+                ry,
+                rw,
+                rh,
+                start_fs,
+            )
+        };
         if w.is_null() {
             unsafe { drop(Box::from_raw(raw_ctx)) };
             return Err(io::Error::other(
@@ -583,6 +666,20 @@ pub fn run_linux_viewer(opts: CoreViewerOptions) -> io::Result<()> {
     let bench_start = Instant::now();
     let mut last_title = Instant::now();
     let mut last_idr_req = Instant::now() - Duration::from_secs(1);
+    let mut clip_bridged = !opts.push_clipboard_on_connect;
+    let mut bridged_clip = opts.bridged_clipboard_text.clone();
+    // Re-seed SDL2 clipboard from the bridged Host A text because `SDL_Quit()` on the previous
+    // window revokes X11/Wayland selection ownership before the new window opens.
+    if !headless {
+        if let Some(ref text) = bridged_clip {
+            if !text.is_empty() {
+                *ui_ctx.last_written_clip.lock().unwrap() = text.clone();
+                if let Ok(c) = CString::new(text.as_str()) {
+                    unsafe { cm_linux_viewer_set_clipboard(c.as_ptr()) };
+                }
+            }
+        }
+    }
 
     while state.running.load(Ordering::Acquire) {
         if let Some(secs) = opts.headless_bench_secs {
@@ -590,8 +687,34 @@ pub fn run_linux_viewer(opts: CoreViewerOptions) -> io::Result<()> {
                 break;
             }
         } else {
-            if unsafe { cm_linux_viewer_poll_events(win) } == 0 {
+            if unsafe { cm_linux_viewer_poll_events(win) } == 0
+                || !state.running.load(Ordering::Acquire)
+            {
                 break;
+            }
+            // Cross-host clipboard bridge after KVM host switch: push local/bridged clipboard once on connect!
+            if !clip_bridged
+                && state.telemetry.connected.load(Ordering::Relaxed)
+                && state.control_enabled.load(Ordering::Relaxed)
+            {
+                clip_bridged = true;
+                let mut pushed = false;
+                if let Some(text) = bridged_clip.take() {
+                    if !text.is_empty() {
+                        state.send_clipboard(ClipboardFormat::Utf8Text, text.as_bytes());
+                        pushed = true;
+                    }
+                }
+                if !pushed {
+                    let ptr = unsafe { cm_linux_viewer_get_clipboard() };
+                    if !ptr.is_null() {
+                        let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes().to_vec();
+                        unsafe { cm_linux_viewer_free_clipboard(ptr) };
+                        if !bytes.is_empty() {
+                            state.send_clipboard(ClipboardFormat::Utf8Text, &bytes);
+                        }
+                    }
+                }
             }
             // Apply incoming clipboard text from remote host
             if let Some((ClipboardFormat::Utf8Text, bytes)) = state.take_incoming_clipboard() {
@@ -620,7 +743,9 @@ pub fn run_linux_viewer(opts: CoreViewerOptions) -> io::Result<()> {
                 };
                 let title_str = if let Some(b) = banner {
                     format!("Computer Mirror v2 · {} | {b}", opts.host_name)
-                } else if ui_ctx.hud_visible.load(Ordering::Relaxed) {
+                } else if ui_ctx.hud_visible.load(Ordering::Relaxed)
+                    || !state.telemetry.connected.load(Ordering::Relaxed)
+                {
                     format!(
                         "Computer Mirror v2 · {} | {}",
                         opts.host_name,
@@ -716,10 +841,53 @@ pub fn run_linux_viewer(opts: CoreViewerOptions) -> io::Result<()> {
     if !decoder.is_null() {
         unsafe { cm_linux_decoder_destroy(decoder) };
     }
-    if !win.is_null() {
+    // Capture clipboard text BEFORE `cm_linux_viewer_close(win)` calls `SDL_Quit()` (which
+    // revokes X11/Wayland clipboard selection ownership held by this SDL2 window!).
+    let switch_next = *ui_ctx.switch_target.lock().unwrap();
+    let bridged_clipboard_text = if switch_next.is_some() && !win.is_null() {
+        let ptr = unsafe { cm_linux_viewer_get_clipboard() };
+        let sdl_txt = if !ptr.is_null() {
+            let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+            unsafe { cm_linux_viewer_free_clipboard(ptr) };
+            if s.is_empty() { None } else { Some(s) }
+        } else {
+            None
+        };
+        sdl_txt.or_else(|| {
+            let last = ui_ctx.last_written_clip.lock().unwrap().clone();
+            if last.is_empty() { None } else { Some(last) }
+        })
+    } else {
+        None
+    };
+
+    let saved_window_state = if !win.is_null() {
+        let (mut x, mut y, mut ww, mut wh, mut fs) = (120i32, 120i32, 1280i32, 760i32, 0u8);
+        unsafe { cm_linux_viewer_get_rect(win, &mut x, &mut y, &mut ww, &mut wh, &mut fs) };
         unsafe { cm_linux_viewer_close(win) };
-    }
+        Some(ViewerWindowState {
+            x,
+            y,
+            width: ww,
+            height: wh,
+            fullscreen: fs != 0,
+            hud_visible: ui_ctx.hud_visible.load(Ordering::Relaxed),
+            audio_enabled: state.audio_enabled.load(Ordering::Relaxed),
+            control_enabled: state.control_enabled.load(Ordering::Relaxed),
+        })
+    } else {
+        None
+    };
     unsafe { drop(Box::from_raw(raw_ctx)) };
+
+    if let Some(target_idx) = switch_next {
+        let _ = session.shutdown_for_switch();
+        return Ok(ViewerExit::SwitchHost {
+            target_idx,
+            window_state: saved_window_state,
+            bridged_clipboard_text,
+        });
+    }
 
     let fatal = session.shutdown();
     if let Some(err) = fatal {
@@ -745,5 +913,5 @@ pub fn run_linux_viewer(opts: CoreViewerOptions) -> io::Result<()> {
         }
     }
 
-    Ok(())
+    Ok(ViewerExit::Closed)
 }

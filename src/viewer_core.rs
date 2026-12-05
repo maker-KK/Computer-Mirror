@@ -5,7 +5,7 @@
 //! 48 kHz audio jitter/FEC decoding, non-blocking sliding-window input, clipboard
 //! transfer, and `CMF2` authenticated bidirectional file transfer.
 
-use crate::config::CodecChoice;
+use crate::config::{CodecChoice, HostTarget};
 use crate::fec_transport::{AssembledFrame, FrameReassembler};
 use crate::file_transfer::FileTransferClient;
 use crate::protocol::*;
@@ -16,6 +16,89 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Host switch action triggered via KVM hotkey or toolbar dropdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostSwitchAction {
+    /// Switch directly to configured target index `0..targets.len()` (`Ctrl+Alt+1..9` or menu).
+    Index(usize),
+    /// Instant ping-pong toggle with the previously visited host (`Ctrl+Alt+\``), or next host on first use.
+    TogglePrevious,
+    /// Cycle to the next configured host (`Ctrl+Alt+]`).
+    Next,
+    /// Cycle to the previous configured host (`Ctrl+Alt+[`).
+    Prev,
+}
+
+/// Preserved viewer window geometry and toggle state carried seamlessly across host switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewerWindowState {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub fullscreen: bool,
+    pub hud_visible: bool,
+    pub audio_enabled: bool,
+    pub control_enabled: bool,
+}
+
+/// Outcome returned when a platform viewer session ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewerExit {
+    /// User closed the viewer window normally.
+    Closed,
+    /// User explicitly requested returning to the interactive host launcher.
+    OpenLauncher,
+    /// User triggered a KVM instant host switch to `target_idx`.
+    SwitchHost {
+        target_idx: usize,
+        window_state: Option<ViewerWindowState>,
+        /// Clipboard text captured before closing the old window (crucial on Linux/Wayland where
+        /// `SDL_Quit()` revokes clipboard selection ownership before the next session starts).
+        bridged_clipboard_text: Option<String>,
+    },
+}
+
+/// Pure resolver for Software-KVM host switching across `targets`.
+pub fn resolve_host_switch(
+    action: HostSwitchAction,
+    target_count: usize,
+    current_idx: Option<usize>,
+    previous_idx: Option<usize>,
+) -> Option<usize> {
+    if target_count == 0 || (target_count == 1 && current_idx == Some(0)) {
+        return None;
+    }
+    let next = match action {
+        HostSwitchAction::Index(idx) => {
+            if idx < target_count {
+                idx
+            } else {
+                return None;
+            }
+        }
+        HostSwitchAction::TogglePrevious => match (current_idx, previous_idx) {
+            (Some(cur), Some(prev)) if prev < target_count && prev != cur => prev,
+            (Some(cur), _) => (cur + 1) % target_count,
+            (None, Some(prev)) if prev < target_count => prev,
+            (None, _) => 0,
+        },
+        HostSwitchAction::Next => match current_idx {
+            Some(cur) => (cur + 1) % target_count,
+            None => 0,
+        },
+        HostSwitchAction::Prev => match current_idx {
+            Some(cur) => (cur + target_count - 1) % target_count,
+            None => target_count - 1,
+        },
+    };
+    if Some(next) == current_idx {
+        None
+    } else {
+        Some(next)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CoreViewerOptions {
@@ -35,6 +118,12 @@ pub struct CoreViewerOptions {
     pub audio_enabled: bool,
     pub auth_psk: String,
     pub headless_bench_secs: Option<u64>,
+    pub targets: Vec<HostTarget>,
+    pub current_target_idx: Option<usize>,
+    pub previous_target_idx: Option<usize>,
+    pub window_state: Option<ViewerWindowState>,
+    pub push_clipboard_on_connect: bool,
+    pub bridged_clipboard_text: Option<String>,
 }
 
 /// Probes host reachability and round-trip latency via `CtrlOp::ProbeReq`.
@@ -328,6 +417,9 @@ impl ViewerCoreState {
         let _ = self.ctrl_sock.send(&mp);
         let _ = self.ctrl_sock.send(&mp);
         for (idx, chunk) in data.chunks(CLIPBOARD_CHUNK_SIZE).enumerate() {
+            if !self.running.load(Ordering::Acquire) {
+                break;
+            }
             let mut extra = Vec::with_capacity(8 + chunk.len());
             extra.extend_from_slice(&tid.to_be_bytes());
             extra.extend_from_slice(&(idx as u32).to_be_bytes());
@@ -363,6 +455,27 @@ impl ViewerCoreState {
         if let Some(sess) = self.active_session() {
             let pkt = encode_simple_ctrl(CtrlOp::Disconnect, &sess.nonce, &[]);
             let _ = self.ctrl_sock.send(&pkt);
+        }
+    }
+
+    /// Gracefully disconnects during a KVM host switch WITHOUT locking the previous host's screen.
+    pub fn disconnect_without_lock(&self) {
+        if let Some(sess) = self.active_session() {
+            self.release_all();
+            let mut flags = 0u8;
+            if self.privacy_curtain.load(Ordering::Relaxed) {
+                flags |= HOST_POLICY_PRIVACY_CURTAIN;
+            }
+            if self.audio_enabled.load(Ordering::Relaxed) {
+                flags |= HOST_POLICY_AUDIO_ENABLED;
+            }
+            let policy = encode_simple_ctrl(CtrlOp::HostPolicy, &sess.nonce, &[flags]);
+            let _ = self.ctrl_sock.send(&policy);
+            let _ = self.ctrl_sock.send(&policy);
+            std::thread::sleep(Duration::from_millis(15));
+            let disc = encode_simple_ctrl(CtrlOp::Disconnect, &sess.nonce, &[]);
+            let _ = self.ctrl_sock.send(&disc);
+            let _ = self.ctrl_sock.send(&disc);
         }
     }
 
@@ -416,9 +529,13 @@ impl ViewerCoreSession {
         ctrl_sock.connect((target_ip, ctrl_port))?;
         ctrl_sock.set_read_timeout(Some(Duration::from_millis(15)))?;
 
+        let initial_control = opts
+            .window_state
+            .map(|ws| ws.control_enabled)
+            .unwrap_or(true);
         let state = Arc::new(ViewerCoreState {
             running: AtomicBool::new(true),
-            control_enabled: AtomicBool::new(true),
+            control_enabled: AtomicBool::new(initial_control),
             audio_enabled: AtomicBool::new(opts.audio_enabled),
             privacy_curtain: AtomicBool::new(opts.privacy_curtain),
             lock_on_disconnect: AtomicBool::new(opts.lock_on_disconnect),
@@ -462,29 +579,42 @@ impl ViewerCoreSession {
     }
 
     pub fn shutdown(mut self) -> Option<String> {
-        self.stop_inner();
+        self.stop_inner(false);
         self.state.take_fatal_error()
     }
 
-    fn stop_inner(&mut self) {
+    /// Shuts down the current session for a KVM host switch without locking the host's screen.
+    pub fn shutdown_for_switch(mut self) -> Option<String> {
+        self.stop_inner(true);
+        self.state.take_fatal_error()
+    }
+
+    fn stop_inner(&mut self, suppress_lock: bool) {
         if self.disconnected {
             return;
         }
         self.disconnected = true;
         self.state.stop();
-        self.state.send_disconnect();
+        // Join worker threads FIRST so `ctrl_thread` cannot concurrently process a `HelloAck`
+        // and send `HostPolicy(lock_on_disconnect=true)` AFTER `disconnect_without_lock()`!
         if let Some(h) = self.ctrl_thread.take() {
             let _ = h.join();
         }
         if let Some(h) = self.vid_thread.take() {
             let _ = h.join();
         }
+        if suppress_lock {
+            self.state.disconnect_without_lock();
+        } else {
+            self.state.send_disconnect();
+        }
+        *self.state.session.lock().unwrap() = None;
     }
 }
 
 impl Drop for ViewerCoreSession {
     fn drop(&mut self) {
-        self.stop_inner();
+        self.stop_inner(false);
     }
 }
 
@@ -590,9 +720,16 @@ fn run_control_loop(
                 if current_nonce.is_none() {
                     let reason = decode_auth_rejected(&buf[..n])
                         .unwrap_or_else(|| "Host PSK authentication failed.".into());
-                    *state.fatal_error.lock().unwrap() = Some(reason.clone());
-                    *state.telemetry.status_line.lock().unwrap() = format!("Auth failed: {reason}");
-                    state.running.store(false, Ordering::Release);
+                    if opts.headless_bench_secs.is_some() || opts.targets.len() < 2 {
+                        *state.fatal_error.lock().unwrap() = Some(reason.clone());
+                        *state.telemetry.status_line.lock().unwrap() =
+                            format!("Auth failed: {reason}");
+                        state.running.store(false, Ordering::Release);
+                    } else {
+                        *state.telemetry.status_line.lock().unwrap() = format!(
+                            "Auth failed: {reason} (Press Ctrl+Alt+` / Ctrl+Opt+` to switch back)"
+                        );
+                    }
                     break;
                 }
             }
@@ -965,5 +1102,80 @@ mod tests {
         assert_eq!(map_pixel_to_norm(960.0, 600.0, r), Some((32768, 32768)));
         assert_eq!(map_pixel_to_norm(0.0, 60.0, r), Some((0, 0)));
         assert_eq!(map_pixel_to_norm(1920.0, 1140.0, r), Some((65535, 65535)));
+    }
+
+    #[test]
+    fn resolve_host_switch_supports_ping_pong_direct_index_and_cycling() {
+        // Fewer than 2 targets -> never switches.
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::TogglePrevious, 1, Some(0), None),
+            None
+        );
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::Index(0), 1, Some(0), None),
+            None
+        );
+
+        // Two hosts (0 = Surface, 1 = Mac Mini): first TogglePrevious jumps 0 -> 1.
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::TogglePrevious, 2, Some(0), None),
+            Some(1)
+        );
+        // Ping-pong back 1 -> 0 using previous_idx = Some(0).
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::TogglePrevious, 2, Some(1), Some(0)),
+            Some(0)
+        );
+
+        // Three hosts: direct jump 0 -> 2, then TogglePrevious returns to 0 (not 1!).
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::Index(2), 3, Some(0), None),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::TogglePrevious, 3, Some(2), Some(0)),
+            Some(0)
+        );
+        // Selecting current host or out-of-bounds index is a no-op.
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::Index(1), 3, Some(1), Some(0)),
+            None
+        );
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::Index(5), 3, Some(1), Some(0)),
+            None
+        );
+
+        // Next & Prev wrap cleanly.
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::Next, 3, Some(2), None),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::Prev, 3, Some(0), None),
+            Some(2)
+        );
+
+        // Edge cases: out-of-range previous_idx, ad-hoc `--host` (current_idx == None), 1 configured target.
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::TogglePrevious, 3, Some(1), Some(99)),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::TogglePrevious, 2, None, Some(1)),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::TogglePrevious, 2, None, Some(99)),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::Index(0), 1, None, None),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_host_switch(HostSwitchAction::TogglePrevious, 0, None, None),
+            None
+        );
     }
 }

@@ -11,7 +11,10 @@ use crate::audio::{AudioJitterBuffer, AUDIO_FRAME_I16_COUNT};
 use crate::config::{AppConfig, CodecChoice, HostTarget};
 use crate::file_transfer::{default_local_download_dir, format_bytes, TransferProgress};
 use crate::protocol::{fnv1a_64, ClipboardFormat, KeyEvent, VideoCodec};
-use crate::viewer_core::{probe_host_rtt, CoreViewerOptions, ViewerCoreSession, ViewerCoreState};
+use crate::viewer_core::{
+    probe_host_rtt, resolve_host_switch, CoreViewerOptions, HostSwitchAction, ViewerCoreSession,
+    ViewerCoreState, ViewerExit, ViewerWindowState,
+};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io;
 use std::net::Ipv4Addr;
@@ -27,6 +30,11 @@ const CM_MAC_ACT_SWITCH_MONITOR: u32 = 4;
 const CM_MAC_ACT_UPLOAD_FILES: u32 = 5;
 const CM_MAC_ACT_DOWNLOAD_FILES: u32 = 6;
 const CM_MAC_ACT_TOGGLE_FULLSCR: u32 = 7;
+const CM_MAC_ACT_SWITCH_HOST_TOGGLE: u32 = 100;
+const CM_MAC_ACT_SWITCH_HOST_PREV: u32 = 101;
+const CM_MAC_ACT_SWITCH_HOST_NEXT: u32 = 102;
+const CM_MAC_ACT_SWITCH_HOST_PICK: u32 = 103;
+const CM_MAC_ACT_SWITCH_HOST_BASE: u32 = 200;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -60,7 +68,25 @@ extern "C" {
     fn cm_mac_audio_player_push(p: *mut c_void, samples: *const i16, count: usize);
     fn cm_mac_audio_player_destroy(p: *mut c_void);
 
-    fn cm_mac_viewer_create(title: *const c_char, cbs: CmMacViewerCallbacks) -> *mut c_void;
+    fn cm_mac_viewer_create(
+        title: *const c_char,
+        cbs: CmMacViewerCallbacks,
+        has_multi_hosts: u8,
+        use_rect: u8,
+        rx: i32,
+        ry: i32,
+        rw: i32,
+        rh: i32,
+        start_fullscreen: u8,
+    ) -> *mut c_void;
+    fn cm_mac_viewer_get_frame(
+        w: *mut c_void,
+        out_x: *mut i32,
+        out_y: *mut i32,
+        out_w: *mut i32,
+        out_h: *mut i32,
+        out_fullscreen: *mut u8,
+    );
     fn cm_mac_viewer_present(w: *mut c_void, pb_retained: *mut c_void);
     fn cm_mac_viewer_set_hud(w: *mut c_void, text: *const c_char, visible: u8);
     fn cm_mac_viewer_toggle_fullscreen(w: *mut c_void);
@@ -119,6 +145,10 @@ struct MacUiCtx {
     win: Mutex<Option<SendPtr>>,
     hud_visible: AtomicBool,
     file_status: Mutex<Option<(String, Instant)>>,
+    targets: Vec<HostTarget>,
+    current_target_idx: Option<usize>,
+    previous_target_idx: Option<usize>,
+    switch_target: Mutex<Option<usize>>,
 }
 
 impl MacUiCtx {
@@ -211,6 +241,9 @@ impl MacUiCtx {
                 let ptrs: Vec<*const c_char> = c_items.iter().map(|s| s.as_ptr()).collect();
                 let c_title = to_cstring_safe("Download from Remote Host");
                 let c_sub = to_cstring_safe(&format!("Remote folder: {cur_dir}"));
+                if !ctx.state.running.load(Ordering::Acquire) {
+                    return;
+                }
                 let idx = unsafe {
                     cm_mac_pick_list_item(c_title.as_ptr(), c_sub.as_ptr(), ptrs.as_ptr(), ptrs.len())
                 };
@@ -344,6 +377,68 @@ extern "C" fn cb_action(raw: *mut c_void, action_id: u32) {
         }
         CM_MAC_ACT_DOWNLOAD_FILES => {
             ctx.start_download_picker();
+        }
+        CM_MAC_ACT_SWITCH_HOST_TOGGLE
+        | CM_MAC_ACT_SWITCH_HOST_PREV
+        | CM_MAC_ACT_SWITCH_HOST_NEXT
+        | CM_MAC_ACT_SWITCH_HOST_BASE..=208 => {
+            let action = match action_id {
+                CM_MAC_ACT_SWITCH_HOST_TOGGLE => HostSwitchAction::TogglePrevious,
+                CM_MAC_ACT_SWITCH_HOST_PREV => HostSwitchAction::Prev,
+                CM_MAC_ACT_SWITCH_HOST_NEXT => HostSwitchAction::Next,
+                id => HostSwitchAction::Index((id - CM_MAC_ACT_SWITCH_HOST_BASE) as usize),
+            };
+            if let Some(next_idx) = resolve_host_switch(
+                action,
+                ctx.targets.len(),
+                ctx.current_target_idx,
+                ctx.previous_target_idx,
+            ) {
+                ctx.state.release_all();
+                *ctx.switch_target.lock().unwrap() = Some(next_idx);
+                if let Some(ref w) = *ctx.win.lock().unwrap() {
+                    unsafe { cm_mac_viewer_close(w.0) };
+                }
+            }
+        }
+        CM_MAC_ACT_SWITCH_HOST_PICK => {
+            if ctx.targets.len() >= 2 {
+                ctx.state.release_all();
+                let labels: Vec<String> = ctx
+                    .targets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let cur = if Some(i) == ctx.current_target_idx {
+                            " [Current]"
+                        } else {
+                            ""
+                        };
+                        let hk = if i < 9 {
+                            format!(" (Ctrl+Opt+{})", i + 1)
+                        } else {
+                            String::new()
+                        };
+                        format!("{}. {} ({}) — {}{}{}", i + 1, t.name, t.os, t.ip, hk, cur)
+                    })
+                    .collect();
+                let c_items: Vec<CString> = labels.iter().map(|s| to_cstring_safe(s)).collect();
+                let ptrs: Vec<*const c_char> = c_items.iter().map(|s| s.as_ptr()).collect();
+                let c_title = to_cstring_safe("Switch Remote Host (KVM)");
+                let c_sub = to_cstring_safe("Tip: Press Ctrl+Option+` to toggle with previous host, or Ctrl+Option+1..9.");
+                let picked = unsafe {
+                    cm_mac_pick_list_item(c_title.as_ptr(), c_sub.as_ptr(), ptrs.as_ptr(), ptrs.len())
+                };
+                if picked >= 0 {
+                    let next_idx = picked as usize;
+                    if next_idx < ctx.targets.len() && Some(next_idx) != ctx.current_target_idx {
+                        *ctx.switch_target.lock().unwrap() = Some(next_idx);
+                        if let Some(ref w) = *ctx.win.lock().unwrap() {
+                            unsafe { cm_mac_viewer_close(w.0) };
+                        }
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -484,17 +579,27 @@ pub fn choose_host_mac(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<u
     }
 }
 
-pub fn run_mac_viewer(opts: CoreViewerOptions) -> io::Result<()> {
+pub fn run_mac_viewer(opts: CoreViewerOptions) -> io::Result<ViewerExit> {
     let headless = opts.headless_bench_secs.is_some();
     let mut session = ViewerCoreSession::start(opts.clone())?;
     let (frame_rx, audio_rx) = session.take_receivers();
     let state = session.state.clone();
+    if let Some(ws) = opts.window_state {
+        state.control_enabled.store(ws.control_enabled, Ordering::Relaxed);
+        state.audio_enabled.store(ws.audio_enabled, Ordering::Relaxed);
+    }
 
+    let initial_hud = opts.window_state.map(|ws| ws.hud_visible).unwrap_or(true);
+    let has_multi_hosts = !headless && opts.targets.len() >= 2;
     let ui_ctx = Arc::new(MacUiCtx {
         state: state.clone(),
         win: Mutex::new(None),
-        hud_visible: AtomicBool::new(true),
+        hud_visible: AtomicBool::new(initial_hud),
         file_status: Mutex::new(None),
+        targets: opts.targets.clone(),
+        current_target_idx: opts.current_target_idx,
+        previous_target_idx: opts.previous_target_idx,
+        switch_target: Mutex::new(None),
     });
 
     // Pin a boxed Arc clone for Objective-C callbacks (freed after window is destroyed).
@@ -503,8 +608,13 @@ pub fn run_mac_viewer(opts: CoreViewerOptions) -> io::Result<()> {
     let win_ptr = if headless {
         None
     } else {
+        let kvm_hint = if has_multi_hosts {
+            "Ctrl+Opt+` Switch Host · "
+        } else {
+            ""
+        };
         let title = CString::new(format!(
-            "Computer Mirror v2 · {}  |  F8 Control · Ctrl+Shift+O HUD · Ctrl+Shift+T Upload · F11 Fullscreen",
+            "Computer Mirror v2 · {}  |  {kvm_hint}F8 Control · Ctrl+Shift+O HUD · Ctrl+Shift+T Upload · F11 Fullscreen",
             opts.host_name
         ))
         .unwrap_or_else(|_| CString::new("Computer Mirror v2").unwrap());
@@ -518,7 +628,23 @@ pub fn run_mac_viewer(opts: CoreViewerOptions) -> io::Result<()> {
             on_closed: cb_closed,
             is_macos_host: cb_is_macos_host,
         };
-        let w = unsafe { cm_mac_viewer_create(title.as_ptr(), cbs) };
+        let (use_rect, rx, ry, rw, rh, start_fs) = match opts.window_state {
+            Some(ws) => (1u8, ws.x, ws.y, ws.width, ws.height, ws.fullscreen as u8),
+            None => (0u8, 0, 0, 0, 0, 0u8),
+        };
+        let w = unsafe {
+            cm_mac_viewer_create(
+                title.as_ptr(),
+                cbs,
+                has_multi_hosts as u8,
+                use_rect,
+                rx,
+                ry,
+                rw,
+                rh,
+                start_fs,
+            )
+        };
         if w.is_null() {
             unsafe { drop(Box::from_raw(raw_ctx)) };
             return Err(io::Error::other("Failed to create macOS viewer window"));
@@ -616,6 +742,7 @@ pub fn run_mac_viewer(opts: CoreViewerOptions) -> io::Result<()> {
         let mut last_clip_cc = unsafe { cm_mac_clipboard_change_count() };
         let mut last_clip_written_hash = 0u64;
         let mut last_clip_poll = Instant::now();
+        let mut clip_bridged = !opts.push_clipboard_on_connect;
 
         while dec_ctx.state.running.load(Ordering::Acquire) {
             if let Some(first) = frame_rx.recv_timeout(Duration::from_millis(25)).ok() {
@@ -690,6 +817,24 @@ pub fn run_mac_viewer(opts: CoreViewerOptions) -> io::Result<()> {
 
             // Clipboard sync (incoming & outgoing via NSPasteboard)
             if !headless {
+                // Cross-host clipboard bridge after KVM host switch: push local clipboard once on connect!
+                if !clip_bridged
+                    && dec_ctx.state.telemetry.connected.load(Ordering::Relaxed)
+                    && dec_ctx.state.control_enabled.load(Ordering::Relaxed)
+                {
+                    clip_bridged = true;
+                    let mut fmt_raw = 0u8;
+                    let mut ptr: *mut u8 = std::ptr::null_mut();
+                    let mut len = 0usize;
+                    let ok = unsafe { cm_mac_clipboard_read(&mut fmt_raw, &mut ptr, &mut len) };
+                    if ok != 0 && !ptr.is_null() && len > 0 {
+                        let data = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
+                        unsafe { cm_mac_free(ptr.cast()) };
+                        if let Some(fmt) = ClipboardFormat::from_u8(fmt_raw) {
+                            dec_ctx.state.send_clipboard(fmt, &data);
+                        }
+                    }
+                }
                 if let Some((fmt, data)) = dec_ctx.state.take_incoming_clipboard() {
                     last_clip_written_hash = fnv1a_64(&data);
                     let ok = unsafe { cm_mac_clipboard_write(fmt as u8, data.as_ptr(), data.len()) };
@@ -772,11 +917,35 @@ pub fn run_mac_viewer(opts: CoreViewerOptions) -> io::Result<()> {
     if let Some(at) = audio_thread {
         let _ = at.join();
     }
+    let saved_window_state = win_ptr.as_ref().map(|w| {
+        let (mut x, mut y, mut ww, mut wh, mut fs) = (120i32, 120i32, 1280i32, 780i32, 0u8);
+        unsafe { cm_mac_viewer_get_frame(w.0, &mut x, &mut y, &mut ww, &mut wh, &mut fs) };
+        ViewerWindowState {
+            x,
+            y,
+            width: ww,
+            height: wh,
+            fullscreen: fs != 0,
+            hud_visible: ui_ctx.hud_visible.load(Ordering::Relaxed),
+            audio_enabled: state.audio_enabled.load(Ordering::Relaxed),
+            control_enabled: state.control_enabled.load(Ordering::Relaxed),
+        }
+    });
+    let switch_next = *ui_ctx.switch_target.lock().unwrap();
     *ui_ctx.win.lock().unwrap() = None;
     if let Some(w) = win_ptr {
         unsafe { cm_mac_viewer_destroy(w.0) };
     }
     unsafe { drop(Box::from_raw(raw_ctx)) };
+
+    if let Some(target_idx) = switch_next {
+        let _ = session.shutdown_for_switch();
+        return Ok(ViewerExit::SwitchHost {
+            target_idx,
+            window_state: saved_window_state,
+            bridged_clipboard_text: None,
+        });
+    }
 
     let fatal = session.shutdown();
     if let Some(err) = fatal {
@@ -802,5 +971,5 @@ pub fn run_mac_viewer(opts: CoreViewerOptions) -> io::Result<()> {
         }
     }
 
-    Ok(())
+    Ok(ViewerExit::Closed)
 }

@@ -1394,12 +1394,16 @@ typedef struct CmLinuxViewerCallbacks {
     void (*on_clipboard_text)(void *ctx, const char *utf8);
 } CmLinuxViewerCallbacks;
 
-#define CM_LIN_ACT_TOGGLE_CONTROL  1
-#define CM_LIN_ACT_TOGGLE_AUDIO    2
-#define CM_LIN_ACT_TOGGLE_HUD      3
-#define CM_LIN_ACT_SWITCH_MONITOR  4
-#define CM_LIN_ACT_UPLOAD_FILES    5
-#define CM_LIN_ACT_TOGGLE_FULLSCR  7
+#define CM_LIN_ACT_TOGGLE_CONTROL      1
+#define CM_LIN_ACT_TOGGLE_AUDIO        2
+#define CM_LIN_ACT_TOGGLE_HUD          3
+#define CM_LIN_ACT_SWITCH_MONITOR      4
+#define CM_LIN_ACT_UPLOAD_FILES        5
+#define CM_LIN_ACT_TOGGLE_FULLSCR      7
+#define CM_LIN_ACT_SWITCH_HOST_TOGGLE  100
+#define CM_LIN_ACT_SWITCH_HOST_PREV    101
+#define CM_LIN_ACT_SWITCH_HOST_NEXT    102
+#define CM_LIN_ACT_SWITCH_HOST_BASE    200
 
 typedef struct CmLinuxViewerWin {
     SDL_Window *win;
@@ -1408,7 +1412,9 @@ typedef struct CmLinuxViewerWin {
     uint32_t tex_w;
     uint32_t tex_h;
     bool fullscreen;
+    bool has_multi_hosts;
     uint8_t buttons;
+    uint8_t suppressed_sc[SDL_NUM_SCANCODES];
     SDL_Rect dst_rect;
     CmLinuxViewerCallbacks cbs;
 } CmLinuxViewerWin;
@@ -1485,18 +1491,36 @@ static bool cm_sdl_scancode_to_wire(SDL_Scancode s, uint16_t *sc, uint16_t *vk, 
     }
 }
 
-CmLinuxViewerWin *cm_linux_viewer_open(const char *title, CmLinuxViewerCallbacks cbs) {
+CmLinuxViewerWin *cm_linux_viewer_open(
+    const char *title,
+    CmLinuxViewerCallbacks cbs,
+    uint8_t has_multi_hosts,
+    uint8_t use_rect,
+    int32_t rx,
+    int32_t ry,
+    int32_t rw,
+    int32_t rh,
+    uint8_t start_fullscreen
+) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
         return NULL;
     }
+    int wx = (use_rect && rw >= 480 && rh >= 320) ? rx : SDL_WINDOWPOS_CENTERED;
+    int wy = (use_rect && rw >= 480 && rh >= 320) ? ry : SDL_WINDOWPOS_CENTERED;
+    int ww = (use_rect && rw >= 480 && rh >= 320) ? rw : 1280;
+    int wh = (use_rect && rw >= 480 && rh >= 320) ? rh : 760;
+    Uint32 wflags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+    if (start_fullscreen) {
+        wflags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+    }
     SDL_Window *win = SDL_CreateWindow(
         title ? title : "Computer Mirror v2",
-        SDL_WINDOWPOS_CENTERED,
-        SDL_WINDOWPOS_CENTERED,
-        1280,
-        760,
-        SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+        wx,
+        wy,
+        ww,
+        wh,
+        wflags);
     if (!win) {
         SDL_Quit();
         return NULL;
@@ -1522,8 +1546,38 @@ CmLinuxViewerWin *cm_linux_viewer_open(const char *title, CmLinuxViewerCallbacks
     w->win = win;
     w->ren = ren;
     w->cbs = cbs;
-    w->dst_rect = (SDL_Rect){0, 0, 1280, 760};
+    w->fullscreen = (start_fullscreen != 0);
+    w->has_multi_hosts = (has_multi_hosts != 0);
+    w->dst_rect = (SDL_Rect){0, 0, ww, wh};
     return w;
+}
+
+void cm_linux_viewer_get_rect(
+    CmLinuxViewerWin *w,
+    int32_t *out_x,
+    int32_t *out_y,
+    int32_t *out_w,
+    int32_t *out_h,
+    uint8_t *out_fullscreen
+) {
+    if (!w || !w->win) return;
+    int x = 0, y = 0, ww = 1280, wh = 760;
+    SDL_GetWindowPosition(w->win, &x, &y);
+    SDL_GetWindowSize(w->win, &ww, &wh);
+    if (out_x) *out_x = (int32_t)x;
+    if (out_y) *out_y = (int32_t)y;
+    if (out_w) *out_w = (int32_t)ww;
+    if (out_h) *out_h = (int32_t)wh;
+    if (out_fullscreen) *out_fullscreen = w->fullscreen ? 1 : 0;
+}
+
+char *cm_linux_viewer_get_clipboard(void) {
+    if (!SDL_HasClipboardText()) return NULL;
+    return SDL_GetClipboardText();
+}
+
+void cm_linux_viewer_free_clipboard(char *ptr) {
+    if (ptr) SDL_free(ptr);
 }
 
 void cm_linux_viewer_set_title(CmLinuxViewerWin *w, const char *title) {
@@ -1640,42 +1694,61 @@ uint8_t cm_linux_viewer_poll_events(CmLinuxViewerWin *w) {
             case SDL_KEYDOWN:
             case SDL_KEYUP: {
                 bool down = (ev.type == SDL_KEYDOWN);
+                SDL_Scancode sc_sdl = ev.key.keysym.scancode;
+                if (!down && (int)sc_sdl >= 0 && (int)sc_sdl < SDL_NUM_SCANCODES && w->suppressed_sc[sc_sdl]) {
+                    w->suppressed_sc[sc_sdl] = 0;
+                    break;
+                }
                 SDL_Keymod mods = SDL_GetModState();
                 bool ctrl = (mods & KMOD_CTRL) != 0;
                 bool shift = (mods & KMOD_SHIFT) != 0;
-                if (down && !ev.key.repeat) {
-                    if (ev.key.keysym.scancode == SDL_SCANCODE_F8 && !ctrl && !shift) {
-                        if (w->cbs.on_action) w->cbs.on_action(w->cbs.ctx, CM_LIN_ACT_TOGGLE_CONTROL);
-                        break;
+                bool alt = (mods & KMOD_ALT) != 0;
+                if (down) {
+                    bool consumed = false;
+                    uint32_t action = 0;
+                    if (sc_sdl == SDL_SCANCODE_F8 && !ctrl && !shift && !alt) {
+                        consumed = true;
+                        action = CM_LIN_ACT_TOGGLE_CONTROL;
+                    } else if (sc_sdl == SDL_SCANCODE_F11 && !ctrl && !shift && !alt) {
+                        consumed = true;
+                        if (!ev.key.repeat) {
+                            w->fullscreen = !w->fullscreen;
+                            SDL_SetWindowFullscreen(w->win, w->fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                        }
+                    } else if (ctrl && shift && !alt) {
+                        if (sc_sdl == SDL_SCANCODE_O) { consumed = true; action = CM_LIN_ACT_TOGGLE_HUD; }
+                        else if (sc_sdl == SDL_SCANCODE_A) { consumed = true; action = CM_LIN_ACT_TOGGLE_AUDIO; }
+                        else if (sc_sdl == SDL_SCANCODE_M) { consumed = true; action = CM_LIN_ACT_SWITCH_MONITOR; }
+                        else if (sc_sdl == SDL_SCANCODE_T) { consumed = true; action = CM_LIN_ACT_UPLOAD_FILES; }
+                    } else if (w->has_multi_hosts && ctrl && alt && !shift) {
+                        if (sc_sdl == SDL_SCANCODE_GRAVE) {
+                            consumed = true;
+                            action = CM_LIN_ACT_SWITCH_HOST_TOGGLE;
+                        } else if (sc_sdl == SDL_SCANCODE_LEFTBRACKET) {
+                            consumed = true;
+                            action = CM_LIN_ACT_SWITCH_HOST_PREV;
+                        } else if (sc_sdl == SDL_SCANCODE_RIGHTBRACKET) {
+                            consumed = true;
+                            action = CM_LIN_ACT_SWITCH_HOST_NEXT;
+                        } else if (sc_sdl >= SDL_SCANCODE_1 && sc_sdl <= SDL_SCANCODE_9) {
+                            consumed = true;
+                            action = CM_LIN_ACT_SWITCH_HOST_BASE + (uint32_t)(sc_sdl - SDL_SCANCODE_1);
+                        }
                     }
-                    if (ev.key.keysym.scancode == SDL_SCANCODE_F11 && !ctrl && !shift) {
-                        w->fullscreen = !w->fullscreen;
-                        SDL_SetWindowFullscreen(w->win, w->fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                    if (consumed) {
+                        if ((int)sc_sdl >= 0 && (int)sc_sdl < SDL_NUM_SCANCODES) {
+                            w->suppressed_sc[sc_sdl] = 1;
+                        }
+                        if (!ev.key.repeat && action != 0 && w->cbs.on_action) {
+                            w->cbs.on_action(w->cbs.ctx, action);
+                        }
                         break;
-                    }
-                    if (ctrl && shift) {
-                        if (ev.key.keysym.scancode == SDL_SCANCODE_O && w->cbs.on_action) {
-                            w->cbs.on_action(w->cbs.ctx, CM_LIN_ACT_TOGGLE_HUD);
-                            break;
-                        }
-                        if (ev.key.keysym.scancode == SDL_SCANCODE_A && w->cbs.on_action) {
-                            w->cbs.on_action(w->cbs.ctx, CM_LIN_ACT_TOGGLE_AUDIO);
-                            break;
-                        }
-                        if (ev.key.keysym.scancode == SDL_SCANCODE_M && w->cbs.on_action) {
-                            w->cbs.on_action(w->cbs.ctx, CM_LIN_ACT_SWITCH_MONITOR);
-                            break;
-                        }
-                        if (ev.key.keysym.scancode == SDL_SCANCODE_T && w->cbs.on_action) {
-                            w->cbs.on_action(w->cbs.ctx, CM_LIN_ACT_UPLOAD_FILES);
-                            break;
-                        }
                     }
                 }
                 if (w->cbs.on_key) {
                     uint16_t sc = 0, vk = 0;
                     uint8_t ext = 0;
-                    if (cm_sdl_scancode_to_wire(ev.key.keysym.scancode, &sc, &vk, &ext)) {
+                    if (cm_sdl_scancode_to_wire(sc_sdl, &sc, &vk, &ext)) {
                         uint8_t flags = (down ? 1 : 0) | (ext ? 2 : 0);
                         w->cbs.on_key(w->cbs.ctx, flags, sc, vk);
                     }

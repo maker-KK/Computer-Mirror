@@ -654,17 +654,23 @@ typedef struct CmMacViewerCallbacks {
 } CmMacViewerCallbacks;
 
 // Action IDs shared with Rust
-#define CM_MAC_ACT_TOGGLE_CONTROL  1
-#define CM_MAC_ACT_TOGGLE_AUDIO    2
-#define CM_MAC_ACT_TOGGLE_HUD      3
-#define CM_MAC_ACT_SWITCH_MONITOR  4
-#define CM_MAC_ACT_UPLOAD_FILES    5
-#define CM_MAC_ACT_DOWNLOAD_FILES  6
-#define CM_MAC_ACT_TOGGLE_FULLSCR  7
+#define CM_MAC_ACT_TOGGLE_CONTROL      1
+#define CM_MAC_ACT_TOGGLE_AUDIO        2
+#define CM_MAC_ACT_TOGGLE_HUD          3
+#define CM_MAC_ACT_SWITCH_MONITOR      4
+#define CM_MAC_ACT_UPLOAD_FILES        5
+#define CM_MAC_ACT_DOWNLOAD_FILES      6
+#define CM_MAC_ACT_TOGGLE_FULLSCR      7
+#define CM_MAC_ACT_SWITCH_HOST_TOGGLE  100
+#define CM_MAC_ACT_SWITCH_HOST_PREV    101
+#define CM_MAC_ACT_SWITCH_HOST_NEXT    102
+#define CM_MAC_ACT_SWITCH_HOST_PICK    103
+#define CM_MAC_ACT_SWITCH_HOST_BASE    200
 
 @interface CmViewerView : NSView <NSDraggingDestination>
 @property (nonatomic, assign) CmMacViewerCallbacks cbs;
 @property (nonatomic, assign) BOOL destroyed;
+@property (nonatomic, assign) BOOL hasMultiHosts;
 @property (nonatomic, strong) CALayer *videoLayer;
 @property (nonatomic, strong) NSTextField *hudLabel;
 @property (nonatomic, assign) uint32_t videoW;
@@ -674,7 +680,9 @@ typedef struct CmMacViewerCallbacks {
 @property (nonatomic, assign) CVPixelBufferRef retainedBuffer;
 @end
 
-@implementation CmViewerView
+@implementation CmViewerView {
+    uint8_t _suppressedKeyUp[128];
+}
 
 - (instancetype)initWithFrame:(NSRect)frame callbacks:(CmMacViewerCallbacks)cbs {
     self = [super initWithFrame:frame];
@@ -834,32 +842,58 @@ typedef struct CmMacViewerCallbacks {
     NSEventModifierFlags mods = ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     bool ctrl = (mods & NSEventModifierFlagControl) != 0;
     bool shift = (mods & NSEventModifierFlagShift) != 0;
+    bool opt = (mods & NSEventModifierFlagOption) != 0;
     bool cmd = (mods & NSEventModifierFlagCommand) != 0;
     uint16_t kc = ev.keyCode;
 
     if (kc == 100 && mods == 0) { // F8
-        if (self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_TOGGLE_CONTROL);
+        if (!ev.isARepeat && self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_TOGGLE_CONTROL);
         return YES;
     }
     if (kc == 103 && mods == 0) { // F11
-        if (self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_TOGGLE_FULLSCR);
+        if (!ev.isARepeat && self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_TOGGLE_FULLSCR);
         return YES;
     }
-    if (ctrl && shift && !cmd) {
+    if (ctrl && shift && !opt && !cmd) {
         if (kc == 31) { // O -> HUD
-            if (self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_TOGGLE_HUD);
+            if (!ev.isARepeat && self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_TOGGLE_HUD);
             return YES;
         }
         if (kc == 0) { // A -> Audio
-            if (self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_TOGGLE_AUDIO);
+            if (!ev.isARepeat && self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_TOGGLE_AUDIO);
             return YES;
         }
         if (kc == 46) { // M -> Monitor
-            if (self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_SWITCH_MONITOR);
+            if (!ev.isARepeat && self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_SWITCH_MONITOR);
             return YES;
         }
         if (kc == 17) { // T -> File Upload
-            if (self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_UPLOAD_FILES);
+            if (!ev.isARepeat && self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_UPLOAD_FILES);
+            return YES;
+        }
+    }
+    // Software-KVM Instant Host Switching (Control+Option+` / 1..9 / [ / ])
+    if (self.hasMultiHosts && ctrl && opt && !shift && !cmd) {
+        uint32_t act = 0;
+        if (kc == 50) { // ` (grave)
+            act = CM_MAC_ACT_SWITCH_HOST_TOGGLE;
+        } else if (kc == 33) { // [
+            act = CM_MAC_ACT_SWITCH_HOST_PREV;
+        } else if (kc == 30) { // ]
+            act = CM_MAC_ACT_SWITCH_HOST_NEXT;
+        } else {
+            static const uint16_t digit_kcs[9] = {18, 19, 20, 21, 23, 22, 26, 28, 25};
+            for (uint32_t i = 0; i < 9; i++) {
+                if (kc == digit_kcs[i]) {
+                    act = CM_MAC_ACT_SWITCH_HOST_BASE + i;
+                    break;
+                }
+            }
+        }
+        if (act != 0) {
+            if (!ev.isARepeat && self.cbs.on_action) {
+                self.cbs.on_action(self.cbs.ctx, act);
+            }
             return YES;
         }
     }
@@ -868,7 +902,8 @@ typedef struct CmMacViewerCallbacks {
 
 - (void)keyDown:(NSEvent *)ev {
     if (self.destroyed) return;
-    if (!ev.isARepeat && [self handleLocalHotkey:ev]) {
+    if ([self handleLocalHotkey:ev]) {
+        if (ev.keyCode < 128) _suppressedKeyUp[ev.keyCode] = 1;
         return;
     }
     if (!self.cbs.on_key) return;
@@ -882,7 +917,12 @@ typedef struct CmMacViewerCallbacks {
 }
 
 - (void)keyUp:(NSEvent *)ev {
-    if (self.destroyed || !self.cbs.on_key) return;
+    if (self.destroyed) return;
+    if (ev.keyCode < 128 && _suppressedKeyUp[ev.keyCode]) {
+        _suppressedKeyUp[ev.keyCode] = 0;
+        return;
+    }
+    if (!self.cbs.on_key) return;
     bool mac_host = self.cbs.is_macos_host && self.cbs.is_macos_host(self.cbs.ctx) != 0;
     uint16_t sc = 0, vk = 0;
     uint8_t ext = 0;
@@ -984,12 +1024,24 @@ typedef struct CmMacViewerWindow {
     void *delegate_ptr; // retained CmViewerWindowDelegate
 } CmMacViewerWindow;
 
-CmMacViewerWindow *cm_mac_viewer_create(const char *title, CmMacViewerCallbacks cbs) {
+CmMacViewerWindow *cm_mac_viewer_create(
+    const char *title,
+    CmMacViewerCallbacks cbs,
+    uint8_t has_multi_hosts,
+    uint8_t use_rect,
+    int32_t rx,
+    int32_t ry,
+    int32_t rw,
+    int32_t rh,
+    uint8_t start_fullscreen
+) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
-        NSRect frame = NSMakeRect(120, 120, 1280, 780);
+        NSRect frame = (use_rect && rw >= 480 && rh >= 320)
+            ? NSMakeRect((CGFloat)rx, (CGFloat)ry, (CGFloat)rw, (CGFloat)rh)
+            : NSMakeRect(120, 120, 1280, 780);
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                   NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
         NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
@@ -1003,7 +1055,7 @@ CmMacViewerWindow *cm_mac_viewer_create(const char *title, CmMacViewerCallbacks 
         CmViewerWindowDelegate *del = [[CmViewerWindowDelegate alloc] init];
         del.cbs = cbs;
         del.win = win;
-        del.toolbarButtons = [NSMutableArray arrayWithCapacity:8];
+        del.toolbarButtons = [NSMutableArray arrayWithCapacity:10];
         win.delegate = del;
 
         NSView *root = [[NSView alloc] initWithFrame:win.contentView.bounds];
@@ -1017,14 +1069,26 @@ CmMacViewerWindow *cm_mac_viewer_create(const char *title, CmMacViewerCallbacks 
         bar.layer.backgroundColor = [NSColor colorWithRed:0.10 green:0.13 blue:0.19 alpha:1.0].CGColor;
         [root addSubview:bar];
 
-        struct { const char *label; uint32_t tag; CGFloat x; CGFloat w; } btns[] = {
-            {"Upload Files",   CM_MAC_ACT_UPLOAD_FILES,   10, 102},
-            {"Download",       CM_MAC_ACT_DOWNLOAD_FILES, 118, 86},
-            {"Audio",          CM_MAC_ACT_TOGGLE_AUDIO,   210, 68},
-            {"Control/View",   CM_MAC_ACT_TOGGLE_CONTROL, 284, 102},
-            {"Monitor",        CM_MAC_ACT_SWITCH_MONITOR, 392, 74},
-            {"HUD",            CM_MAC_ACT_TOGGLE_HUD,     472, 56},
-            {"Fullscreen",     CM_MAC_ACT_TOGGLE_FULLSCR, 534, 86},
+        CGFloat xOff = 10.0;
+        if (has_multi_hosts) {
+            NSButton *sb = [NSButton buttonWithTitle:@"Switch Host ▾"
+                                              target:del
+                                              action:@selector(onToolbarButton:)];
+            sb.tag = (NSInteger)CM_MAC_ACT_SWITCH_HOST_PICK;
+            sb.bezelStyle = NSBezelStyleRounded;
+            sb.frame = NSMakeRect(xOff, 4, 108, 26);
+            [bar addSubview:sb];
+            [del.toolbarButtons addObject:sb];
+            xOff += 114.0;
+        }
+        struct { const char *label; uint32_t tag; CGFloat w; } btns[] = {
+            {"Upload Files",   CM_MAC_ACT_UPLOAD_FILES,   102},
+            {"Download",       CM_MAC_ACT_DOWNLOAD_FILES,  86},
+            {"Audio",          CM_MAC_ACT_TOGGLE_AUDIO,    68},
+            {"Control/View",   CM_MAC_ACT_TOGGLE_CONTROL, 102},
+            {"Monitor",        CM_MAC_ACT_SWITCH_MONITOR,  74},
+            {"HUD",            CM_MAC_ACT_TOGGLE_HUD,      56},
+            {"Fullscreen",     CM_MAC_ACT_TOGGLE_FULLSCR,  86},
         };
         for (size_t i = 0; i < sizeof(btns) / sizeof(btns[0]); i++) {
             NSButton *b = [NSButton buttonWithTitle:[NSString stringWithUTF8String:btns[i].label]
@@ -1032,22 +1096,29 @@ CmMacViewerWindow *cm_mac_viewer_create(const char *title, CmMacViewerCallbacks 
                                              action:@selector(onToolbarButton:)];
             b.tag = (NSInteger)btns[i].tag;
             b.bezelStyle = NSBezelStyleRounded;
-            b.frame = NSMakeRect(btns[i].x, 4, btns[i].w, 26);
+            b.frame = NSMakeRect(xOff, 4, btns[i].w, 26);
             [bar addSubview:b];
             [del.toolbarButtons addObject:b];
+            xOff += btns[i].w + 6.0;
         }
 
         CmViewerView *view = [[CmViewerView alloc]
             initWithFrame:NSMakeRect(0, 0, root.bounds.size.width, root.bounds.size.height - barH)
                 callbacks:cbs];
+        view.hasMultiHosts = (has_multi_hosts != 0);
         view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [root addSubview:view];
         del.view = view;
 
-        [win center];
+        if (!use_rect) {
+            [win center];
+        }
         [win makeKeyAndOrderFront:nil];
         [win makeFirstResponder:view];
         [NSApp activateIgnoringOtherApps:YES];
+        if (start_fullscreen) {
+            [win toggleFullScreen:nil];
+        }
 
         CmMacViewerWindow *handle = (CmMacViewerWindow *)calloc(1, sizeof(CmMacViewerWindow));
         if (!handle) {
@@ -1060,6 +1131,32 @@ CmMacViewerWindow *cm_mac_viewer_create(const char *title, CmMacViewerCallbacks 
         handle->delegate_ptr = (__bridge_retained void *)del;
         return handle;
     }
+}
+
+void cm_mac_viewer_get_frame(
+    CmMacViewerWindow *w,
+    int32_t *out_x,
+    int32_t *out_y,
+    int32_t *out_w,
+    int32_t *out_h,
+    uint8_t *out_fullscreen
+) {
+    if (!w) return;
+    void (^query)(void) = ^{
+        @autoreleasepool {
+            NSWindow *win = (__bridge NSWindow *)w->window_ptr;
+            NSRect r = [win contentRectForFrameRect:win.frame];
+            if (out_x) *out_x = (int32_t)r.origin.x;
+            if (out_y) *out_y = (int32_t)r.origin.y;
+            if (out_w) *out_w = (int32_t)r.size.width;
+            if (out_h) *out_h = (int32_t)r.size.height;
+            if (out_fullscreen) {
+                *out_fullscreen = ((win.styleMask & NSWindowStyleMaskFullScreen) != 0) ? 1 : 0;
+            }
+        }
+    };
+    if ([NSThread isMainThread]) query();
+    else dispatch_sync(dispatch_get_main_queue(), query);
 }
 
 void cm_mac_viewer_present(CmMacViewerWindow *w, void *pb_retained) {

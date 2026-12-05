@@ -6,8 +6,8 @@
 <key>CFBundleIconFile</key><string>ComputerMirror.icns</string>
 <key>CFBundleName</key><string>Computer Mirror</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>201</string>
-<key>CFBundleShortVersionString</key><string>2.0.1</string>
+<key>CFBundleVersion</key><string>210</string>
+<key>CFBundleShortVersionString</key><string>2.1.0</string>
 <key>LSUIElement</key><true/>
 <key>NSScreenCaptureUsageDescription</key><string>Computer Mirror captures your screen and system audio to stream to authorized remote viewers.</string>
 </dict></plist>

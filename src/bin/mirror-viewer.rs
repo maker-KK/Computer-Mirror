@@ -66,6 +66,7 @@ fn main() {
     use computer_mirror::win_decoder::probe_hardware_decoders;
     use computer_mirror::win_encoder::probe_hardware_encoders;
     use computer_mirror::win_host_ui::attach_parent_console_if_needed;
+    use computer_mirror::viewer_core::ViewerExit;
     use computer_mirror::win_viewer::{run_viewer, ViewerLaunchOptions};
 
     let args: Vec<String> = std::env::args().collect();
@@ -140,7 +141,8 @@ fn main() {
         }
     };
 
-    let interactive = !loopback && explicit_host.is_none() && cli_target.is_none();
+    let mut interactive = !loopback && explicit_host.is_none() && cli_target.is_none();
+    let mut use_cli_initial = true;
 
     loop {
         let mut cfg = AppConfig::load(cfg_path.as_deref());
@@ -164,10 +166,31 @@ fn main() {
                 auth_psk: String::new(),
                 cfg_path: cfg_path.clone(),
                 headless_bench_secs: headless_secs,
+                targets: Vec::new(),
+                initial_target_idx: None,
+                global_psk: String::new(),
+                cli_port,
+                cli_codec,
+                cli_fps,
+                cli_bitrate,
+                cli_psk: None,
             }
-        } else if let Some(ip) = explicit_host {
+        } else if use_cli_initial && explicit_host.is_some() {
+            let ip = explicit_host.unwrap();
+            let matched_idx = cfg
+                .targets
+                .iter()
+                .position(|t| t.ip == ip || t.lan_ip == Some(ip));
+            let host_name = matched_idx
+                .map(|i| cfg.targets[i].name.clone())
+                .unwrap_or_else(|| ip.to_string());
+            let targets = if headless_secs.is_some() {
+                Vec::new()
+            } else {
+                cfg.targets.clone()
+            };
             ViewerLaunchOptions {
-                host_name: ip.to_string(),
+                host_name,
                 host_ip: ip,
                 lan_ip: None,
                 video_port: cli_port.unwrap_or(cfg.video_port),
@@ -185,9 +208,18 @@ fn main() {
                 auth_psk: cli_psk.clone().unwrap_or_else(|| cfg.auth_psk.clone()),
                 cfg_path: cfg_path.clone(),
                 headless_bench_secs: headless_secs,
+                targets,
+                initial_target_idx: if headless_secs.is_some() { None } else { matched_idx },
+                global_psk: cfg.auth_psk.clone(),
+                cli_port,
+                cli_codec,
+                cli_fps,
+                cli_bitrate,
+                cli_psk: cli_psk.clone(),
             }
         } else {
-            let idx = if let Some(ref wanted) = cli_target {
+            let idx = if use_cli_initial && cli_target.is_some() {
+                let wanted = cli_target.as_ref().unwrap();
                 match cfg
                     .targets
                     .iter()
@@ -206,6 +238,11 @@ fn main() {
                 }
             };
             let t = &cfg.targets[idx];
+            let targets = if headless_secs.is_some() {
+                Vec::new()
+            } else {
+                cfg.targets.clone()
+            };
             ViewerLaunchOptions {
                 host_name: t.name.clone(),
                 host_ip: t.ip,
@@ -227,15 +264,31 @@ fn main() {
                     .unwrap_or_else(|| t.effective_psk(&cfg.auth_psk).to_owned()),
                 cfg_path: cfg_path.clone(),
                 headless_bench_secs: headless_secs,
+                targets,
+                initial_target_idx: if headless_secs.is_some() { None } else { Some(idx) },
+                global_psk: cfg.auth_psk.clone(),
+                cli_port,
+                cli_codec,
+                cli_fps,
+                cli_bitrate,
+                cli_psk: cli_psk.clone(),
             }
         };
 
-        if let Err(e) = run_viewer(opts) {
-            if loopback || headless_secs.is_some() {
-                eprintln!("{e}");
-                std::process::exit(1);
-            } else {
-                launcher::error(&format!("연결 오류가 발생했습니다.\n{e}"));
+        match run_viewer(opts) {
+            Ok(ViewerExit::OpenLauncher) => {
+                interactive = true;
+                use_cli_initial = false;
+                continue;
+            }
+            Ok(ViewerExit::Closed) | Ok(ViewerExit::SwitchHost { .. }) => {}
+            Err(e) => {
+                if loopback || headless_secs.is_some() {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                } else {
+                    launcher::error(&format!("연결 오류가 발생했습니다.\n{e}"));
+                }
             }
         }
         if !interactive {
@@ -247,7 +300,7 @@ fn main() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() {
     use computer_mirror::protocol::VideoCodec;
-    use computer_mirror::viewer_core::CoreViewerOptions;
+    use computer_mirror::viewer_core::{CoreViewerOptions, ViewerExit, ViewerWindowState};
 
     let args: Vec<String> = std::env::args().collect();
 
@@ -311,47 +364,122 @@ fn main() {
         VideoCodec::H264
     };
     let interactive = !loopback && explicit_host.is_none() && cli_target.is_none();
+    let mut pending_switch: Option<(usize, Option<usize>, Option<ViewerWindowState>, Option<String>)> =
+        None;
 
     loop {
         let mut cfg = AppConfig::load(cfg_path.as_deref());
-        let opts = if loopback {
-            CoreViewerOptions {
-                host_name: "Loopback".into(),
-                host_ip: Ipv4Addr::LOCALHOST,
-                lan_ip: None,
-                video_port: cli_port.unwrap_or(cfg.video_port),
-                codec: cli_codec.unwrap_or(cfg.codec),
-                preferred_auto_codec,
-                fps: cli_fps.unwrap_or(cfg.fps),
-                bitrate_mbps: cli_bitrate.unwrap_or(cfg.bitrate_mbps),
-                fec_percent: cfg.fec_percent,
-                req_width: 0,
-                req_height: 0,
-                privacy_curtain: false,
-                lock_on_disconnect: false,
-                audio_enabled: false,
-                auth_psk: String::new(),
-                headless_bench_secs: headless_secs,
+        let (opts, current_idx_for_run) =
+            if let Some((idx, prev_idx, ws, bridged_clip)) = pending_switch.take() {
+            if idx >= cfg.targets.len() {
+                if !interactive {
+                    break;
+                }
+                continue;
             }
+            let t = &cfg.targets[idx];
+            (
+                CoreViewerOptions {
+                    host_name: t.name.clone(),
+                    host_ip: t.ip,
+                    lan_ip: t.lan_ip,
+                    video_port: cli_port.unwrap_or(t.port),
+                    codec: cli_codec.unwrap_or(t.codec),
+                    preferred_auto_codec,
+                    fps: cli_fps.unwrap_or(t.fps),
+                    bitrate_mbps: cli_bitrate.unwrap_or(t.bitrate_mbps),
+                    fec_percent: cfg.fec_percent,
+                    req_width: 0,
+                    req_height: 0,
+                    privacy_curtain: cfg.privacy_curtain,
+                    lock_on_disconnect: cfg.lock_on_disconnect,
+                    audio_enabled: ws.map(|w| w.audio_enabled).unwrap_or(!no_audio && cfg.audio_enabled),
+                    auth_psk: cli_psk
+                        .clone()
+                        .unwrap_or_else(|| t.effective_psk(&cfg.auth_psk).to_owned()),
+                    headless_bench_secs: None,
+                    targets: cfg.targets.clone(),
+                    current_target_idx: Some(idx),
+                    previous_target_idx: prev_idx,
+                    window_state: ws,
+                    push_clipboard_on_connect: true,
+                    bridged_clipboard_text: bridged_clip,
+                },
+                Some(idx),
+            )
+        } else if loopback {
+            (
+                CoreViewerOptions {
+                    host_name: "Loopback".into(),
+                    host_ip: Ipv4Addr::LOCALHOST,
+                    lan_ip: None,
+                    video_port: cli_port.unwrap_or(cfg.video_port),
+                    codec: cli_codec.unwrap_or(cfg.codec),
+                    preferred_auto_codec,
+                    fps: cli_fps.unwrap_or(cfg.fps),
+                    bitrate_mbps: cli_bitrate.unwrap_or(cfg.bitrate_mbps),
+                    fec_percent: cfg.fec_percent,
+                    req_width: 0,
+                    req_height: 0,
+                    privacy_curtain: false,
+                    lock_on_disconnect: false,
+                    audio_enabled: false,
+                    auth_psk: String::new(),
+                    headless_bench_secs: headless_secs,
+                    targets: Vec::new(),
+                    current_target_idx: None,
+                    previous_target_idx: None,
+                    window_state: None,
+                    push_clipboard_on_connect: false,
+                    bridged_clipboard_text: None,
+                },
+                None,
+            )
         } else if let Some(ip) = explicit_host {
-            CoreViewerOptions {
-                host_name: ip.to_string(),
-                host_ip: ip,
-                lan_ip: None,
-                video_port: cli_port.unwrap_or(cfg.video_port),
-                codec: cli_codec.unwrap_or(cfg.codec),
-                preferred_auto_codec,
-                fps: cli_fps.unwrap_or(cfg.fps),
-                bitrate_mbps: cli_bitrate.unwrap_or(cfg.bitrate_mbps),
-                fec_percent: cfg.fec_percent,
-                req_width: 0,
-                req_height: 0,
-                privacy_curtain: cfg.privacy_curtain,
-                lock_on_disconnect: cfg.lock_on_disconnect,
-                audio_enabled: !no_audio && cfg.audio_enabled,
-                auth_psk: cli_psk.clone().unwrap_or_else(|| cfg.auth_psk.clone()),
-                headless_bench_secs: headless_secs,
-            }
+            let matched_idx = cfg
+                .targets
+                .iter()
+                .position(|t| t.ip == ip || t.lan_ip == Some(ip));
+            let host_name = matched_idx
+                .map(|i| cfg.targets[i].name.clone())
+                .unwrap_or_else(|| ip.to_string());
+            let targets = if headless_secs.is_some() {
+                Vec::new()
+            } else {
+                cfg.targets.clone()
+            };
+            let cur_idx = if headless_secs.is_some() {
+                None
+            } else {
+                matched_idx
+            };
+            (
+                CoreViewerOptions {
+                    host_name,
+                    host_ip: ip,
+                    lan_ip: None,
+                    video_port: cli_port.unwrap_or(cfg.video_port),
+                    codec: cli_codec.unwrap_or(cfg.codec),
+                    preferred_auto_codec,
+                    fps: cli_fps.unwrap_or(cfg.fps),
+                    bitrate_mbps: cli_bitrate.unwrap_or(cfg.bitrate_mbps),
+                    fec_percent: cfg.fec_percent,
+                    req_width: 0,
+                    req_height: 0,
+                    privacy_curtain: cfg.privacy_curtain,
+                    lock_on_disconnect: cfg.lock_on_disconnect,
+                    audio_enabled: !no_audio && cfg.audio_enabled,
+                    auth_psk: cli_psk.clone().unwrap_or_else(|| cfg.auth_psk.clone()),
+                    headless_bench_secs: headless_secs,
+                    targets,
+                    current_target_idx: cur_idx,
+                    previous_target_idx: None,
+                    window_state: None,
+                    push_clipboard_on_connect: false,
+                    bridged_clipboard_text: None,
+                },
+                cur_idx,
+            )
         } else {
             let idx = if let Some(ref wanted) = cli_target {
                 match cfg
@@ -378,26 +506,45 @@ fn main() {
                 }
             };
             let t = &cfg.targets[idx];
-            CoreViewerOptions {
-                host_name: t.name.clone(),
-                host_ip: t.ip,
-                lan_ip: t.lan_ip,
-                video_port: cli_port.unwrap_or(t.port),
-                codec: cli_codec.unwrap_or(t.codec),
-                preferred_auto_codec,
-                fps: cli_fps.unwrap_or(t.fps),
-                bitrate_mbps: cli_bitrate.unwrap_or(t.bitrate_mbps),
-                fec_percent: cfg.fec_percent,
-                req_width: 0,
-                req_height: 0,
-                privacy_curtain: cfg.privacy_curtain,
-                lock_on_disconnect: cfg.lock_on_disconnect,
-                audio_enabled: !no_audio && cfg.audio_enabled,
-                auth_psk: cli_psk
-                    .clone()
-                    .unwrap_or_else(|| t.effective_psk(&cfg.auth_psk).to_owned()),
-                headless_bench_secs: headless_secs,
-            }
+            let targets = if headless_secs.is_some() {
+                Vec::new()
+            } else {
+                cfg.targets.clone()
+            };
+            let cur_idx = if headless_secs.is_some() {
+                None
+            } else {
+                Some(idx)
+            };
+            (
+                CoreViewerOptions {
+                    host_name: t.name.clone(),
+                    host_ip: t.ip,
+                    lan_ip: t.lan_ip,
+                    video_port: cli_port.unwrap_or(t.port),
+                    codec: cli_codec.unwrap_or(t.codec),
+                    preferred_auto_codec,
+                    fps: cli_fps.unwrap_or(t.fps),
+                    bitrate_mbps: cli_bitrate.unwrap_or(t.bitrate_mbps),
+                    fec_percent: cfg.fec_percent,
+                    req_width: 0,
+                    req_height: 0,
+                    privacy_curtain: cfg.privacy_curtain,
+                    lock_on_disconnect: cfg.lock_on_disconnect,
+                    audio_enabled: !no_audio && cfg.audio_enabled,
+                    auth_psk: cli_psk
+                        .clone()
+                        .unwrap_or_else(|| t.effective_psk(&cfg.auth_psk).to_owned()),
+                    headless_bench_secs: headless_secs,
+                    targets,
+                    current_target_idx: cur_idx,
+                    previous_target_idx: None,
+                    window_state: None,
+                    push_clipboard_on_connect: false,
+                    bridged_clipboard_text: None,
+                },
+                cur_idx,
+            )
         };
 
         #[cfg(target_os = "macos")]
@@ -405,22 +552,38 @@ fn main() {
         #[cfg(target_os = "linux")]
         let res = computer_mirror::linux_viewer::run_linux_viewer(opts);
 
-        if let Err(e) = res {
-            eprintln!("Viewer error: {e}");
-            #[cfg(target_os = "macos")]
-            if !loopback && headless_secs.is_none() {
-                computer_mirror::mac_viewer::show_alert(
-                    "Connection Error",
-                    &format!("{e}"),
-                    true,
-                );
+        match res {
+            Ok(ViewerExit::SwitchHost {
+                target_idx,
+                window_state,
+                bridged_clipboard_text,
+            }) => {
+                pending_switch = Some((
+                    target_idx,
+                    current_idx_for_run,
+                    window_state,
+                    bridged_clipboard_text,
+                ));
+                continue;
             }
-            #[cfg(target_os = "linux")]
-            if !loopback && headless_secs.is_none() {
-                computer_mirror::linux_viewer::show_error_linux(&format!("{e}"));
-            }
-            if loopback || headless_secs.is_some() {
-                std::process::exit(1);
+            Ok(ViewerExit::Closed) | Ok(ViewerExit::OpenLauncher) => {}
+            Err(e) => {
+                eprintln!("Viewer error: {e}");
+                #[cfg(target_os = "macos")]
+                if !loopback && headless_secs.is_none() {
+                    computer_mirror::mac_viewer::show_alert(
+                        "Connection Error",
+                        &format!("{e}"),
+                        true,
+                    );
+                }
+                #[cfg(target_os = "linux")]
+                if !loopback && headless_secs.is_none() {
+                    computer_mirror::linux_viewer::show_error_linux(&format!("{e}"));
+                }
+                if loopback || headless_secs.is_some() {
+                    std::process::exit(1);
+                }
             }
         }
         if !interactive {

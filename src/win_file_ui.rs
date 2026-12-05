@@ -201,17 +201,21 @@ unsafe fn collect_shell_items(arr: &IShellItemArray, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Shared controller coordinating background TCP file transfers, Viewer HUD banner updates,
-/// Drag & Drop uploads, and the modeless Win32 File Transfer Manager window.
-pub struct FileTransferController {
+struct FileEndpointSession {
     host_name: String,
     target_ip: Ipv4Addr,
     file_port: u16,
+    session: Option<(u64, [u8; 16])>,
+}
+
+/// Shared controller coordinating background TCP file transfers, Viewer HUD banner updates,
+/// Drag & Drop uploads, and the modeless Win32 File Transfer Manager window.
+pub struct FileTransferController {
+    endpoint: Mutex<FileEndpointSession>,
     hud_notify_msg: u32,
     bar_notify_msg: u32,
     main_hwnd: AtomicU64,
     ft_hwnd: AtomicU64,
-    session: Mutex<Option<(u64, [u8; 16])>>,
     host_dirs: Mutex<Option<HostDirs>>,
     current_remote_dir: Mutex<String>,
     parent_remote_dir: Mutex<String>,
@@ -242,14 +246,16 @@ impl FileTransferController {
         bar_notify_msg: u32,
     ) -> Arc<Self> {
         Arc::new(Self {
-            host_name,
-            target_ip,
-            file_port,
+            endpoint: Mutex::new(FileEndpointSession {
+                host_name,
+                target_ip,
+                file_port,
+                session: None,
+            }),
             hud_notify_msg,
             bar_notify_msg,
             main_hwnd: AtomicU64::new(0),
             ft_hwnd: AtomicU64::new(0),
-            session: Mutex::new(None),
             host_dirs: Mutex::new(None),
             current_remote_dir: Mutex::new(String::new()),
             parent_remote_dir: Mutex::new(String::new()),
@@ -273,15 +279,57 @@ impl FileTransferController {
     }
 
     pub fn set_session(&self, session_id: u64, nonce: [u8; 16]) {
-        let was_none = self.session.lock().unwrap().is_none();
-        *self.session.lock().unwrap() = Some((session_id, nonce));
+        let was_none = {
+            let mut ep = self.endpoint.lock().unwrap();
+            let was = ep.session.is_none();
+            ep.session = Some((session_id, nonce));
+            was
+        };
         if was_none && self.ft_hwnd.load(Ordering::Acquire) != 0 {
             self.post_ft_msg(WM_APP_FT_DONE, 0, 0);
         }
     }
 
     pub fn clear_session(&self) {
-        *self.session.lock().unwrap() = None;
+        self.endpoint.lock().unwrap().session = None;
+    }
+
+    /// Retargets the controller to a newly switched host during in-place KVM switching.
+    /// Atomically swaps endpoint + clears session so Host A's nonce can never reach Host B,
+    /// cancels any in-flight Host A transfer, and immediately clears/retargets an open window.
+    pub fn set_endpoint(&self, host_name: String, target_ip: Ipv4Addr, file_port: u16) {
+        self.cancel.store(true, Ordering::Release);
+        {
+            let mut ep = self.endpoint.lock().unwrap();
+            ep.host_name = host_name.clone();
+            ep.target_ip = target_ip;
+            ep.file_port = file_port;
+            ep.session = None;
+        }
+        *self.host_dirs.lock().unwrap() = None;
+        self.current_remote_dir.lock().unwrap().clear();
+        self.parent_remote_dir.lock().unwrap().clear();
+        self.entries.lock().unwrap().clear();
+        *self.pending_listing.lock().unwrap() = None;
+        self.list_seq.fetch_add(1, Ordering::AcqRel);
+        if self.ft_hwnd.load(Ordering::Acquire) != 0 {
+            *self.status_text.lock().unwrap() =
+                format!("{host_name} 호스트에 연결 중입니다. 연결되면 목록을 자동으로 불러옵니다.");
+            self.post_ft_msg(WM_APP_FT_LIST_READY, 0, 0);
+            self.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
+        }
+    }
+
+    fn endpoint_name(&self) -> String {
+        self.endpoint.lock().unwrap().host_name.clone()
+    }
+
+    /// Atomically snapshots `(target_ip, file_port, session_id, nonce)` under one lock so a
+    /// background TCP transfer worker can never pair Host A's session nonce with Host B's IP.
+    fn active_connection_snapshot(&self) -> Option<(Ipv4Addr, u16, u64, [u8; 16])> {
+        let ep = self.endpoint.lock().unwrap();
+        let (sid, nonce) = ep.session?;
+        Some((ep.target_ip, ep.file_port, sid, nonce))
     }
 
     pub fn is_busy(&self) -> bool {
@@ -426,9 +474,9 @@ impl FileTransferController {
                 bold_font,
             }));
 
+            let ep_name = self.endpoint_name();
             let title = wide(&format!(
-                "Computer Mirror v2 · 파일 전송 ({})   —   드래그앤드랍 지원",
-                self.host_name
+                "Computer Mirror v2 · 파일 전송 ({ep_name})   —   드래그앤드랍 지원"
             ));
             let hwnd = CreateWindowExW(
                 WS_EX_ACCEPTFILES,
@@ -469,7 +517,7 @@ impl FileTransferController {
 
     /// Requests a remote directory listing asynchronously (defaulting to host's recv folder on first open).
     pub fn request_list_dir(self: &Arc<Self>, target_path: Option<String>) {
-        let Some((sid, nonce)) = *self.session.lock().unwrap() else {
+        let Some((target_ip, file_port, sid, nonce)) = self.active_connection_snapshot() else {
             *self.status_text.lock().unwrap() =
                 "원격 호스트 연결 대기 중입니다. 연결되면 자동으로 목록을 불러옵니다.".into();
             self.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
@@ -479,18 +527,21 @@ impl FileTransferController {
         let seq = self.list_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let me = self.clone();
         std::thread::spawn(move || {
-            let mut client = match FileTransferClient::connect(me.target_ip, me.file_port, sid, nonce) {
+            let mut client = match FileTransferClient::connect(target_ip, file_port, sid, nonce) {
                 Ok(c) => c,
                 Err(e) => {
                     if me.list_seq.load(Ordering::Acquire) == seq {
                         *me.status_text.lock().unwrap() =
-                            format!("파일 서버 연결 실패 (TCP {}): {e}", me.file_port);
+                            format!("파일 서버 연결 실패 (TCP {file_port}): {e}");
                         me.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
                     }
                     return;
                 }
             };
             let dirs = client.host_dirs.clone();
+            if me.list_seq.load(Ordering::Acquire) != seq {
+                return;
+            }
             *me.host_dirs.lock().unwrap() = Some(dirs.clone());
 
             let req = match target_path {
@@ -551,7 +602,7 @@ impl FileTransferController {
         if paths.is_empty() {
             return;
         }
-        let Some((sid, nonce)) = *self.session.lock().unwrap() else {
+        let Some((target_ip, file_port, sid, nonce)) = self.active_connection_snapshot() else {
             let msg = "원격 호스트와 연결된 후 파일을 전송할 수 있습니다.".to_owned();
             *self.status_text.lock().unwrap() = msg.clone();
             self.set_banner(format!("⚠ {msg}"), Some(Duration::from_secs(4)));
@@ -580,7 +631,7 @@ impl FileTransferController {
         std::thread::spawn(move || {
             let res = (|| {
                 let mut client =
-                    FileTransferClient::connect(me.target_ip, me.file_port, sid, nonce)?;
+                    FileTransferClient::connect(target_ip, file_port, sid, nonce)?;
                 client.upload_paths(&paths, &dest_dir, &me.cancel, &mut |p: TransferProgress| {
                     let pct = ((p.done_bytes.saturating_mul(100)) / p.total_bytes.max(1)).min(100) as u32;
                     me.progress_pct.store(pct, Ordering::Relaxed);
@@ -646,7 +697,7 @@ impl FileTransferController {
         if remote_paths.is_empty() {
             return;
         }
-        let Some((sid, nonce)) = *self.session.lock().unwrap() else {
+        let Some((target_ip, file_port, sid, nonce)) = self.active_connection_snapshot() else {
             *self.status_text.lock().unwrap() = "원격 호스트와 연결되어 있지 않습니다.".into();
             self.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
             return;
@@ -667,7 +718,7 @@ impl FileTransferController {
         std::thread::spawn(move || {
             let res = (|| {
                 let mut client =
-                    FileTransferClient::connect(me.target_ip, me.file_port, sid, nonce)?;
+                    FileTransferClient::connect(target_ip, file_port, sid, nonce)?;
                 client.download_paths(&remote_paths, &local_dir, &me.cancel, &mut |p| {
                     let pct = ((p.done_bytes.saturating_mul(100)) / p.total_bytes.max(1)).min(100) as u32;
                     me.progress_pct.store(pct, Ordering::Relaxed);
@@ -957,11 +1008,16 @@ unsafe fn populate_remote_list(hwnd: HWND, ctrl: &FileTransferController) {
     }
 
     let cur = ctrl.current_remote_dir.lock().unwrap().clone();
+    let ep_name = ctrl.endpoint_name();
     let display_path = if cur.is_empty() {
-        format!("{} · 빠른 액세스 / 드라이브", ctrl.host_name)
+        format!("{ep_name} · 빠른 액세스 / 드라이브")
     } else {
         cur
     };
+    SetWindowTextW(
+        hwnd,
+        wide(&format!("Computer Mirror v2 · 파일 전송 ({ep_name})   —   드래그앤드랍 지원")).as_ptr(),
+    );
     SetWindowTextW(GetDlgItem(hwnd, ID_EDIT_REMOTE_PATH), wide(&display_path).as_ptr());
 
     let lv = GetDlgItem(hwnd, ID_LIST_REMOTE);
