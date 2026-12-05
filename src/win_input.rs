@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub struct NativeInput {
     simulate: bool,
     buttons: u8,
+    last_abs_pos: Option<(i32, i32, Instant)>,
     pressed_keys: HashSet<(u16, u16, bool)>, // (scancode, vk, extended)
     pub monitor_left: i32,
     pub monitor_top: i32,
@@ -180,6 +181,7 @@ impl NativeInput {
         Self {
             simulate,
             buttons: 0,
+            last_abs_pos: None,
             pressed_keys: HashSet::new(),
             monitor_left: left,
             monitor_top: top,
@@ -215,6 +217,7 @@ impl NativeInput {
         self.monitor_top = top;
         self.monitor_width = width.max(1);
         self.monitor_height = height.max(1);
+        self.last_abs_pos = None;
     }
 
     fn send_mouse_raw(&mut self, flags: u32, dx: i32, dy: i32, data: i32) -> bool {
@@ -268,35 +271,80 @@ impl NativeInput {
         }
     }
 
-    pub fn apply_mouse(&mut self, pkt: &MousePacket) -> bool {
-        let mut flags = 0u32;
-        let (dx, dy) = if (pkt.flags & MOUSE_FLAG_REL) != 0 {
-            if pkt.dx != 0 || pkt.dy != 0 {
-                flags |= MOUSEEVENTF_MOVE;
-            }
-            (i32::from(pkt.dx), i32::from(pkt.dy))
-        } else if (pkt.flags & MOUSE_FLAG_ABS) != 0 {
-            flags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-            self.map_to_virtual_desktop(pkt.x_norm, pkt.y_norm)
-        } else {
-            (0, 0)
-        };
+    /// Builds the ordered `(dwFlags, dx, dy)` sequence for mouse movement + primary button edges.
+    ///
+    /// Keeping movement (`MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`)
+    /// strictly separate from button edges (`MOUSEEVENTF_LEFTDOWN`/`LEFTUP`/etc.) — and omitting
+    /// redundant `MOVE` events when a stationary click arrives at the exact same virtual coordinate —
+    /// prevents Windows 11's XAML taskbar (`Shell_TrayWnd`) from consuming the first click as a
+    /// synthetic pointer move/hover activation.
+    fn plan_mouse_events(
+        &mut self,
+        pkt: &MousePacket,
+        abs_coords: Option<(i32, i32)>,
+        now: Instant,
+    ) -> ([Option<(u32, i32, i32)>; 2], u8) {
+        let mut ops: [Option<(u32, i32, i32)>; 2] = [None, None];
+        let mut idx = 0usize;
 
+        if (pkt.flags & MOUSE_FLAG_REL) != 0 {
+            if pkt.dx != 0 || pkt.dy != 0 {
+                self.last_abs_pos = None;
+                ops[idx] = Some((MOUSEEVENTF_MOVE, i32::from(pkt.dx), i32::from(pkt.dy)));
+                idx += 1;
+            }
+        } else if let Some((vx, vy)) = abs_coords {
+            let same_recent = self.last_abs_pos.is_some_and(|(lx, ly, ts)| {
+                lx == vx && ly == vy && now.saturating_duration_since(ts) < Duration::from_millis(500)
+            });
+            if !same_recent {
+                self.last_abs_pos = Some((vx, vy, now));
+                ops[idx] = Some((
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    vx,
+                    vy,
+                ));
+                idx += 1;
+            } else {
+                self.last_abs_pos = Some((vx, vy, now));
+            }
+        }
+
+        let mut btn_flags = 0u32;
         for (bit, down, up) in [
             (1u8, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
             (2u8, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
             (4u8, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         ] {
             if (pkt.buttons ^ self.buttons) & bit != 0 {
-                flags |= if pkt.buttons & bit != 0 { down } else { up };
+                btn_flags |= if pkt.buttons & bit != 0 { down } else { up };
             }
         }
+        if btn_flags != 0 {
+            ops[idx] = Some((btn_flags, 0, 0));
+        }
+
+        let next_primary = (self.buttons & !7) | (pkt.buttons & 7);
+        (ops, next_primary)
+    }
+
+    pub fn apply_mouse(&mut self, pkt: &MousePacket) -> bool {
+        let abs_coords = if (pkt.flags & MOUSE_FLAG_REL) == 0 && (pkt.flags & MOUSE_FLAG_ABS) != 0 {
+            Some(self.map_to_virtual_desktop(pkt.x_norm, pkt.y_norm))
+        } else {
+            None
+        };
+        let (ops, next_primary) = self.plan_mouse_events(pkt, abs_coords, Instant::now());
 
         let mut ok = true;
-        if flags != 0 {
-            ok &= self.send_mouse_raw(flags, dx, dy, 0);
+        for (flags, dx, dy) in ops.into_iter().flatten() {
+            let sent = self.send_mouse_raw(flags, dx, dy, 0);
+            if !sent && (flags & MOUSEEVENTF_MOVE) != 0 {
+                self.last_abs_pos = None;
+            }
+            ok &= sent;
         }
-        self.buttons = (self.buttons & !7) | (pkt.buttons & 7);
+        self.buttons = next_primary;
 
         for (mask, xbtn) in [(8u8, 1i32), (16u8, 2i32)] {
             if (self.buttons ^ pkt.buttons) & mask != 0 {
@@ -371,6 +419,7 @@ impl NativeInput {
     }
 
     pub fn release_all(&mut self) {
+        self.last_abs_pos = None;
         if self.buttons != 0 {
             let release = MousePacket {
                 seq: 0,
@@ -577,5 +626,82 @@ mod tests {
         inp.release_all();
         assert!(inp.pressed_keys.is_empty());
         assert!(!inp.is_ctrl_alt_held());
+    }
+
+    #[test]
+    fn mouse_move_and_button_edges_are_separated_and_stationary_clicks_omit_move() {
+        let mut inp = NativeInput::new(true, 0, 0, 1920, 1080);
+        let t0 = Instant::now();
+        let mv = MousePacket {
+            seq: 1,
+            x_norm: 32768,
+            y_norm: 64500,
+            dx: 0,
+            dy: 0,
+            buttons: 0,
+            wheel_v: 0,
+            wheel_h: 0,
+            flags: MOUSE_FLAG_ABS,
+        };
+        let (ops1, next1) = inp.plan_mouse_events(&mv, Some((32768, 64500)), t0);
+        inp.buttons = next1;
+        assert_eq!(
+            ops1,
+            [
+                Some((
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    32768,
+                    64500
+                )),
+                None
+            ]
+        );
+
+        // Stationary left-click right after moving must NOT re-send MOVE!
+        let down = MousePacket {
+            seq: 2,
+            buttons: 1,
+            ..mv
+        };
+        let (ops2, next2) =
+            inp.plan_mouse_events(&down, Some((32768, 64500)), t0 + Duration::from_millis(20));
+        inp.buttons = next2;
+        assert_eq!(ops2, [Some((MOUSEEVENTF_LEFTDOWN, 0, 0)), None]);
+
+        // Release at a slightly shifted pixel splits MOVE first, LEFTUP second (never combined!).
+        let up = MousePacket {
+            seq: 3,
+            buttons: 0,
+            ..mv
+        };
+        let (ops3, next3) =
+            inp.plan_mouse_events(&up, Some((32800, 64500)), t0 + Duration::from_millis(40));
+        inp.buttons = next3;
+        assert_eq!(
+            ops3,
+            [
+                Some((
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    32800,
+                    64500
+                )),
+                Some((MOUSEEVENTF_LEFTUP, 0, 0)),
+            ]
+        );
+
+        // After >500ms idle (e.g. if local mouse moved), re-syncs MOVE separately before LEFTDOWN.
+        let (ops4, _) =
+            inp.plan_mouse_events(&down, Some((32800, 64500)), t0 + Duration::from_millis(800));
+        assert_eq!(
+            ops4,
+            [
+                Some((
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    32800,
+                    64500
+                )),
+                Some((MOUSEEVENTF_LEFTDOWN, 0, 0)),
+            ]
+        );
     }
 }

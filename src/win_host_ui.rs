@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
-    LRESULT, POINT, WPARAM,
+    LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -317,23 +317,33 @@ unsafe fn sync_curtain_visibility(tray_hwnd: HWND, ctrl: &HostUiController) {
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640);
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480);
         // Verify WDA_EXCLUDEFROMCAPTURE before showing so DXGI NEVER captures black!
-        // Avoids unnecessary 2s DWM pokes when affinity is already set, and treats transient
-        // failures (e.g. LockWorkStation / UAC secure desktop) as temporary rather than permanent.
+        // Avoids unnecessary 2s DWM/Z-order pokes when affinity, visibility, and rect are already
+        // up to date (repeated SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW) every 2s can interfere
+        // with Windows 11's XAML taskbar hit-testing and cause two-click symptoms).
         let mut cur_affinity: u32 = 0;
         let affinity_ok = (GetWindowDisplayAffinity(curtain, &mut cur_affinity) != 0
             && cur_affinity == WDA_EXCLUDEFROMCAPTURE)
             || SetWindowDisplayAffinity(curtain, WDA_EXCLUDEFROMCAPTURE) != 0;
         if affinity_ok {
             ctrl.curtain_supported.store(true, Ordering::Release);
-            SetWindowPos(
-                curtain,
-                HWND_TOPMOST,
-                vx,
-                vy,
-                vw,
-                vh,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            let mut cur_rect = RECT::default();
+            let already_positioned = IsWindowVisible(curtain) != 0
+                && GetWindowRect(curtain, &mut cur_rect) != 0
+                && cur_rect.left == vx
+                && cur_rect.top == vy
+                && (cur_rect.right - cur_rect.left) == vw
+                && (cur_rect.bottom - cur_rect.top) == vh;
+            if !already_positioned {
+                SetWindowPos(
+                    curtain,
+                    HWND_TOPMOST,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                );
+            }
             SetTimer(tray_hwnd, CURTAIN_TIMER_ID, 2000, None);
         } else {
             // Keep retry timer armed while session/grace curtain is desired (e.g. while on
