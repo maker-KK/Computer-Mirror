@@ -1,6 +1,6 @@
 [package]
 name = "computer-mirror"
-version = "2.1.2"
+version = "2.1.3"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Ultra-low-latency native remote desktop across Windows (x64/ARM64), macOS (Apple Silicon/Intel), and Ubuntu Linux (x64/ARM64) with HW video codecs, Reed-Solomon FEC, 48 kHz audio, and bidirectional file transfer"

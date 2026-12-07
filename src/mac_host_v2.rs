@@ -854,7 +854,8 @@ pub fn run() -> io::Result<()> {
     unsafe { cm_mac_gpu_name(gpu_buf.as_mut_ptr(), gpu_buf.len()) };
     let gpu = unsafe { CStr::from_ptr(gpu_buf.as_ptr()).to_string_lossy() };
     mac_log(&format!(
-        "Computer Mirror v2.0 macOS Native Host listening on {bind_ip} (video UDP {video_port}, ctrl UDP {ctrl_port}, file TCP {}, GPU={gpu}, loopback={loopback}, psk={}, screen_ok={screen_ok}, access_ok={access_ok}, lock_on_disc={}, audio={} [{}])",
+        "Computer Mirror v{} macOS Native Host listening on {bind_ip} (video UDP {video_port}, ctrl UDP {ctrl_port}, file TCP {}, GPU={gpu}, loopback={loopback}, psk={}, screen_ok={screen_ok}, access_ok={access_ok}, lock_on_disc={}, audio={} [{}])",
+        env!("CARGO_PKG_VERSION"),
         cfg.file_port,
         if cfg.auth_psk.is_empty() { "off" } else { "hmac-sha256" },
         cfg.lock_on_disconnect,

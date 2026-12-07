@@ -56,6 +56,7 @@ const TIMER_SHIFT_SYNC: usize = 9001;
 #[link(name = "imm32")]
 extern "system" {
     fn ImmAssociateContext(hwnd: HWND, himc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn ImmGetVirtualKey(hwnd: HWND) -> u32;
 }
 
 const BAR_BASE_HEIGHT_PX: i32 = 34;
@@ -331,6 +332,7 @@ struct ViewerShared {
     bar_popup_open: AtomicBool,
     remote_lshift_down: AtomicBool,
     remote_rshift_down: AtomicBool,
+    hangul_saw_down: AtomicBool,
     fullscreen_saved_style: AtomicU32,
     fullscreen_saved_rect: Mutex<RECT>,
     alt_pan_dragging: AtomicBool,
@@ -406,6 +408,7 @@ impl ViewerShared {
         self.mouse_buttons.store(0, Ordering::Relaxed);
         self.remote_lshift_down.store(false, Ordering::Relaxed);
         self.remote_rshift_down.store(false, Ordering::Relaxed);
+        self.hangul_saw_down.store(false, Ordering::Relaxed);
         self.keys.lock().unwrap().reset();
         if let Some(s) = sess {
             if suppress_lock {
@@ -465,6 +468,7 @@ impl ViewerShared {
         self.mouse_buttons.store(0, Ordering::Relaxed);
         self.remote_lshift_down.store(false, Ordering::Relaxed);
         self.remote_rshift_down.store(false, Ordering::Relaxed);
+        self.hangul_saw_down.store(false, Ordering::Relaxed);
         let Some((nonce, sock)) = self.active_session_sock() else {
             return;
         };
@@ -852,6 +856,7 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
         bar_popup_open: AtomicBool::new(false),
         remote_lshift_down: AtomicBool::new(false),
         remote_rshift_down: AtomicBool::new(false),
+        hangul_saw_down: AtomicBool::new(false),
         fullscreen_saved_style: AtomicU32::new(0),
         fullscreen_saved_rect: Mutex::new(RECT::default()),
         alt_pan_dragging: AtomicBool::new(false),
@@ -1319,6 +1324,7 @@ fn control_loop(
                 shared.keys.lock().unwrap().reset();
                 shared.remote_lshift_down.store(false, Ordering::Relaxed);
                 shared.remote_rshift_down.store(false, Ordering::Relaxed);
+                shared.hangul_saw_down.store(false, Ordering::Relaxed);
                 shared.file_ui.clear_session();
                 let hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
                 if !hwnd.is_null() {
@@ -1427,6 +1433,7 @@ fn control_loop(
                         shared.keys.lock().unwrap().reset();
                         shared.remote_lshift_down.store(false, Ordering::Relaxed);
                         shared.remote_rshift_down.store(false, Ordering::Relaxed);
+                        shared.hangul_saw_down.store(false, Ordering::Relaxed);
                         last_cursor_seq = 0;
                         // Publish audio_session_id BEFORE `shared.session` so early CMA2 packets never race.
                         shared
@@ -4243,10 +4250,18 @@ unsafe extern "system" fn viewer_wndproc(
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_repeat = is_down && (((lp >> 30) & 1) != 0);
-            let raw_vk = (wp & 0xFFFF) as u16;
+            let mut raw_vk = (wp & 0xFFFF) as u16;
             let raw_scan = ((lp >> 16) & 0xFF) as u16;
             let raw_ext = ((lp >> 24) & 1) != 0;
-            let (vk, scancode, extended) = normalize_win32_key(raw_vk, raw_scan, raw_ext);
+            if raw_vk == VK_PROCESSKEY {
+                let real_vk = ImmGetVirtualKey(hwnd) as u16;
+                if real_vk != 0 && real_vk != VK_PROCESSKEY {
+                    raw_vk = real_vk;
+                }
+            }
+            let e038_is_hangul = raw_ext && raw_scan == 0x38 && system_maps_e038_to_hangul();
+            let (vk, scancode, extended) =
+                normalize_win32_key(raw_vk, raw_scan, raw_ext, e038_is_hangul);
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             let shift = GetKeyState(VK_SHIFT as i32) < 0;
             let alt = GetKeyState(VK_MENU as i32) < 0;
@@ -4454,6 +4469,16 @@ unsafe extern "system" fn viewer_wndproc(
                 sync_shift_modifiers(hwnd, shared, false);
             }
 
+            if vk == VK_HANGUL && should_synthesize_hangul_down(&shared.hangul_saw_down, is_down) {
+                // Some Korean 103/106-key keyboards emit WM_KEYUP(VK_HANGUL) without a prior
+                // WM_KEYDOWN (PS/2 make-only 0xF2 quirk). Synthesize the matching keydown first.
+                shared.send_key(KeyEvent {
+                    flags: KEY_FLAG_DOWN,
+                    scancode: 0,
+                    vk: VK_HANGUL,
+                });
+            }
+
             let mut flags = 0u8;
             if is_down {
                 flags |= KEY_FLAG_DOWN;
@@ -4491,15 +4516,68 @@ unsafe extern "system" fn viewer_wndproc(
     }
 }
 
+/// Tracks whether `WM_KEYDOWN(VK_HANGUL)` was seen prior to `WM_KEYUP(VK_HANGUL)`.
+/// Returns `true` ONLY on a keyup-only event so the caller synthesizes the missing keydown.
+fn should_synthesize_hangul_down(saw_down: &AtomicBool, is_down: bool) -> bool {
+    if is_down {
+        saw_down.store(true, Ordering::Relaxed);
+        false
+    } else {
+        !saw_down.swap(false, Ordering::Relaxed)
+    }
+}
+
+/// Returns true when the current or any installed Windows keyboard layout maps the Right-Alt
+/// physical position (`0xE038`) to `VK_HANGUL` (Korean 101-key Type 1 laptops).
+///
+/// Always false on US/European/103-key-only systems so `Right Alt` / `AltGr` is preserved.
+/// Also preserves European `AltGr` (`LCtrl` + `0xE038`) when a trilingual user is actively
+/// typing in a non-Korean layout.
+unsafe fn system_maps_e038_to_hangul() -> bool {
+    const MAPVK_VSC_TO_VK_EX: u32 = 3;
+    if MapVirtualKeyW(0xE038, MAPVK_VSC_TO_VK_EX) as u16 == VK_HANGUL {
+        return true;
+    }
+    if GetKeyState(VK_LCONTROL as i32) < 0 {
+        return false;
+    }
+    let count = GetKeyboardLayoutList(0, null_mut());
+    if count > 0 {
+        let mut layouts = vec![null_mut(); count as usize];
+        let got = GetKeyboardLayoutList(count, layouts.as_mut_ptr());
+        for &hkl in layouts.iter().take(got.max(0) as usize) {
+            if MapVirtualKeyExW(0xE038, MAPVK_VSC_TO_VK_EX, hkl) as u16 == VK_HANGUL {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Normalizes Win32 `WM_KEYDOWN`/`WM_KEYUP` virtual-key codes, hardware scancodes, and extended
 /// flags so Left/Right Shift, Left/Right Ctrl/Alt, and Korean Hangul/Hanja always reach remote
 /// Windows/macOS/Linux hosts unambiguously.
-fn normalize_win32_key(vk: u16, scancode: u16, extended: bool) -> (u16, u16, bool) {
-    // Korean Hangul / Hanja keys (101-key Type 1 Right-Alt = VK_HANGUL, 103-key = 0x72/0xF2).
-    if vk == VK_HANGUL || (!extended && (scancode == 0x72 || scancode == 0xF2)) {
+fn normalize_win32_key(
+    vk: u16,
+    scancode: u16,
+    extended: bool,
+    e038_is_hangul: bool,
+) -> (u16, u16, bool) {
+    // Korean Hangul / Hanja keys:
+    // - Explicit VK_HANGUL (0x15)
+    // - Dedicated 103/106-key Hangul scancodes 0x72 / 0xF2 (extended or not)
+    // - Korean 101-key Type 1 Right-Alt physical key (E0 38) when any installed layout maps
+    //   0xE038 -> VK_HANGUL OR Windows TSF/IME wrapped E0 38 in VK_PROCESSKEY (0xE5).
+    //   This guarantees Hangul NEVER leaks VK_RMENU / macOS Right Option (which would trigger
+    //   macOS Double-Tap Option shortcuts such as Claude Desktop Quick Entry).
+    if vk == VK_HANGUL
+        || scancode == 0x72
+        || scancode == 0xF2
+        || (extended && scancode == 0x38 && (e038_is_hangul || vk == VK_PROCESSKEY))
+    {
         return (VK_HANGUL, 0, false);
     }
-    if vk == VK_HANJA || (!extended && (scancode == 0x71 || scancode == 0xF1)) {
+    if vk == VK_HANJA || scancode == 0x71 || scancode == 0xF1 {
         return (VK_HANJA, 0, false);
     }
     // Shift keys MUST never carry the extended bit (Windows MapVirtualKeyW(0xE036) == 0).
@@ -4656,13 +4734,35 @@ mod tests {
 
     #[test]
     fn normalize_win32_key_handles_shifts_and_korean_hangul() {
-        assert_eq!(normalize_win32_key(VK_SHIFT, 0x2A, false), (VK_LSHIFT, 0x2A, false));
-        assert_eq!(normalize_win32_key(VK_SHIFT, 0x36, true), (VK_RSHIFT, 0x36, false));
-        assert_eq!(normalize_win32_key(VK_SHIFT, 0x36, false), (VK_RSHIFT, 0x36, false));
-        assert_eq!(normalize_win32_key(VK_HANGUL, 0x38, true), (VK_HANGUL, 0, false));
-        assert_eq!(normalize_win32_key(0xFF, 0x72, false), (VK_HANGUL, 0, false));
-        assert_eq!(normalize_win32_key(VK_CONTROL, 0x1D, true), (VK_RCONTROL, 0x1D, true));
-        assert_eq!(normalize_win32_key(VK_CONTROL, 0x1D, false), (VK_LCONTROL, 0x1D, false));
+        assert_eq!(normalize_win32_key(VK_SHIFT, 0x2A, false, false), (VK_LSHIFT, 0x2A, false));
+        assert_eq!(normalize_win32_key(VK_SHIFT, 0x36, true, false), (VK_RSHIFT, 0x36, false));
+        assert_eq!(normalize_win32_key(VK_SHIFT, 0x36, false, false), (VK_RSHIFT, 0x36, false));
+        assert_eq!(normalize_win32_key(VK_HANGUL, 0x38, true, true), (VK_HANGUL, 0, false));
+        assert_eq!(normalize_win32_key(0xFF, 0x72, false, false), (VK_HANGUL, 0, false));
+        assert_eq!(normalize_win32_key(0xFF, 0xF2, true, false), (VK_HANGUL, 0, false));
+        assert_eq!(normalize_win32_key(0xFF, 0x71, true, false), (VK_HANJA, 0, false));
+        // Korean 101-key Type 1 E0 38 must NEVER leak VK_RMENU (macOS Right Option) even if
+        // active thread HKL is en-US or Windows TSF emits VK_MENU / VK_PROCESSKEY!
+        assert_eq!(normalize_win32_key(VK_MENU, 0x38, true, true), (VK_HANGUL, 0, false));
+        assert_eq!(normalize_win32_key(VK_RMENU, 0x38, true, true), (VK_HANGUL, 0, false));
+        assert_eq!(normalize_win32_key(VK_PROCESSKEY, 0x38, true, false), (VK_HANGUL, 0, false));
+        // Left Alt on Korean Type 1 MUST remain Left Alt!
+        assert_eq!(normalize_win32_key(VK_MENU, 0x38, false, true), (VK_LMENU, 0x38, false));
+        // Right Alt / AltGr on US/European layouts MUST remain Right Alt!
+        assert_eq!(normalize_win32_key(VK_MENU, 0x38, true, false), (VK_RMENU, 0x38, true));
+        assert_eq!(normalize_win32_key(VK_HANJA, 0x1D, true, true), (VK_HANJA, 0, false));
+        assert_eq!(normalize_win32_key(VK_CONTROL, 0x1D, true, true), (VK_RCONTROL, 0x1D, true));
+        assert_eq!(normalize_win32_key(VK_CONTROL, 0x1D, false, false), (VK_LCONTROL, 0x1D, false));
+
+        // Verify hangul_saw_down helper handles normal down->up, keyup-only 0xF2, and reset.
+        let saw_down = AtomicBool::new(false);
+        assert!(!should_synthesize_hangul_down(&saw_down, true));
+        assert!(!should_synthesize_hangul_down(&saw_down, false));
+        assert!(should_synthesize_hangul_down(&saw_down, false));
+        assert!(should_synthesize_hangul_down(&saw_down, false));
+        assert!(!should_synthesize_hangul_down(&saw_down, true));
+        saw_down.store(false, Ordering::Relaxed);
+        assert!(should_synthesize_hangul_down(&saw_down, false));
     }
 
     #[test]

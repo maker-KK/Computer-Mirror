@@ -94,9 +94,10 @@ typedef void (*CmMacAudioCallback)(
 
 static uint64_t cm_monotonic_us(void) {
     static mach_timebase_info_data_t tb = {0, 0};
-    if (tb.denom == 0) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
         mach_timebase_info(&tb);
-    }
+    });
     uint64_t t = mach_absolute_time();
     // Avoid overflow by dividing/multiplying carefully
     uint64_t ns = (t / tb.denom) * tb.numer + ((t % tb.denom) * tb.numer) / tb.denom;
@@ -164,6 +165,127 @@ void cm_mac_set_audio_enabled(uint8_t enabled) {
     atomic_store(&g_mac_audio_enabled, enabled != 0);
 }
 
+static NSString *cm_mac_app_version(void) {
+    static NSString *ver = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        id v = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+            ver = [(NSString *)v copy];
+        } else {
+            ver = @"2.1.3";
+        }
+    });
+    return ver;
+}
+
+@interface CmTsmNudgePanel : NSPanel
+@end
+
+@implementation CmTsmNudgePanel
+- (BOOL)canBecomeKeyWindow {
+    return YES;
+}
+- (void)keyDown:(NSEvent *)event {
+    (void)event; // Suppress NSBeep if a key arrives during the 25ms TSM nudge.
+}
+@end
+
+static int g_tis_observer_token = 0;
+static atomic_uint_fast64_t g_tis_change_seq = 0;
+static atomic_uint_fast64_t g_hangul_toggle_gen = 0;
+static atomic_int g_hotkey60_fail_streak = 0;
+static atomic_uint_fast64_t g_hotkey60_cooldown_until_us = 0;
+static NSString *g_tis_last_id_main = nil;           // main thread only
+static CmTsmNudgePanel *g_tsm_nudge_panel = nil;     // main thread only
+static NSRunningApplication *g_tsm_restore_app = nil; // main thread only
+static uint64_t g_tsm_nudge_seq_main = 0;            // main thread only
+
+static NSString *cm_copy_current_tis_id_on_main(void) {
+    TISInputSourceRef cur = TISCopyCurrentKeyboardInputSource();
+    if (!cur) return nil;
+    CFStringRef cid = (CFStringRef)TISGetInputSourceProperty(cur, kTISPropertyInputSourceID);
+    NSString *res = cid ? [(__bridge NSString *)cid copy] : nil;
+    CFRelease(cur);
+    return res;
+}
+
+static void cm_tis_changed_callback(
+    CFNotificationCenterRef center,
+    void *observer,
+    CFNotificationName name,
+    const void *object,
+    CFDictionaryRef userInfo
+) {
+    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
+    @autoreleasepool {
+        atomic_fetch_add_explicit(&g_tis_change_seq, 1, memory_order_release);
+        if ([NSThread isMainThread]) {
+            g_tis_last_id_main = cm_copy_current_tis_id_on_main();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                g_tis_last_id_main = cm_copy_current_tis_id_on_main();
+            });
+        }
+    }
+}
+
+static void cm_init_tis_observer_on_main(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        g_tis_last_id_main = cm_copy_current_tis_id_on_main();
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDistributedCenter(),
+            &g_tis_observer_token,
+            cm_tis_changed_callback,
+            kTISNotifySelectedKeyboardInputSourceChanged,
+            NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately
+        );
+    });
+}
+
+static void cm_tsm_restore_focus_on_main(NSRunningApplication *restore) {
+    if (restore && !restore.terminated) {
+        if (@available(macOS 14.0, *)) {
+            [NSApp yieldActivationToApplication:restore];
+            [restore activateWithOptions:0];
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [restore activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+        }
+    } else if (NSApp != nil) {
+        [NSApp hide:nil];
+    }
+}
+
+static void cm_tsm_nudge_cancel_on_main(void) {
+    g_tsm_nudge_seq_main++;
+    bool was_active = (g_tsm_nudge_panel && g_tsm_nudge_panel.isVisible) || (g_tsm_restore_app != nil);
+    if (g_tsm_nudge_panel) {
+        [g_tsm_nudge_panel orderOut:nil];
+    }
+    NSRunningApplication *restore = g_tsm_restore_app;
+    g_tsm_restore_app = nil;
+    if (was_active) {
+        cm_tsm_restore_focus_on_main(restore);
+    }
+}
+
+static void cm_tis_teardown_on_main(void) {
+    atomic_fetch_add_explicit(&g_hangul_toggle_gen, 1, memory_order_acq_rel);
+    cm_tsm_nudge_cancel_on_main();
+    g_tsm_nudge_panel = nil;
+    CFNotificationCenterRemoveObserver(
+        CFNotificationCenterGetDistributedCenter(),
+        &g_tis_observer_token,
+        kTISNotifySelectedKeyboardInputSourceChanged,
+        NULL
+    );
+}
+
 void cm_mac_set_status_text(const char *utf8) {
     if (!utf8) return;
     @autoreleasepool {
@@ -172,7 +294,7 @@ void cm_mac_set_status_text(const char *utf8) {
         dispatch_async(dispatch_get_main_queue(), ^{
             g_mac_status_text = str;
             if (g_item_status) {
-                g_item_status.title = [NSString stringWithFormat:@"Computer Mirror v2.0 · %@", str];
+                g_item_status.title = [NSString stringWithFormat:@"Computer Mirror v%@ · %@", cm_mac_app_version(), str];
             }
         });
     }
@@ -214,10 +336,10 @@ void cm_mac_lock_screen(void) {
             g_status_item.button.title = (scr && acc) ? @"CM2" : @"CM2!";
         }
         g_status_item.button.toolTip = (scr && acc)
-            ? @"Computer Mirror v2.0 Native Host"
-            : @"Computer Mirror v2.0 — 권한 설정 필요 (클릭)";
+            ? [NSString stringWithFormat:@"Computer Mirror v%@ Native Host", cm_mac_app_version()]
+            : [NSString stringWithFormat:@"Computer Mirror v%@ — 권한 설정 필요 (클릭)", cm_mac_app_version()];
     }
-    g_item_status.title = [NSString stringWithFormat:@"Computer Mirror v2.0 · %@", g_mac_status_text ?: @"대기 중"];
+    g_item_status.title = [NSString stringWithFormat:@"Computer Mirror v%@ · %@", cm_mac_app_version(), g_mac_status_text ?: @"대기 중"];
     g_item_screen.title = scr
         ? @"화면 녹화 권한: 허용됨 ✓"
         : @"화면 녹화 권한: 필요 (클릭하여 설정 열기)";
@@ -233,6 +355,7 @@ void cm_mac_lock_screen(void) {
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     cm_init_cursor_refs_on_main();
+    cm_init_tis_observer_on_main();
 
     g_status_item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     if (g_status_item.button) {
@@ -243,13 +366,13 @@ void cm_mac_lock_screen(void) {
         } else {
             g_status_item.button.title = @"CM2";
         }
-        g_status_item.button.toolTip = @"Computer Mirror v2.0 Native Host";
+        g_status_item.button.toolTip = [NSString stringWithFormat:@"Computer Mirror v%@ Native Host", cm_mac_app_version()];
     }
 
     g_status_menu = [[NSMenu alloc] initWithTitle:@"Computer Mirror"];
     g_status_menu.delegate = self;
 
-    g_item_status = [[NSMenuItem alloc] initWithTitle:@"Computer Mirror v2.0 · 대기 중" action:nil keyEquivalent:@""];
+    g_item_status = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Computer Mirror v%@ · 대기 중", cm_mac_app_version()] action:nil keyEquivalent:@""];
     g_item_status.enabled = NO;
     [g_status_menu addItem:g_item_status];
     [g_status_menu addItem:[NSMenuItem separatorItem]];
@@ -337,6 +460,7 @@ void cm_mac_lock_screen(void) {
 - (void)quitHost:(id)sender {
     (void)sender;
     atomic_store(&g_mac_shutdown, true);
+    cm_tis_teardown_on_main();
     [NSApp stop:nil];
     NSEvent *ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
                                      location:NSZeroPoint
@@ -353,6 +477,7 @@ void cm_mac_lock_screen(void) {
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
     atomic_store(&g_mac_shutdown, true);
+    cm_tis_teardown_on_main();
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
@@ -375,8 +500,10 @@ void cm_mac_run_app_loop(void) {
 }
 
 void cm_mac_stop_app_loop(void) {
+    atomic_fetch_add_explicit(&g_hangul_toggle_gen, 1, memory_order_acq_rel);
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
+            cm_tis_teardown_on_main();
             [NSApp stop:nil];
             // Post a dummy event so [NSApp run] wakes immediately and exits.
             NSEvent *ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -1468,6 +1595,11 @@ CmMacInput *cm_mac_input_new(uint8_t simulate, int32_t left, int32_t top, int32_
     inp->mod_flags = kCGEventFlagMaskNonCoalesced;
     if (!simulate) {
         inp->event_source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (NSApp != nil) {
+                cm_init_tis_observer_on_main();
+            }
+        });
     }
     return inp;
 }
@@ -1673,7 +1805,7 @@ static int cm_translate_key_to_mac(uint16_t scancode, uint16_t vk, bool extended
         case 0x28: return 39;  // '
         case 0x29: return 50;  // `
         case 0x2A: return 56;  // Left Shift
-        case 0x2B: return 42;  // \
+        case 0x2B: return 42;  // Backslash
         case 0x2C: return 6;   // Z
         case 0x2D: return 7;   // X
         case 0x2E: return 8;   // C
@@ -1811,12 +1943,13 @@ static bool cm_mac_read_input_switch_hotkey(int *out_kc, uint64_t *out_mods) {
             if ([kcObj isKindOfClass:[NSNumber class]] && [modsObj isKindOfClass:[NSNumber class]]) {
                 int kc = [(NSNumber *)kcObj intValue];
                 uint64_t mods = (uint64_t)[(NSNumber *)modsObj unsignedLongLongValue];
+                // Intentionally exclude kCGEventFlagMaskAlternate (Option) and unsupported flags
+                // (e.g. Fn/Globe) so synthetic input switching NEVER fires Option (which can
+                // trigger Double-Tap Option shortcuts such as Claude Desktop Quick Entry) and
+                // never injects a bare unmodified key like Space.
                 const uint64_t supported = kCGEventFlagMaskControl
-                    | kCGEventFlagMaskAlternate
                     | kCGEventFlagMaskCommand
                     | kCGEventFlagMaskShift;
-                // Only synthesize when keycode is valid and modifiers are non-empty and fully supported
-                // (never inject a bare unmodified key like Space if the user bound Fn/Globe!).
                 if (kc >= 0 && kc < 128 && (mods & supported) != 0 && (mods & ~supported) == 0) {
                     *out_kc = kc;
                     *out_mods = mods;
@@ -1831,41 +1964,183 @@ static bool cm_mac_read_input_switch_hotkey(int *out_kc, uint64_t *out_mods) {
     }
 }
 
-static void cm_mac_toggle_input_source_tis_on_main(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            TISInputSourceRef cur = TISCopyCurrentKeyboardInputSource();
-            CFStringRef cur_id = cur ? (CFStringRef)TISGetInputSourceProperty(cur, kTISPropertyInputSourceID) : NULL;
+static bool cm_tis_source_is_ascii(TISInputSourceRef src) {
+    if (!src) return false;
+    CFBooleanRef b = (CFBooleanRef)TISGetInputSourceProperty(src, kTISPropertyInputSourceIsASCIICapable);
+    return b && CFBooleanGetValue(b);
+}
 
-            NSDictionary *filter = @{
-                (__bridge NSString *)kTISPropertyInputSourceCategory: (__bridge NSString *)kTISCategoryKeyboardInputSource,
-                (__bridge NSString *)kTISPropertyInputSourceIsSelectCapable: @YES,
-                (__bridge NSString *)kTISPropertyInputSourceIsEnabled: @YES,
-            };
-            CFArrayRef list = TISCreateInputSourceList((__bridge CFDictionaryRef)filter, false);
-            if (list) {
-                CFIndex count = CFArrayGetCount(list);
-                if (count >= 2) {
-                    CFIndex cur_idx = -1;
-                    for (CFIndex i = 0; i < count; i++) {
-                        TISInputSourceRef item = (TISInputSourceRef)CFArrayGetValueAtIndex(list, i);
-                        CFStringRef iid = (CFStringRef)TISGetInputSourceProperty(item, kTISPropertyInputSourceID);
-                        if (cur_id && iid && CFEqual(cur_id, iid)) {
-                            cur_idx = i;
-                            break;
-                        }
+static bool cm_tis_source_is_korean(TISInputSourceRef src, NSString *sid) {
+    if (sid) {
+        if ([sid rangeOfString:@"korean" options:NSCaseInsensitiveSearch].location != NSNotFound
+            || [sid rangeOfString:@"hangul" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            return true;
+        }
+    }
+    if (!src) return false;
+    CFArrayRef langs = (CFArrayRef)TISGetInputSourceProperty(src, kTISPropertyInputSourceLanguages);
+    if (langs) {
+        CFIndex n = CFArrayGetCount(langs);
+        for (CFIndex i = 0; i < n; i++) {
+            id item = (__bridge id)CFArrayGetValueAtIndex(langs, i);
+            if ([item isKindOfClass:[NSString class]]) {
+                NSString *l = (NSString *)item;
+                if ([l isEqualToString:@"ko"] || [l hasPrefix:@"ko-"] || [l hasPrefix:@"ko_"]) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool cm_tis_source_is_cjkv_mode(TISInputSourceRef src) {
+    if (!src) return false;
+    CFStringRef t = (CFStringRef)TISGetInputSourceProperty(src, kTISPropertyInputSourceType);
+    if (t && CFEqual(t, kTISTypeKeyboardInputMode)) {
+        return true;
+    }
+    return !cm_tis_source_is_ascii(src);
+}
+
+static bool cm_tis_source_is_leaf_selectable(TISInputSourceRef src) {
+    if (!src) return false;
+    CFStringRef t = (CFStringRef)TISGetInputSourceProperty(src, kTISPropertyInputSourceType);
+    if (!t) return false;
+    return CFEqual(t, kTISTypeKeyboardLayout)
+        || CFEqual(t, kTISTypeKeyboardInputMode)
+        || CFEqual(t, kTISTypeKeyboardInputMethodWithoutModes);
+}
+
+static void cm_mac_select_next_input_source_tis_on_main(void) {
+    @autoreleasepool {
+        cm_init_tis_observer_on_main();
+        TISInputSourceRef cur = TISCopyCurrentKeyboardInputSource();
+        CFStringRef cur_id_cf = cur ? (CFStringRef)TISGetInputSourceProperty(cur, kTISPropertyInputSourceID) : NULL;
+        NSString *cur_id = cur_id_cf ? [(__bridge NSString *)cur_id_cf copy] : nil;
+        bool cur_is_korean = cm_tis_source_is_korean(cur, cur_id);
+        bool cur_is_ascii = cm_tis_source_is_ascii(cur) && !cur_is_korean;
+        bool cur_is_cjkv = cm_tis_source_is_cjkv_mode(cur);
+
+        NSDictionary *filter = @{
+            (__bridge NSString *)kTISPropertyInputSourceCategory: (__bridge NSString *)kTISCategoryKeyboardInputSource,
+            (__bridge NSString *)kTISPropertyInputSourceIsSelectCapable: @YES,
+            (__bridge NSString *)kTISPropertyInputSourceIsEnabled: @YES,
+        };
+        CFArrayRef list = TISCreateInputSourceList((__bridge CFDictionaryRef)filter, false);
+        if (list) {
+            CFIndex raw_count = CFArrayGetCount(list);
+            NSMutableArray<NSNumber *> *valid_indices = [NSMutableArray arrayWithCapacity:(NSUInteger)raw_count];
+            NSMutableSet<NSString *> *seen_ids = [NSMutableSet setWithCapacity:(NSUInteger)raw_count];
+            for (CFIndex i = 0; i < raw_count; i++) {
+                TISInputSourceRef item = (TISInputSourceRef)CFArrayGetValueAtIndex(list, i);
+                if (!cm_tis_source_is_leaf_selectable(item)) continue;
+                CFStringRef iid_cf = (CFStringRef)TISGetInputSourceProperty(item, kTISPropertyInputSourceID);
+                if (!iid_cf) continue;
+                NSString *iid = (__bridge NSString *)iid_cf;
+                if ([seen_ids containsObject:iid]) continue;
+                [seen_ids addObject:iid];
+                [valid_indices addObject:@(i)];
+            }
+
+            NSUInteger count = [valid_indices count];
+            if (count >= 2) {
+                NSInteger cur_pos = -1;
+                NSInteger first_korean_pos = -1;
+                NSInteger first_ascii_pos = -1;
+                for (NSUInteger pos = 0; pos < count; pos++) {
+                    CFIndex raw_i = [[valid_indices objectAtIndex:pos] integerValue];
+                    TISInputSourceRef item = (TISInputSourceRef)CFArrayGetValueAtIndex(list, raw_i);
+                    CFStringRef iid_cf = (CFStringRef)TISGetInputSourceProperty(item, kTISPropertyInputSourceID);
+                    NSString *iid = iid_cf ? (__bridge NSString *)iid_cf : nil;
+                    if (cur_id && iid && [cur_id isEqualToString:iid]) {
+                        cur_pos = (NSInteger)pos;
                     }
-                    CFIndex next_idx = (cur_idx >= 0) ? ((cur_idx + 1) % count) : 0;
-                    TISInputSourceRef next_src = (TISInputSourceRef)CFArrayGetValueAtIndex(list, next_idx);
-                    if (next_src) {
-                        TISSelectInputSource(next_src);
+                    bool item_kor = cm_tis_source_is_korean(item, iid);
+                    bool item_ascii = cm_tis_source_is_ascii(item) && !item_kor;
+                    if (item_kor && first_korean_pos < 0) {
+                        first_korean_pos = (NSInteger)pos;
+                    }
+                    if (item_ascii && first_ascii_pos < 0) {
+                        first_ascii_pos = (NSInteger)pos;
                     }
                 }
-                CFRelease(list);
+
+                NSInteger target_pos = -1;
+                if (cur_is_ascii && first_korean_pos >= 0 && first_korean_pos != cur_pos) {
+                    target_pos = first_korean_pos;
+                } else if (!cur_is_ascii && first_ascii_pos >= 0 && first_ascii_pos != cur_pos) {
+                    target_pos = first_ascii_pos;
+                } else {
+                    target_pos = (cur_pos >= 0) ? ((cur_pos + 1) % (NSInteger)count) : 0;
+                }
+
+                CFIndex target_raw = [[valid_indices objectAtIndex:(NSUInteger)target_pos] integerValue];
+                TISInputSourceRef target_src = (TISInputSourceRef)CFArrayGetValueAtIndex(list, target_raw);
+                if (target_src) {
+                    bool needs_tsm_nudge = cur_is_cjkv || cm_tis_source_is_cjkv_mode(target_src);
+                    TISSelectInputSource(target_src);
+
+                    // macOS CJKV TSM workaround: calling TISSelectInputSource from a background
+                    // accessory app updates the menu bar icon, but frontmost apps (Chrome,
+                    // Electron/Claude, Terminal) can keep typing in the old input context until
+                    // TSM observes a focus cycle. Briefly activate an off-screen 1x1 transparent
+                    // panel, re-assert TISSelectInputSource, and restore the user's app 25ms later.
+                    if (needs_tsm_nudge && NSApp != nil) {
+                        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+                        if (front && front.processIdentifier != getpid()) {
+                            g_tsm_restore_app = front;
+                        }
+                        if (!g_tsm_nudge_panel) {
+                            g_tsm_nudge_panel = [[CmTsmNudgePanel alloc]
+                                initWithContentRect:NSMakeRect(-10000.0, -10000.0, 1.0, 1.0)
+                                          styleMask:NSWindowStyleMaskBorderless
+                                            backing:NSBackingStoreBuffered
+                                              defer:NO];
+                            g_tsm_nudge_panel.opaque = NO;
+                            g_tsm_nudge_panel.backgroundColor = [NSColor clearColor];
+                            g_tsm_nudge_panel.alphaValue = 0.0;
+                            g_tsm_nudge_panel.ignoresMouseEvents = YES;
+                            g_tsm_nudge_panel.hasShadow = NO;
+                            g_tsm_nudge_panel.level = NSPopUpMenuWindowLevel;
+                            g_tsm_nudge_panel.collectionBehavior =
+                                NSWindowCollectionBehaviorCanJoinAllSpaces
+                                | NSWindowCollectionBehaviorTransient
+                                | NSWindowCollectionBehaviorIgnoresCycle
+                                | NSWindowCollectionBehaviorFullScreenAuxiliary;
+                        }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                        [[NSRunningApplication currentApplication]
+                            activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+                        [g_tsm_nudge_panel makeKeyAndOrderFront:nil];
+                        TISSelectInputSource(target_src);
+                        uint64_t nudge_seq = ++g_tsm_nudge_seq_main;
+
+                        dispatch_after(
+                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)),
+                            dispatch_get_main_queue(),
+                            ^{
+                                if (g_tsm_nudge_seq_main != nudge_seq) {
+                                    return;
+                                }
+                                [g_tsm_nudge_panel orderOut:nil];
+                                NSRunningApplication *restore = g_tsm_restore_app;
+                                g_tsm_restore_app = nil;
+                                cm_tsm_restore_focus_on_main(restore);
+                                g_tis_last_id_main = cm_copy_current_tis_id_on_main();
+                            }
+                        );
+                    } else {
+                        g_tis_last_id_main = cm_copy_current_tis_id_on_main();
+                    }
+                }
             }
-            if (cur) CFRelease(cur);
+            CFRelease(list);
         }
-    });
+        if (cur) CFRelease(cur);
+    }
 }
 
 static void cm_mac_toggle_input_source(CmMacInput *inp) {
@@ -1875,22 +2150,27 @@ static void cm_mac_toggle_input_source(CmMacInput *inp) {
     }
     inp->last_hangul_toggle_us = now_us;
 
+    uint64_t my_gen = atomic_fetch_add_explicit(&g_hangul_toggle_gen, 1, memory_order_acq_rel) + 1;
+
+    uint64_t cooldown_until = atomic_load_explicit(&g_hotkey60_cooldown_until_us, memory_order_acquire);
+    bool in_cooldown = (cooldown_until != 0 && now_us < cooldown_until);
+    if (cooldown_until != 0 && now_us >= cooldown_until) {
+        // Cooldown expired: allow one Stage-1 probe; if it fails again we re-enter cooldown.
+        atomic_store_explicit(&g_hotkey60_cooldown_until_us, 0, memory_order_release);
+        atomic_store_explicit(&g_hotkey60_fail_streak, 1, memory_order_release);
+    }
+
     int hk_kc = 49;
     uint64_t hk_mods = kCGEventFlagMaskControl;
-    if (cm_mac_read_input_switch_hotkey(&hk_kc, &hk_mods)) {
+    if (!in_cooldown && cm_mac_read_input_switch_hotkey(&hk_kc, &hk_mods)) {
         uint64_t base_flags = kCGEventFlagMaskNonCoalesced
             | (uint64_t)(CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskAlphaShift);
-        int mod_kcs[4];
-        uint64_t mod_bits[4];
+        int mod_kcs[3];
+        uint64_t mod_bits[3];
         int mod_count = 0;
         if (hk_mods & kCGEventFlagMaskControl) {
             mod_kcs[mod_count] = 59; // kVK_Control
             mod_bits[mod_count] = kCGEventFlagMaskControl | CM_NX_DEVICELCTLKEYMASK;
-            mod_count++;
-        }
-        if (hk_mods & kCGEventFlagMaskAlternate) {
-            mod_kcs[mod_count] = 58; // kVK_Option
-            mod_bits[mod_count] = kCGEventFlagMaskAlternate | CM_NX_DEVICELALTKEYMASK;
             mod_count++;
         }
         if (hk_mods & kCGEventFlagMaskCommand) {
@@ -1903,56 +2183,95 @@ static void cm_mac_toggle_input_source(CmMacInput *inp) {
             mod_bits[mod_count] = kCGEventFlagMaskShift | CM_NX_DEVICELSHIFTKEYMASK;
             mod_count++;
         }
-        if (mod_count == 0) {
-            cm_mac_toggle_input_source_tis_on_main();
+        if (mod_count > 0) {
+            uint64_t seq_before = atomic_load_explicit(&g_tis_change_seq, memory_order_acquire);
+
+            // Stage 1: Send hardware-authentic Symbolic Hotkey 60 sequence synchronously (30ms
+            // total) so subsequent typed keys never interleave with the temporary modifier state.
+            uint64_t accum_flags = base_flags;
+            for (int i = 0; i < mod_count; i++) {
+                accum_flags |= mod_bits[i];
+                if (!inp->pressed_keys[mod_kcs[i]]) {
+                    CGEventRef md = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)mod_kcs[i], true);
+                    if (md) {
+                        CGEventSetType(md, kCGEventFlagsChanged);
+                        CGEventSetFlags(md, (CGEventFlags)accum_flags);
+                        CGEventPost(kCGHIDEventTap, md);
+                        CFRelease(md);
+                    }
+                }
+            }
+            usleep(10000);
+            CGEventRef kd = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)hk_kc, true);
+            if (kd) {
+                CGEventSetFlags(kd, (CGEventFlags)accum_flags);
+                CGEventPost(kCGHIDEventTap, kd);
+                CFRelease(kd);
+            }
+            usleep(10000);
+            CGEventRef ku = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)hk_kc, false);
+            if (ku) {
+                CGEventSetFlags(ku, (CGEventFlags)accum_flags);
+                CGEventPost(kCGHIDEventTap, ku);
+                CFRelease(ku);
+            }
+            usleep(10000);
+            cm_update_mod_flags(inp);
+            for (int i = mod_count - 1; i >= 0; i--) {
+                accum_flags &= ~mod_bits[i];
+                if (!inp->pressed_keys[mod_kcs[i]]) {
+                    uint64_t restore = (i == 0) ? inp->mod_flags : (accum_flags | inp->mod_flags);
+                    CGEventRef mu = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)mod_kcs[i], false);
+                    if (mu) {
+                        CGEventSetType(mu, kCGEventFlagsChanged);
+                        CGEventSetFlags(mu, (CGEventFlags)restore);
+                        CGEventPost(kCGHIDEventTap, mu);
+                        CFRelease(mu);
+                    }
+                }
+            }
+
+            // Self-verify 65ms later on the main thread: if WindowServer ignored synthetic
+            // Symbolic Hotkey 60 (or an app swallowed Ctrl+Space), immediately fall back to
+            // Stage 2 (TISSelectInputSource + CJKV TSM focus-sync) so the keypress still succeeds!
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(65 * NSEC_PER_MSEC)),
+                dispatch_get_main_queue(),
+                ^{
+                    if (atomic_load_explicit(&g_hangul_toggle_gen, memory_order_acquire) != my_gen) {
+                        return;
+                    }
+                    cm_init_tis_observer_on_main();
+                    bool seq_changed = (atomic_load_explicit(&g_tis_change_seq, memory_order_acquire) != seq_before);
+                    NSString *cur_id = cm_copy_current_tis_id_on_main();
+                    bool id_changed = (g_tis_last_id_main && cur_id && ![g_tis_last_id_main isEqualToString:cur_id]);
+                    if (seq_changed || id_changed) {
+                        g_tis_last_id_main = cur_id;
+                        atomic_store_explicit(&g_hotkey60_fail_streak, 0, memory_order_release);
+                        atomic_store_explicit(&g_hotkey60_cooldown_until_us, 0, memory_order_release);
+                        return;
+                    }
+                    int streak = atomic_fetch_add_explicit(&g_hotkey60_fail_streak, 1, memory_order_acq_rel) + 1;
+                    if (streak >= 2) {
+                        atomic_store_explicit(
+                            &g_hotkey60_cooldown_until_us,
+                            cm_monotonic_us() + 60000000ULL,
+                            memory_order_release
+                        );
+                    }
+                    cm_mac_select_next_input_source_tis_on_main();
+                }
+            );
             return;
         }
-
-        // Send full hardware-authentic sequence (modifier down -> trigger key down/up -> modifier up)
-        // so macOS WindowServer handles Symbolic Hotkey 60 cleanly with zero CJKV focus lag.
-        uint64_t accum_flags = base_flags;
-        for (int i = 0; i < mod_count; i++) {
-            accum_flags |= mod_bits[i];
-            CGEventRef md = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)mod_kcs[i], true);
-            if (md) {
-                CGEventSetType(md, kCGEventFlagsChanged);
-                CGEventSetFlags(md, (CGEventFlags)accum_flags);
-                CGEventPost(kCGHIDEventTap, md);
-                CFRelease(md);
-            }
-        }
-        usleep(4000);
-        CGEventRef kd = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)hk_kc, true);
-        if (kd) {
-            CGEventSetFlags(kd, (CGEventFlags)accum_flags);
-            CGEventPost(kCGHIDEventTap, kd);
-            CFRelease(kd);
-        }
-        usleep(4000);
-        CGEventRef ku = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)hk_kc, false);
-        if (ku) {
-            CGEventSetFlags(ku, (CGEventFlags)accum_flags);
-            CGEventPost(kCGHIDEventTap, ku);
-            CFRelease(ku);
-        }
-        usleep(4000);
-        cm_update_mod_flags(inp);
-        for (int i = mod_count - 1; i >= 0; i--) {
-            accum_flags &= ~mod_bits[i];
-            uint64_t restore = (i == 0) ? inp->mod_flags : (accum_flags | inp->mod_flags);
-            CGEventRef mu = CGEventCreateKeyboardEvent(inp->event_source, (CGKeyCode)mod_kcs[i], false);
-            if (mu) {
-                CGEventSetType(mu, kCGEventFlagsChanged);
-                CGEventSetFlags(mu, (CGEventFlags)restore);
-                CGEventPost(kCGHIDEventTap, mu);
-                CFRelease(mu);
-            }
-        }
-        return;
     }
 
-    // Fallback when Symbolic Hotkey 60 is disabled in macOS System Settings.
-    cm_mac_toggle_input_source_tis_on_main();
+    // Stage 2 directly when Symbolic Hotkey 60 is disabled, uses Option/Fn, or is in cooldown.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (atomic_load_explicit(&g_hangul_toggle_gen, memory_order_acquire) == my_gen) {
+            cm_mac_select_next_input_source_tis_on_main();
+        }
+    });
 }
 
 uint8_t cm_mac_input_apply_key(CmMacInput *inp, uint8_t flags, uint16_t scancode, uint16_t vk) {
@@ -1987,11 +2306,16 @@ uint8_t cm_mac_input_apply_key(CmMacInput *inp, uint8_t flags, uint16_t scancode
         return 1;
     }
 
-    // Korean Hangul toggle (VK_HANGUL = 0x15 or physical Korean Hangul scancodes 0x72 / 0xF2)
-    if (vk == 0x15 || (!extended && (scancode == 0x72 || scancode == 0xF2))) {
+    // Korean Hangul toggle (VK_HANGUL = 0x15 or dedicated Hangul scancodes 0x72 / 0xF2)
+    if (vk == 0x15 || scancode == 0x72 || scancode == 0xF2) {
         if (down) {
             cm_mac_toggle_input_source(inp);
         }
+        return 1;
+    }
+    // Korean Hanja key (VK_HANJA = 0x19 or dedicated Hanja scancodes 0x71 / 0xF1):
+    // consume cleanly so it never falls through as Right Command (0xE01D).
+    if (vk == 0x19 || scancode == 0x71 || scancode == 0xF1) {
         return 1;
     }
 
@@ -2055,6 +2379,14 @@ void cm_mac_input_release_all(CmMacInput *inp) {
 
 void cm_mac_input_destroy(CmMacInput *inp) {
     if (!inp) return;
+    // Cancel any pending Stage-1 Hangul verification or active Stage-2 TSM nudge so
+    // session teardown / screen-lock never mutates input sources or focus afterwards.
+    atomic_fetch_add_explicit(&g_hangul_toggle_gen, 1, memory_order_acq_rel);
+    if (!inp->simulate) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            cm_tsm_nudge_cancel_on_main();
+        });
+    }
     cm_mac_input_release_all(inp);
     if (inp->event_source) {
         CFRelease(inp->event_source);
