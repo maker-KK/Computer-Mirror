@@ -247,8 +247,12 @@ static void cm_init_tis_observer_on_main(void) {
 
 static void cm_tsm_restore_focus_on_main(NSRunningApplication *restore) {
     if (restore && !restore.terminated) {
-        if (@available(macOS 14.0, *)) {
+        SEL yieldSel = @selector(yieldActivationToApplication:);
+        if (NSApp != nil && [NSApp respondsToSelector:yieldSel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
             [NSApp yieldActivationToApplication:restore];
+#pragma clang diagnostic pop
             [restore activateWithOptions:0];
         } else {
 #pragma clang diagnostic push

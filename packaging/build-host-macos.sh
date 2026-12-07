@@ -22,6 +22,8 @@ if ! command -v cargo >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+
 if [ -n "$target_triple" ]; then
     cargo build --release --locked --target "$target_triple" --bin mirror-host --bin mirror-viewer
     bin_dir="target/$target_triple/release"
