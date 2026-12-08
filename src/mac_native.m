@@ -173,7 +173,7 @@ static NSString *cm_mac_app_version(void) {
         if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
             ver = [(NSString *)v copy];
         } else {
-            ver = @"2.1.3";
+            ver = @"2.1.4";
         }
     });
     return ver;

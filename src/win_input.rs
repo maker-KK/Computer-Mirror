@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+/// Marker stamped on `KEYBDINPUT.dwExtraInfo` by the Windows Host so a local Windows Viewer's
+/// `WH_KEYBOARD_LL` hook ignores our own injected events in loopback sessions while still
+/// capturing Accessibility On-Screen Keyboard / Touch Keyboard / remapper events.
+pub const CM_SYNTHETIC_EXTRA_INFO: usize = 0x434D_5632; // "CMV2"
+
 pub struct NativeInput {
     simulate: bool,
     buttons: u8,
@@ -84,7 +89,7 @@ fn build_keyboard_input(ev: KeyEvent) -> INPUT {
                     wScan: ev.scancode,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: CM_SYNTHETIC_EXTRA_INFO,
                 },
             },
         };
@@ -106,7 +111,7 @@ fn build_keyboard_input(ev: KeyEvent) -> INPUT {
                     wScan: mod_scan,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: CM_SYNTHETIC_EXTRA_INFO,
                 },
             },
         };
@@ -128,7 +133,7 @@ fn build_keyboard_input(ev: KeyEvent) -> INPUT {
                     wScan: 0,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: CM_SYNTHETIC_EXTRA_INFO,
                 },
             },
         };
@@ -149,7 +154,7 @@ fn build_keyboard_input(ev: KeyEvent) -> INPUT {
                 wScan: ev.scancode,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: CM_SYNTHETIC_EXTRA_INFO,
             },
         },
     }
@@ -234,7 +239,7 @@ impl NativeInput {
                     mouseData: data as u32,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: CM_SYNTHETIC_EXTRA_INFO,
                 },
             },
         };
@@ -548,6 +553,7 @@ mod tests {
             assert_eq!(ldown.Anonymous.ki.wVk, VK_LSHIFT);
             assert_eq!(ldown.Anonymous.ki.wScan, 0x2A);
             assert_eq!(ldown.Anonymous.ki.dwFlags, 0);
+            assert_eq!(ldown.Anonymous.ki.dwExtraInfo, CM_SYNTHETIC_EXTRA_INFO);
         }
 
         // Right Shift must NEVER get KEYEVENTF_EXTENDEDKEY even if sender set extended=true!
@@ -585,6 +591,7 @@ mod tests {
             assert_eq!(slash.Anonymous.ki.wVk, 0);
             assert_eq!(slash.Anonymous.ki.wScan, 0x35);
             assert_eq!(slash.Anonymous.ki.dwFlags, KEYEVENTF_SCANCODE);
+            assert_eq!(slash.Anonymous.ki.dwExtraInfo, CM_SYNTHETIC_EXTRA_INFO);
         }
 
         let hangul = build_keyboard_input(KeyEvent {
@@ -596,6 +603,19 @@ mod tests {
             assert_eq!(hangul.Anonymous.ki.wVk, VK_HANGUL);
             assert_eq!(hangul.Anonymous.ki.wScan, 0);
             assert_eq!(hangul.Anonymous.ki.dwFlags, 0);
+            assert_eq!(hangul.Anonymous.ki.dwExtraInfo, CM_SYNTHETIC_EXTRA_INFO);
+        }
+
+        let uni = build_keyboard_input(KeyEvent {
+            flags: KEY_FLAG_DOWN | crate::protocol::KEY_FLAG_UNICODE,
+            scancode: '가' as u16,
+            vk: 0,
+        });
+        unsafe {
+            assert_eq!(uni.Anonymous.ki.wVk, 0);
+            assert_eq!(uni.Anonymous.ki.wScan, '가' as u16);
+            assert_eq!(uni.Anonymous.ki.dwFlags, KEYEVENTF_UNICODE);
+            assert_eq!(uni.Anonymous.ki.dwExtraInfo, CM_SYNTHETIC_EXTRA_INFO);
         }
     }
 

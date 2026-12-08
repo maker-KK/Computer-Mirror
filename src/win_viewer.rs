@@ -17,7 +17,7 @@ use crate::win_clipboard::{read_clipboard, spawn_clipboard_watcher, write_clipbo
 use crate::win_d3d::{win_err, D3dContext, GpuVideoProcessor, HighResTimer, MfGuard};
 use crate::win_decoder::HwDecoder;
 use crate::win_file_ui::{enable_drag_drop, extract_dropped_paths, FileTransferController};
-use crate::win_input::CURSOR_IDS;
+use crate::win_input::{CM_SYNTHETIC_EXTRA_INFO, CURSOR_IDS};
 use socket2::SockRef;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -34,9 +34,19 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::*;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -50,8 +60,10 @@ const WM_APP_HUD: u32 = WM_APP + 2;
 const WM_APP_TITLE: u32 = WM_APP + 3;
 const WM_APP_AUTO_FIT: u32 = WM_APP + 4;
 const WM_APP_BAR_REFRESH: u32 = WM_APP + 5;
+const WM_APP_LOCAL_ACTION: u32 = WM_APP + 6;
 
 const TIMER_SHIFT_SYNC: usize = 9001;
+const TIMER_HOOK_WATCHDOG: usize = 9002;
 
 #[link(name = "imm32")]
 extern "system" {
@@ -333,6 +345,13 @@ struct ViewerShared {
     remote_lshift_down: AtomicBool,
     remote_rshift_down: AtomicBool,
     hangul_saw_down: AtomicBool,
+    hanja_saw_down: AtomicBool,
+    ll_hook_active: AtomicBool,
+    ll_altgr_fake_lctrl: AtomicBool,
+    ll_phys_down: [AtomicU64; 4],
+    ll_swallowed_down: [AtomicU64; 4],
+    ll_local_down: [AtomicU64; 4],
+    ll_remote_down: [AtomicU64; 4],
     fullscreen_saved_style: AtomicU32,
     fullscreen_saved_rect: Mutex<RECT>,
     alt_pan_dragging: AtomicBool,
@@ -409,6 +428,8 @@ impl ViewerShared {
         self.remote_lshift_down.store(false, Ordering::Relaxed);
         self.remote_rshift_down.store(false, Ordering::Relaxed);
         self.hangul_saw_down.store(false, Ordering::Relaxed);
+        self.hanja_saw_down.store(false, Ordering::Relaxed);
+        vk_bit_clear_all(&self.ll_remote_down);
         self.keys.lock().unwrap().reset();
         if let Some(s) = sess {
             if suppress_lock {
@@ -469,6 +490,8 @@ impl ViewerShared {
         self.remote_lshift_down.store(false, Ordering::Relaxed);
         self.remote_rshift_down.store(false, Ordering::Relaxed);
         self.hangul_saw_down.store(false, Ordering::Relaxed);
+        self.hanja_saw_down.store(false, Ordering::Relaxed);
+        vk_bit_clear_all(&self.ll_remote_down);
         let Some((nonce, sock)) = self.active_session_sock() else {
             return;
         };
@@ -857,6 +880,13 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
         remote_lshift_down: AtomicBool::new(false),
         remote_rshift_down: AtomicBool::new(false),
         hangul_saw_down: AtomicBool::new(false),
+        hanja_saw_down: AtomicBool::new(false),
+        ll_hook_active: AtomicBool::new(false),
+        ll_altgr_fake_lctrl: AtomicBool::new(false),
+        ll_phys_down: [const { AtomicU64::new(0) }; 4],
+        ll_swallowed_down: [const { AtomicU64::new(0) }; 4],
+        ll_local_down: [const { AtomicU64::new(0) }; 4],
+        ll_remote_down: [const { AtomicU64::new(0) }; 4],
         fullscreen_saved_style: AtomicU32::new(0),
         fullscreen_saved_rect: Mutex::new(RECT::default()),
         alt_pan_dragging: AtomicBool::new(false),
@@ -1116,9 +1146,12 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
         shared.running.store(false, Ordering::Release);
     } else {
         // Thread 0 (Main): Win32 UI & Sub-millisecond Input Message Loop!
-        // Notice: We intentionally skip `TranslateMessage` while remote control is enabled
-        // so local IME never swallows Hangul or shortcut keys — the remote host's IME composes live!
+        // Install `WH_KEYBOARD_LL` so whenever the mouse cursor is positioned over the remote
+        // screen (`video_hwnd`), system keys (`Win`, `Win+*`, `Alt+Tab`, `Alt+Esc`, `Ctrl+Esc`,
+        // `Ctrl`, `Alt`) and typing route directly to the remote Host — even without clicking first —
+        // while moving the cursor outside the remote screen returns all keys to the local PC!
         unsafe {
+            let _ll_hook = LlKeyboardHookGuard::install(shared.clone());
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 let ft = shared.file_ui.window_hwnd();
@@ -1325,6 +1358,8 @@ fn control_loop(
                 shared.remote_lshift_down.store(false, Ordering::Relaxed);
                 shared.remote_rshift_down.store(false, Ordering::Relaxed);
                 shared.hangul_saw_down.store(false, Ordering::Relaxed);
+                shared.hanja_saw_down.store(false, Ordering::Relaxed);
+                vk_bit_clear_all(&shared.ll_remote_down);
                 shared.file_ui.clear_session();
                 let hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
                 if !hwnd.is_null() {
@@ -1434,6 +1469,8 @@ fn control_loop(
                         shared.remote_lshift_down.store(false, Ordering::Relaxed);
                         shared.remote_rshift_down.store(false, Ordering::Relaxed);
                         shared.hangul_saw_down.store(false, Ordering::Relaxed);
+                        shared.hanja_saw_down.store(false, Ordering::Relaxed);
+                        vk_bit_clear_all(&shared.ll_remote_down);
                         last_cursor_seq = 0;
                         // Publish audio_session_id BEFORE `shared.session` so early CMA2 packets never race.
                         shared
@@ -4004,10 +4041,10 @@ unsafe extern "system" fn video_wndproc(
                 {
                     set_fullscreen_bar_revealed(main_hwnd, shared, false);
                 }
-                sync_shift_modifiers(main_hwnd, shared, false);
+                sync_held_modifiers_to_remote(main_hwnd, shared, None);
             }
             // Alt + Left-Drag pans smoothly when zoomed in!
-            let alt_down = GetKeyState(VK_MENU as i32) < 0;
+            let alt_down = is_mod_pair_down(shared, VK_LMENU, VK_RMENU);
             if bit == 1 && is_down && alt_down && shared.view.zoom_pct.load(Ordering::Relaxed) > 100
             {
                 shared.alt_pan_dragging.store(true, Ordering::Relaxed);
@@ -4189,6 +4226,13 @@ unsafe extern "system" fn viewer_wndproc(
             }
             1
         }
+        WM_APP_LOCAL_ACTION => {
+            if let Some(action) = LocalViewerAction::from_wparam(wp) {
+                let is_repeat = lp != 0;
+                execute_local_viewer_action(hwnd, shared, action, is_repeat);
+            }
+            0
+        }
         WM_DROPFILES => {
             let paths = extract_dropped_paths(wp as HDROP);
             if !paths.is_empty() {
@@ -4212,10 +4256,36 @@ unsafe extern "system" fn viewer_wndproc(
                 {
                     KillTimer(hwnd, TIMER_SHIFT_SYNC);
                 }
+            } else if wp == TIMER_HOOK_WATCHDOG {
+                let mut pt = POINT::default();
+                let desktop_accessible = GetCursorPos(&mut pt) != 0;
+                if !desktop_accessible
+                    || !shared.running.load(Ordering::Relaxed)
+                    || is_foreground_uipi_blocked()
+                {
+                    // Secure desktop transition (Win+L / UAC) or elevated foreground window
+                    // (High/System-IL UIPI blocks Medium-IL WH_KEYBOARD_LL KeyUps): reset all
+                    // tracked hook masks and release remote keys immediately!
+                    vk_bit_clear_all(&shared.ll_phys_down);
+                    vk_bit_clear_all(&shared.ll_swallowed_down);
+                    vk_bit_clear_all(&shared.ll_local_down);
+                    shared.ll_altgr_fake_lctrl.store(false, Ordering::Relaxed);
+                    shared.release_all_remote();
+                    KillTimer(hwnd, TIMER_HOOK_WATCHDOG);
+                } else {
+                    reconcile_unswallowed_modifiers(shared, None);
+                    if !vk_bit_any(&shared.ll_swallowed_down) && !vk_bit_any(&shared.ll_remote_down)
+                    {
+                        KillTimer(hwnd, TIMER_HOOK_WATCHDOG);
+                    }
+                }
             }
             0
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            if is_cursor_over_remote_screen(shared) {
+                sync_held_modifiers_to_remote(hwnd, shared, None);
+            }
             let delta = ((wp >> 16) & 0xFFFF) as i16;
             let mut pt = POINT {
                 x: (lp & 0xFFFF) as i16 as i32,
@@ -4248,6 +4318,9 @@ unsafe extern "system" fn viewer_wndproc(
             0
         }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            if (GetMessageExtraInfo() as usize) == CM_SYNTHETIC_EXTRA_INFO {
+                return 0;
+            }
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_repeat = is_down && (((lp >> 30) & 1) != 0);
             let mut raw_vk = (wp & 0xFFFF) as u16;
@@ -4259,14 +4332,26 @@ unsafe extern "system" fn viewer_wndproc(
                     raw_vk = real_vk;
                 }
             }
-            let e038_is_hangul = raw_ext && raw_scan == 0x38 && system_maps_e038_to_hangul();
+            let hook_active = shared.ll_hook_active.load(Ordering::Relaxed);
+            if hook_active && is_down {
+                reconcile_unswallowed_modifiers(shared, None);
+            }
+            let lctrl_down = is_vk_down_ui(shared, VK_LCONTROL);
+            let e038_is_hangul = raw_ext
+                && raw_scan == 0x38
+                && system_maps_e038_to_hangul(lctrl_down, hook_active);
             let (vk, scancode, extended) =
                 normalize_win32_key(raw_vk, raw_scan, raw_ext, e038_is_hangul);
-            let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-            let shift = GetKeyState(VK_SHIFT as i32) < 0;
-            let alt = GetKeyState(VK_MENU as i32) < 0;
+            let ctrl = is_mod_pair_down(shared, VK_LCONTROL, VK_RCONTROL);
+            let shift = is_mod_pair_down(shared, VK_LSHIFT, VK_RSHIFT);
+            let alt = is_mod_pair_down(shared, VK_LMENU, VK_RMENU);
+            let is_altgr = hook_active
+                && shared.ll_altgr_fake_lctrl.load(Ordering::Relaxed)
+                && is_vk_down_ui(shared, VK_RMENU)
+                && !is_vk_down_ui(shared, VK_LMENU)
+                && !is_vk_down_ui(shared, VK_RCONTROL);
 
-            // Suppress orphan KeyUp for ANY key consumed locally as a viewer hotkey.
+            // Suppress orphan KeyUp for ANY key consumed locally via `viewer_wndproc`.
             if !is_down && (vk as usize) < 256 {
                 let mut sup = shared.suppressed_keyups.lock().unwrap();
                 if sup[vk as usize] {
@@ -4274,223 +4359,39 @@ unsafe extern "system" fn viewer_wndproc(
                     return 0;
                 }
             }
-            let mark_suppressed = |v: u16| {
-                if (v as usize) < 256 {
-                    shared.suppressed_keyups.lock().unwrap()[v as usize] = true;
-                }
-            };
 
-            // Local viewer hotkeys (handled on keydown only; ignore key-repeat for toggles/modals).
+            let over_remote = is_cursor_over_remote_screen(shared);
             if is_down {
-                if alt && !ctrl && vk == VK_F4 {
-                    mark_suppressed(vk);
-                    if !is_repeat {
-                        DestroyWindow(hwnd);
+                if let Some(action) = match_local_viewer_hotkey(
+                    vk,
+                    scancode,
+                    extended,
+                    ctrl,
+                    alt,
+                    shift,
+                    is_altgr,
+                    shared.has_multiple_targets(),
+                    over_remote,
+                ) {
+                    if (vk as usize) < 256 {
+                        shared.suppressed_keyups.lock().unwrap()[vk as usize] = true;
                     }
-                    return 0;
-                }
-                if !ctrl && !alt && !shift && vk == VK_F8 {
-                    mark_suppressed(vk);
-                    if !is_repeat {
-                        let next = !shared.control_enabled.load(Ordering::Relaxed);
-                        if !next {
-                            shared.release_all_remote();
-                        }
-                        shared.control_enabled.store(next, Ordering::Relaxed);
-                        PostMessageW(hwnd, WM_APP_TITLE, 0, 0);
-                        PostMessageW(hwnd, WM_APP_HUD, 0, 0);
-                    }
-                    return 0;
-                }
-                if !ctrl && !alt && !shift && vk == VK_F9 {
-                    mark_suppressed(vk);
-                    if !is_repeat {
-                        apply_window_size_preset(hwnd, shared, WindowSizePreset::SmartFit);
-                    }
-                    return 0;
-                }
-                if (!ctrl && !alt && !shift && vk == VK_F10)
-                    || (ctrl && shift && !alt && vk == b'B' as u16)
-                {
-                    mark_suppressed(vk);
-                    if !is_repeat {
-                        if ctrl || shift {
-                            shared.release_all_remote();
-                        }
-                        toggle_toolbar(hwnd, shared);
-                    }
-                    return 0;
-                }
-                if ctrl && !alt && !shift && vk == VK_OEM_COMMA {
-                    mark_suppressed(vk);
-                    if !is_repeat {
-                        show_settings_modal(hwnd, shared);
-                    }
-                    return 0;
-                }
-                if ctrl && shift && !alt && vk == b'9' as u16 {
-                    mark_suppressed(vk);
-                    if !is_repeat {
-                        shared.release_all_remote();
-                        apply_window_size_preset(hwnd, shared, WindowSizePreset::MaxFit);
-                    }
-                    return 0;
-                }
-                if (!ctrl && !alt && !shift && vk == VK_F11)
-                    || (ctrl && alt && !shift && vk == b'F' as u16)
-                {
-                    mark_suppressed(vk);
-                    if !is_repeat {
-                        if ctrl || alt {
-                            shared.release_all_remote();
-                        }
-                        toggle_fullscreen(hwnd, shared);
-                    }
-                    return 0;
-                }
-                if ctrl && shift && !alt && vk == b'O' as u16 {
-                    mark_suppressed(vk);
-                    if !is_repeat {
-                        shared.release_all_remote();
-                        let next = !shared.hud_visible.load(Ordering::Relaxed);
-                        shared.hud_visible.store(next, Ordering::Relaxed);
-                        reposition_hud(hwnd, shared);
-                        refresh_bar(shared);
-                    }
-                    return 0;
-                }
-                if ctrl && shift && !alt && vk == b'A' as u16 {
-                    mark_suppressed(vk);
-                    if !is_repeat {
-                        shared.release_all_remote();
-                        let next = !shared.audio_enabled.load(Ordering::Relaxed);
-                        shared.audio_enabled.store(next, Ordering::Release);
-                        shared.send_host_policy();
-                        reposition_hud(hwnd, shared);
-                        refresh_bar(shared);
-                    }
-                    return 0;
-                }
-                if ctrl && shift && !alt && vk == b'T' as u16 {
-                    mark_suppressed(vk);
-                    if !is_repeat {
-                        shared.release_all_remote();
-                        shared.file_ui.open_or_focus_window(hwnd);
-                    }
-                    return 0;
-                }
-                if ctrl && shift && !alt && vk == b'M' as u16 {
-                    mark_suppressed(vk);
-                    if !is_repeat {
-                        shared.release_all_remote();
-                        shared.cycle_monitor();
-                    }
-                    return 0;
-                }
-                // Software-KVM Instant Host Switching (when >= 2 hosts are configured):
-                // - Ctrl+Alt+` : instant ping-pong toggle with previous host
-                // - Ctrl+Alt+1..9 : jump straight to target #1..#9
-                // - Ctrl+Alt+[ / Ctrl+Alt+] : cycle previous / next host
-                if ctrl && alt && !shift && shared.has_multiple_targets() {
-                    let switch_action = if vk == VK_OEM_3 || (!extended && scancode == 0x29) {
-                        Some(HostSwitchAction::TogglePrevious)
-                    } else if (b'1' as u16..=b'9' as u16).contains(&vk) {
-                        Some(HostSwitchAction::Index((vk - b'1' as u16) as usize))
-                    } else if vk == VK_OEM_4 {
-                        Some(HostSwitchAction::Prev)
-                    } else if vk == VK_OEM_6 {
-                        Some(HostSwitchAction::Next)
-                    } else {
-                        None
-                    };
-                    if let Some(action) = switch_action {
-                        mark_suppressed(vk);
-                        if !is_repeat {
-                            shared.release_all_remote();
-                            shared.request_host_switch(action);
-                        }
-                        return 0;
-                    }
-                }
-                // Zoom controls: Alt+= / Alt+- / Alt+0
-                if alt && !ctrl && !shift && (vk == 0xBB || vk == 0xBD || vk == b'0' as u16) {
-                    mark_suppressed(vk);
-                    if !is_repeat {
-                        shared.release_all_remote();
-                    }
-                    let cur = shared.view.zoom_pct.load(Ordering::Relaxed);
-                    let next = match vk {
-                        0xBB => (cur + 25).min(400),
-                        0xBD => cur.saturating_sub(25).max(100),
-                        _ => 100,
-                    };
-                    shared.view.zoom_pct.store(next, Ordering::Relaxed);
-                    if next == 100 {
-                        shared.view.pan_x_milli.store(0, Ordering::Relaxed);
-                        shared.view.pan_y_milli.store(0, Ordering::Relaxed);
-                    }
+                    execute_local_viewer_action(hwnd, shared, action, is_repeat);
                     return 0;
                 }
             }
 
-            // Filter OS auto-repeat on pure modifiers and Korean IME toggle keys so macOS/Windows
-            // hosts never receive spurious repeated modifier transitions or double Hangul toggles.
-            let is_lshift = vk == VK_LSHIFT;
-            let is_rshift = vk == VK_RSHIFT;
-            let is_pure_mod = matches!(
-                vk,
-                VK_LSHIFT
-                    | VK_RSHIFT
-                    | VK_LCONTROL
-                    | VK_RCONTROL
-                    | VK_LMENU
-                    | VK_RMENU
-                    | VK_LWIN
-                    | VK_RWIN
-            );
-            if is_repeat && (is_pure_mod || vk == VK_HANGUL || vk == VK_HANJA) {
+            // When `WH_KEYBOARD_LL` is active, `ll_keyboard_proc` is the single owner of remote key
+            // forwarding (preventing synthetic loopback feedback, duplicate cross-border KeyUps,
+            // and orphan KeyUps, while keeping non-remote keys strictly local!).
+            if hook_active {
                 return 0;
             }
-
-            if is_lshift {
-                shared.remote_lshift_down.store(is_down, Ordering::Relaxed);
-                if is_down {
-                    SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
-                }
-            } else if is_rshift {
-                shared.remote_rshift_down.store(is_down, Ordering::Relaxed);
-                if is_down {
-                    SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
-                }
-            } else {
-                // Cross-sync queue-synchronized Shift state before every non-Shift key so
-                // fast typing never reorders Shift ahead of queued characters while still
-                // catching any dropped Shift transition.
-                sync_shift_modifiers(hwnd, shared, false);
+            if is_down && (vk as usize) < 256 {
+                shared.suppressed_keyups.lock().unwrap()[vk as usize] = false;
             }
 
-            if vk == VK_HANGUL && should_synthesize_hangul_down(&shared.hangul_saw_down, is_down) {
-                // Some Korean 103/106-key keyboards emit WM_KEYUP(VK_HANGUL) without a prior
-                // WM_KEYDOWN (PS/2 make-only 0xF2 quirk). Synthesize the matching keydown first.
-                shared.send_key(KeyEvent {
-                    flags: KEY_FLAG_DOWN,
-                    scancode: 0,
-                    vk: VK_HANGUL,
-                });
-            }
-
-            let mut flags = 0u8;
-            if is_down {
-                flags |= KEY_FLAG_DOWN;
-            }
-            if extended {
-                flags |= KEY_FLAG_EXTENDED;
-            }
-            shared.send_key(KeyEvent {
-                flags,
-                scancode,
-                vk,
-            });
+            forward_normalized_remote_key(hwnd, shared, vk, scancode, extended, is_down, is_repeat);
             0
         }
         WM_CLOSE => {
@@ -4500,6 +4401,7 @@ unsafe extern "system" fn viewer_wndproc(
         WM_DESTROY => {
             shared.running.store(false, Ordering::Release);
             KillTimer(hwnd, TIMER_SHIFT_SYNC);
+            KillTimer(hwnd, TIMER_HOOK_WATCHDOG);
             shared.file_ui.close_window();
             let fs_bar = shared.fs_bar_hwnd_raw.swap(0, Ordering::AcqRel) as HWND;
             if !fs_bar.is_null() && IsWindow(fs_bar) != 0 {
@@ -4514,6 +4416,866 @@ unsafe extern "system" fn viewer_wndproc(
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+const MODIFIER_KEYS: [(u16, u16, bool); 8] = [
+    (VK_LSHIFT, 0x2A, false),
+    (VK_RSHIFT, 0x36, false),
+    (VK_LCONTROL, 0x1D, false),
+    (VK_RCONTROL, 0x1D, true),
+    (VK_LMENU, 0x38, false),
+    (VK_RMENU, 0x38, true),
+    (VK_LWIN, 0x5B, true),
+    (VK_RWIN, 0x5C, true),
+];
+
+fn vk_bit_get(map: &[AtomicU64; 4], vk: u16) -> bool {
+    let idx = (vk as usize) & 0xFF;
+    (map[idx >> 6].load(Ordering::Relaxed) & (1u64 << (idx & 63))) != 0
+}
+
+fn vk_bit_set(map: &[AtomicU64; 4], vk: u16, val: bool) -> bool {
+    let idx = (vk as usize) & 0xFF;
+    let mask = 1u64 << (idx & 63);
+    let prev = if val {
+        map[idx >> 6].fetch_or(mask, Ordering::Relaxed)
+    } else {
+        map[idx >> 6].fetch_and(!mask, Ordering::Relaxed)
+    };
+    (prev & mask) != 0
+}
+
+fn vk_bit_clear_all(map: &[AtomicU64; 4]) {
+    for word in map {
+        word.store(0, Ordering::Relaxed);
+    }
+}
+
+fn vk_bit_any(map: &[AtomicU64; 4]) -> bool {
+    map.iter().any(|w| w.load(Ordering::Relaxed) != 0)
+}
+
+fn is_vk_down_ui(shared: &ViewerShared, vk: u16) -> bool {
+    if shared.ll_hook_active.load(Ordering::Relaxed) {
+        if vk_bit_get(&shared.ll_swallowed_down, vk) {
+            return vk_bit_get(&shared.ll_phys_down, vk);
+        }
+        // Use live `GetAsyncKeyState` (never thread-queue `GetKeyState`, which freezes while
+        // `main_hwnd` is unfocused and would otherwise report stale modifiers on hover!).
+        vk_bit_get(&shared.ll_phys_down, vk) || (unsafe { GetAsyncKeyState(vk as i32) } < 0)
+    } else {
+        unsafe { GetKeyState(vk as i32) < 0 }
+    }
+}
+
+unsafe fn reconcile_unswallowed_modifiers(shared: &ViewerShared, skip_vk: Option<u16>) {
+    for &(mod_vk, mod_scan, mod_ext) in &MODIFIER_KEYS {
+        if skip_vk == Some(mod_vk) {
+            continue;
+        }
+        if vk_bit_get(&shared.ll_phys_down, mod_vk)
+            && !vk_bit_get(&shared.ll_swallowed_down, mod_vk)
+            && GetAsyncKeyState(mod_vk as i32) >= 0
+        {
+            vk_bit_set(&shared.ll_phys_down, mod_vk, false);
+            vk_bit_set(&shared.ll_local_down, mod_vk, false);
+            if mod_vk == VK_LCONTROL {
+                shared.ll_altgr_fake_lctrl.store(false, Ordering::Relaxed);
+            }
+            if vk_bit_set(&shared.ll_remote_down, mod_vk, false) {
+                if mod_vk == VK_LSHIFT {
+                    shared.remote_lshift_down.store(false, Ordering::Relaxed);
+                } else if mod_vk == VK_RSHIFT {
+                    shared.remote_rshift_down.store(false, Ordering::Relaxed);
+                }
+                shared.send_key(KeyEvent {
+                    flags: if mod_ext { KEY_FLAG_EXTENDED } else { 0 },
+                    scancode: mod_scan,
+                    vk: mod_vk,
+                });
+            }
+        }
+    }
+}
+
+unsafe fn handle_integrity_rid(process: HANDLE) -> Option<u32> {
+    let mut token: HANDLE = null_mut();
+    if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+        return None;
+    }
+    let mut buf = [0u64; 16];
+    let mut ret_len = 0u32;
+    let ok = GetTokenInformation(
+        token,
+        TokenIntegrityLevel,
+        buf.as_mut_ptr().cast(),
+        std::mem::size_of_val(&buf) as u32,
+        &mut ret_len,
+    );
+    CloseHandle(token);
+    if ok == 0 {
+        return None;
+    }
+    let tml = &*(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>());
+    let sid = tml.Label.Sid;
+    if sid.is_null() {
+        return None;
+    }
+    let count_ptr = GetSidSubAuthorityCount(sid);
+    if count_ptr.is_null() || *count_ptr == 0 {
+        return None;
+    }
+    let sub_ptr = GetSidSubAuthority(sid, u32::from(*count_ptr - 1));
+    if sub_ptr.is_null() {
+        None
+    } else {
+        Some(*sub_ptr)
+    }
+}
+
+/// Returns `true` when the active foreground window belongs to a higher-integrity (Administrator /
+/// System) process whose UIPI boundary suppresses Medium-IL `WH_KEYBOARD_LL` `KeyUp` callbacks.
+unsafe fn is_foreground_uipi_blocked() -> bool {
+    let fg = GetForegroundWindow();
+    if fg.is_null() {
+        return false;
+    }
+    let mut fg_pid = 0u32;
+    GetWindowThreadProcessId(fg, &mut fg_pid);
+    if fg_pid == 0 || fg_pid == GetCurrentProcessId() {
+        return false;
+    }
+    let self_rid = handle_integrity_rid(GetCurrentProcess()).unwrap_or(0x2000);
+    let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, fg_pid);
+    if proc.is_null() {
+        return true;
+    }
+    let fg_rid = handle_integrity_rid(proc);
+    CloseHandle(proc);
+    match fg_rid {
+        Some(r) => r > self_rid,
+        None => true,
+    }
+}
+
+fn is_mod_pair_down(shared: &ViewerShared, left_vk: u16, right_vk: u16) -> bool {
+    is_vk_down_ui(shared, left_vk) || is_vk_down_ui(shared, right_vk)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalViewerAction {
+    CloseViewer,
+    ToggleControl,
+    SmartFit,
+    ToggleToolbar { release_mods: bool },
+    OpenSettings,
+    MaxFit,
+    ToggleFullscreen { release_mods: bool },
+    ToggleHud,
+    ToggleAudio,
+    OpenFileTransfer,
+    CycleMonitor,
+    SwitchHost(HostSwitchAction),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+}
+
+impl LocalViewerAction {
+    fn to_wparam(self) -> WPARAM {
+        match self {
+            Self::CloseViewer => 1,
+            Self::ToggleControl => 2,
+            Self::SmartFit => 3,
+            Self::ToggleToolbar { release_mods: false } => 4,
+            Self::ToggleToolbar { release_mods: true } => 5,
+            Self::OpenSettings => 6,
+            Self::MaxFit => 7,
+            Self::ToggleFullscreen { release_mods: false } => 8,
+            Self::ToggleFullscreen { release_mods: true } => 9,
+            Self::ToggleHud => 10,
+            Self::ToggleAudio => 11,
+            Self::OpenFileTransfer => 12,
+            Self::CycleMonitor => 13,
+            Self::SwitchHost(HostSwitchAction::TogglePrevious) => 14,
+            Self::SwitchHost(HostSwitchAction::Prev) => 15,
+            Self::SwitchHost(HostSwitchAction::Next) => 16,
+            Self::ZoomIn => 17,
+            Self::ZoomOut => 18,
+            Self::ZoomReset => 19,
+            Self::SwitchHost(HostSwitchAction::Index(i)) => 100 + (i & 0xFF),
+        }
+    }
+
+    fn from_wparam(wp: WPARAM) -> Option<Self> {
+        match wp {
+            1 => Some(Self::CloseViewer),
+            2 => Some(Self::ToggleControl),
+            3 => Some(Self::SmartFit),
+            4 => Some(Self::ToggleToolbar { release_mods: false }),
+            5 => Some(Self::ToggleToolbar { release_mods: true }),
+            6 => Some(Self::OpenSettings),
+            7 => Some(Self::MaxFit),
+            8 => Some(Self::ToggleFullscreen { release_mods: false }),
+            9 => Some(Self::ToggleFullscreen { release_mods: true }),
+            10 => Some(Self::ToggleHud),
+            11 => Some(Self::ToggleAudio),
+            12 => Some(Self::OpenFileTransfer),
+            13 => Some(Self::CycleMonitor),
+            14 => Some(Self::SwitchHost(HostSwitchAction::TogglePrevious)),
+            15 => Some(Self::SwitchHost(HostSwitchAction::Prev)),
+            16 => Some(Self::SwitchHost(HostSwitchAction::Next)),
+            17 => Some(Self::ZoomIn),
+            18 => Some(Self::ZoomOut),
+            19 => Some(Self::ZoomReset),
+            100..=199 => Some(Self::SwitchHost(HostSwitchAction::Index(wp - 100))),
+            _ => None,
+        }
+    }
+}
+
+/// Pure matcher for Computer Mirror's local viewer & Software-KVM hotkeys.
+/// When `pointer_over_remote` is `true`, `Alt+F4` is NOT consumed locally so it closes apps on the
+/// remote Host instead of killing the local viewer window!
+/// When `is_altgr` is `true` (European `AltGr` = synthetic `LCtrl 0x021D` + `RAlt`), `Ctrl+Alt`
+/// viewer hotkeys are skipped so `AltGr + 1..9 / [ / ] / F` types printable symbols on the Host!
+fn match_local_viewer_hotkey(
+    vk: u16,
+    scancode: u16,
+    extended: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    is_altgr: bool,
+    has_multiple_targets: bool,
+    pointer_over_remote: bool,
+) -> Option<LocalViewerAction> {
+    if !pointer_over_remote && alt && !ctrl && vk == VK_F4 {
+        return Some(LocalViewerAction::CloseViewer);
+    }
+    if !ctrl && !alt && !shift && vk == VK_F8 {
+        return Some(LocalViewerAction::ToggleControl);
+    }
+    if !ctrl && !alt && !shift && vk == VK_F9 {
+        return Some(LocalViewerAction::SmartFit);
+    }
+    if (!ctrl && !alt && !shift && vk == VK_F10)
+        || (ctrl && shift && !alt && vk == b'B' as u16)
+    {
+        return Some(LocalViewerAction::ToggleToolbar {
+            release_mods: ctrl || shift,
+        });
+    }
+    if ctrl && !alt && !shift && vk == VK_OEM_COMMA {
+        return Some(LocalViewerAction::OpenSettings);
+    }
+    if ctrl && shift && !alt && vk == b'9' as u16 {
+        return Some(LocalViewerAction::MaxFit);
+    }
+    if (!ctrl && !alt && !shift && vk == VK_F11)
+        || (!is_altgr && ctrl && alt && !shift && vk == b'F' as u16)
+    {
+        return Some(LocalViewerAction::ToggleFullscreen {
+            release_mods: ctrl || alt,
+        });
+    }
+    if ctrl && shift && !alt && vk == b'O' as u16 {
+        return Some(LocalViewerAction::ToggleHud);
+    }
+    if ctrl && shift && !alt && vk == b'A' as u16 {
+        return Some(LocalViewerAction::ToggleAudio);
+    }
+    if ctrl && shift && !alt && vk == b'T' as u16 {
+        return Some(LocalViewerAction::OpenFileTransfer);
+    }
+    if ctrl && shift && !alt && vk == b'M' as u16 {
+        return Some(LocalViewerAction::CycleMonitor);
+    }
+    if !is_altgr && ctrl && alt && !shift && has_multiple_targets {
+        if vk == VK_OEM_3 || (!extended && scancode == 0x29) {
+            return Some(LocalViewerAction::SwitchHost(HostSwitchAction::TogglePrevious));
+        }
+        if (b'1' as u16..=b'9' as u16).contains(&vk) {
+            return Some(LocalViewerAction::SwitchHost(HostSwitchAction::Index(
+                (vk - b'1' as u16) as usize,
+            )));
+        }
+        if vk == VK_OEM_4 {
+            return Some(LocalViewerAction::SwitchHost(HostSwitchAction::Prev));
+        }
+        if vk == VK_OEM_6 {
+            return Some(LocalViewerAction::SwitchHost(HostSwitchAction::Next));
+        }
+    }
+    if alt && !ctrl && !shift {
+        match vk {
+            0xBB => return Some(LocalViewerAction::ZoomIn),
+            0xBD => return Some(LocalViewerAction::ZoomOut),
+            x if x == b'0' as u16 => return Some(LocalViewerAction::ZoomReset),
+            _ => {}
+        }
+    }
+    None
+}
+
+unsafe fn execute_local_viewer_action(
+    hwnd: HWND,
+    shared: &ViewerShared,
+    action: LocalViewerAction,
+    is_repeat: bool,
+) {
+    match action {
+        LocalViewerAction::CloseViewer => {
+            if !is_repeat {
+                DestroyWindow(hwnd);
+            }
+        }
+        LocalViewerAction::ToggleControl => {
+            if !is_repeat {
+                let next = !shared.control_enabled.load(Ordering::Relaxed);
+                if !next {
+                    shared.release_all_remote();
+                }
+                shared.control_enabled.store(next, Ordering::Relaxed);
+                PostMessageW(hwnd, WM_APP_TITLE, 0, 0);
+                PostMessageW(hwnd, WM_APP_HUD, 0, 0);
+            }
+        }
+        LocalViewerAction::SmartFit => {
+            if !is_repeat {
+                apply_window_size_preset(hwnd, shared, WindowSizePreset::SmartFit);
+            }
+        }
+        LocalViewerAction::ToggleToolbar { release_mods } => {
+            if !is_repeat {
+                if release_mods {
+                    shared.release_all_remote();
+                }
+                toggle_toolbar(hwnd, shared);
+            }
+        }
+        LocalViewerAction::OpenSettings => {
+            if !is_repeat {
+                shared.release_all_remote();
+                show_settings_modal(hwnd, shared);
+            }
+        }
+        LocalViewerAction::MaxFit => {
+            if !is_repeat {
+                shared.release_all_remote();
+                apply_window_size_preset(hwnd, shared, WindowSizePreset::MaxFit);
+            }
+        }
+        LocalViewerAction::ToggleFullscreen { release_mods } => {
+            if !is_repeat {
+                if release_mods {
+                    shared.release_all_remote();
+                }
+                toggle_fullscreen(hwnd, shared);
+            }
+        }
+        LocalViewerAction::ToggleHud => {
+            if !is_repeat {
+                shared.release_all_remote();
+                let next = !shared.hud_visible.load(Ordering::Relaxed);
+                shared.hud_visible.store(next, Ordering::Relaxed);
+                reposition_hud(hwnd, shared);
+                refresh_bar(shared);
+            }
+        }
+        LocalViewerAction::ToggleAudio => {
+            if !is_repeat {
+                shared.release_all_remote();
+                let next = !shared.audio_enabled.load(Ordering::Relaxed);
+                shared.audio_enabled.store(next, Ordering::Release);
+                shared.send_host_policy();
+                reposition_hud(hwnd, shared);
+                refresh_bar(shared);
+            }
+        }
+        LocalViewerAction::OpenFileTransfer => {
+            if !is_repeat {
+                shared.release_all_remote();
+                shared.file_ui.open_or_focus_window(hwnd);
+            }
+        }
+        LocalViewerAction::CycleMonitor => {
+            if !is_repeat {
+                shared.release_all_remote();
+                shared.cycle_monitor();
+            }
+        }
+        LocalViewerAction::SwitchHost(switch_action) => {
+            if !is_repeat {
+                shared.release_all_remote();
+                shared.request_host_switch(switch_action);
+            }
+        }
+        LocalViewerAction::ZoomIn | LocalViewerAction::ZoomOut | LocalViewerAction::ZoomReset => {
+            if !is_repeat {
+                shared.release_all_remote();
+            }
+            let cur = shared.view.zoom_pct.load(Ordering::Relaxed);
+            let next = match action {
+                LocalViewerAction::ZoomIn => (cur + 25).min(400),
+                LocalViewerAction::ZoomOut => cur.saturating_sub(25).max(100),
+                _ => 100,
+            };
+            shared.view.zoom_pct.store(next, Ordering::Relaxed);
+            if next == 100 {
+                shared.view.pan_x_milli.store(0, Ordering::Relaxed);
+                shared.view.pan_y_milli.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Returns `true` when no local viewer modal/popup is open and the mouse cursor is directly over
+/// the visible, unoccluded remote video viewport (`video_hwnd` or click-through `hud_hwnd`).
+unsafe fn is_cursor_over_unoccluded_video(shared: &ViewerShared) -> bool {
+    if !shared.running.load(Ordering::Relaxed)
+        || shared.settings_open.load(Ordering::Relaxed)
+        || shared.bar_popup_open.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    let main_hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+    let video_hwnd = shared.video_hwnd_raw.load(Ordering::Relaxed) as HWND;
+    if main_hwnd.is_null() || video_hwnd.is_null() {
+        return false;
+    }
+    if IsWindowVisible(video_hwnd) == 0 || IsIconic(main_hwnd) != 0 || IsWindowEnabled(main_hwnd) == 0
+    {
+        return false;
+    }
+    // Never hijack keyboard input when our own File Transfer window has a modal file picker open
+    // (`IsWindowEnabled(ft_hwnd) == 0`) or when another window in our own process (`ft_hwnd`,
+    // `IFileOpenDialog`, `SettingsModal`) holds active foreground focus!
+    let ft_hwnd = shared.file_ui.window_hwnd();
+    if !ft_hwnd.is_null() && IsWindow(ft_hwnd) != 0 && IsWindowEnabled(ft_hwnd) == 0 {
+        return false;
+    }
+    let fg = GetForegroundWindow();
+    if !fg.is_null() && fg != main_hwnd {
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut fg_pid);
+        if fg_pid == GetCurrentProcessId() {
+            return false;
+        }
+    }
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt) == 0 {
+        return false;
+    }
+    let mut vr = RECT::default();
+    if GetWindowRect(video_hwnd, &mut vr) == 0 {
+        return false;
+    }
+    if pt.x < vr.left || pt.x >= vr.right || pt.y < vr.top || pt.y >= vr.bottom {
+        return false;
+    }
+    let hit = WindowFromPoint(pt);
+    if hit.is_null() {
+        return false;
+    }
+    let hud_hwnd = shared.hud_hwnd_raw.load(Ordering::Relaxed) as HWND;
+    hit == video_hwnd || (!hud_hwnd.is_null() && hit == hud_hwnd)
+}
+
+unsafe fn is_cursor_over_remote_screen(shared: &ViewerShared) -> bool {
+    shared.control_enabled.load(Ordering::Relaxed) && is_cursor_over_unoccluded_video(shared)
+}
+
+/// Syncs any physically held modifiers (`Shift` / `Ctrl` / `Alt` / `Win`) to the active remote
+/// session before a remote key or mouse button press (so holding `Ctrl` outside the window and
+/// moving onto the remote screen to press `V` or click works seamlessly!).
+unsafe fn sync_held_modifiers_to_remote(
+    hwnd: HWND,
+    shared: &ViewerShared,
+    skip_vk: Option<u16>,
+) {
+    if !shared.control_enabled.load(Ordering::Relaxed) {
+        return;
+    }
+    reconcile_unswallowed_modifiers(shared, skip_vk);
+    let mut any_down = false;
+    for &(mod_vk, mod_scan, mod_ext) in &MODIFIER_KEYS {
+        if skip_vk == Some(mod_vk) {
+            continue;
+        }
+        let phys = is_vk_down_ui(shared, mod_vk);
+        let rem = vk_bit_get(&shared.ll_remote_down, mod_vk);
+        if phys != rem {
+            vk_bit_set(&shared.ll_remote_down, mod_vk, phys);
+            if mod_vk == VK_LSHIFT {
+                shared.remote_lshift_down.store(phys, Ordering::Relaxed);
+                if phys && !hwnd.is_null() {
+                    SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+                }
+            } else if mod_vk == VK_RSHIFT {
+                shared.remote_rshift_down.store(phys, Ordering::Relaxed);
+                if phys && !hwnd.is_null() {
+                    SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+                }
+            }
+            let mut flags = 0u8;
+            if phys {
+                flags |= KEY_FLAG_DOWN;
+                any_down = true;
+            }
+            if mod_ext {
+                flags |= KEY_FLAG_EXTENDED;
+            }
+            shared.send_key(KeyEvent {
+                flags,
+                scancode: mod_scan,
+                vk: mod_vk,
+            });
+        } else if rem {
+            any_down = true;
+        }
+    }
+    if any_down && !hwnd.is_null() {
+        SetTimer(hwnd, TIMER_HOOK_WATCHDOG, 80, None);
+    }
+}
+
+unsafe fn forward_normalized_remote_key(
+    hwnd: HWND,
+    shared: &ViewerShared,
+    vk: u16,
+    scancode: u16,
+    extended: bool,
+    is_down: bool,
+    is_repeat: bool,
+) {
+    let is_lshift = vk == VK_LSHIFT;
+    let is_rshift = vk == VK_RSHIFT;
+    let is_pure_mod = matches!(
+        vk,
+        VK_LSHIFT
+            | VK_RSHIFT
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_LMENU
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+    );
+    if is_repeat && (is_pure_mod || vk == VK_HANGUL || vk == VK_HANJA) {
+        return;
+    }
+
+    if is_down {
+        sync_held_modifiers_to_remote(hwnd, shared, Some(vk));
+    }
+
+    if is_lshift {
+        shared.remote_lshift_down.store(is_down, Ordering::Relaxed);
+        if is_down && !hwnd.is_null() {
+            SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+        }
+    } else if is_rshift {
+        shared.remote_rshift_down.store(is_down, Ordering::Relaxed);
+        if is_down && !hwnd.is_null() {
+            SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+        }
+    } else {
+        sync_shift_modifiers(hwnd, shared, false);
+    }
+
+    vk_bit_set(&shared.ll_remote_down, vk, is_down);
+
+    if vk == VK_HANGUL && should_synthesize_hangul_down(&shared.hangul_saw_down, is_down) {
+        shared.send_key(KeyEvent {
+            flags: KEY_FLAG_DOWN,
+            scancode: 0,
+            vk: VK_HANGUL,
+        });
+    } else if vk == VK_HANJA && should_synthesize_hangul_down(&shared.hanja_saw_down, is_down) {
+        shared.send_key(KeyEvent {
+            flags: KEY_FLAG_DOWN,
+            scancode: 0,
+            vk: VK_HANJA,
+        });
+    }
+
+    let mut flags = 0u8;
+    if is_down {
+        flags |= KEY_FLAG_DOWN;
+    }
+    if extended {
+        flags |= KEY_FLAG_EXTENDED;
+    }
+    shared.send_key(KeyEvent {
+        flags,
+        scancode,
+        vk,
+    });
+}
+
+std::thread_local! {
+    static LL_HOOK_SHARED_PTR: std::cell::Cell<*const ViewerShared> =
+        const { std::cell::Cell::new(null()) };
+}
+
+struct LlKeyboardHookGuard {
+    hhook: HHOOK,
+    shared: Arc<ViewerShared>,
+}
+
+impl LlKeyboardHookGuard {
+    unsafe fn install(shared: Arc<ViewerShared>) -> Self {
+        LL_HOOK_SHARED_PTR.with(|c| c.set(Arc::as_ptr(&shared)));
+        let hhook = SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(ll_keyboard_proc),
+            GetModuleHandleW(null()),
+            0,
+        );
+        if !hhook.is_null() {
+            shared.ll_hook_active.store(true, Ordering::Release);
+        } else {
+            LL_HOOK_SHARED_PTR.with(|c| c.set(null()));
+        }
+        Self { hhook, shared }
+    }
+}
+
+impl Drop for LlKeyboardHookGuard {
+    fn drop(&mut self) {
+        self.shared.ll_hook_active.store(false, Ordering::Release);
+        LL_HOOK_SHARED_PTR.with(|c| c.set(null()));
+        if !self.hhook.is_null() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(self.hhook);
+            }
+            self.hhook = null_mut();
+        }
+        vk_bit_clear_all(&self.shared.ll_phys_down);
+        vk_bit_clear_all(&self.shared.ll_swallowed_down);
+        vk_bit_clear_all(&self.shared.ll_local_down);
+        vk_bit_clear_all(&self.shared.ll_remote_down);
+        self.shared.ll_altgr_fake_lctrl.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Resolves whether physical `0xE038` is `VK_HANGUL` or `VK_RMENU` consistently across KeyDown
+/// and KeyUp (preventing `AltGr` release `LCtrl Up -> 0xE038 Up` from misrouting `VK_RMENU Up` as
+/// `VK_HANGUL` when Korean `kbd101a` is also installed!).
+fn resolve_e038_is_hangul<F: FnOnce() -> bool>(
+    raw_ext: bool,
+    raw_scan: u16,
+    is_down: bool,
+    rmenu_phys_down: bool,
+    hangul_phys_down: bool,
+    query_layouts: F,
+) -> bool {
+    if !raw_ext || raw_scan != 0x38 {
+        return false;
+    }
+    if !is_down {
+        if rmenu_phys_down && !hangul_phys_down {
+            return false;
+        }
+        if hangul_phys_down {
+            return true;
+        }
+    }
+    query_layouts()
+}
+
+unsafe extern "system" fn ll_keyboard_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code < 0 || code != HC_ACTION as i32 || lparam == 0 {
+        return CallNextHookEx(null_mut(), code, wparam, lparam);
+    }
+    let ptr = LL_HOOK_SHARED_PTR.with(|c| c.get());
+    if ptr.is_null() {
+        return CallNextHookEx(null_mut(), code, wparam, lparam);
+    }
+    let shared = &*ptr;
+
+    let msg = wparam as u32;
+    let is_down = match msg {
+        WM_KEYDOWN | WM_SYSKEYDOWN => true,
+        WM_KEYUP | WM_SYSKEYUP => false,
+        _ => return CallNextHookEx(null_mut(), code, wparam, lparam),
+    };
+
+    let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+    // Ignore synthetic events injected by our own local Windows Host (`SendInput`) in loopback mode.
+    if kb.dwExtraInfo == CM_SYNTHETIC_EXTRA_INFO {
+        return CallNextHookEx(null_mut(), code, wparam, lparam);
+    }
+
+    let main_hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+    let raw_vk = (kb.vkCode & 0xFFFF) as u16;
+
+    // Pass 16-bit UTF-16 `VK_PACKET` (`KEYEVENTF_UNICODE` from Touch Keyboard / Emoji Panel /
+    // Voice Typing / Unicode remappers) straight through without truncating `kb.scanCode` to 8 bits!
+    if raw_vk == VK_PACKET {
+        if is_cursor_over_remote_screen(shared) {
+            if is_down {
+                sync_held_modifiers_to_remote(main_hwnd, shared, None);
+            }
+            let mut flags = KEY_FLAG_UNICODE;
+            if is_down {
+                flags |= KEY_FLAG_DOWN;
+            }
+            shared.send_key(KeyEvent {
+                flags,
+                scancode: (kb.scanCode & 0xFFFF) as u16,
+                vk: 0,
+            });
+            return 1;
+        }
+        return CallNextHookEx(null_mut(), code, wparam, lparam);
+    }
+
+    let raw_scan = (kb.scanCode & 0xFF) as u16;
+    let scan_hi = ((kb.scanCode >> 8) & 0xFF) as u16;
+    let raw_ext = (kb.flags & LLKHF_EXTENDED) != 0 || scan_hi == 0xE0;
+
+    if is_down {
+        reconcile_unswallowed_modifiers(shared, None);
+    }
+    let lctrl_down = vk_bit_get(&shared.ll_phys_down, VK_LCONTROL);
+    let e038_is_hangul = resolve_e038_is_hangul(
+        raw_ext,
+        raw_scan,
+        is_down,
+        vk_bit_get(&shared.ll_phys_down, VK_RMENU),
+        vk_bit_get(&shared.ll_phys_down, VK_HANGUL),
+        || system_maps_e038_to_hangul(lctrl_down, true),
+    );
+    let (vk, scancode, extended) =
+        normalize_win32_key(raw_vk, raw_scan, raw_ext, e038_is_hangul);
+
+    if vk == VK_LCONTROL {
+        if is_down {
+            if scan_hi == 0x02 {
+                shared.ll_altgr_fake_lctrl.store(true, Ordering::Relaxed);
+            }
+        } else {
+            shared.ll_altgr_fake_lctrl.store(false, Ordering::Relaxed);
+        }
+    }
+
+    let was_phys_down = vk_bit_set(&shared.ll_phys_down, vk, is_down);
+    let mut is_repeat = is_down && was_phys_down;
+
+    if !is_down {
+        let was_local = vk_bit_set(&shared.ll_local_down, vk, false);
+        let was_swallowed = vk_bit_set(&shared.ll_swallowed_down, vk, false);
+        let was_remote = vk_bit_set(&shared.ll_remote_down, vk, false);
+
+        if was_swallowed {
+            if was_remote {
+                forward_normalized_remote_key(main_hwnd, shared, vk, scancode, extended, false, false);
+            }
+            return 1;
+        }
+
+        // Korean 103/106-key PS/2 make-only 0xF2/0xF1 keyboards emit KeyUp(VK_HANGUL/VK_HANJA) with NO KeyDown:
+        if (vk == VK_HANGUL || vk == VK_HANJA) && !was_local && is_cursor_over_remote_screen(shared)
+        {
+            forward_normalized_remote_key(main_hwnd, shared, vk, scancode, extended, false, false);
+            return 1;
+        }
+
+        // If a modifier was pressed outside `video_hwnd` and synced across entry, release it on
+        // the remote Host AND still pass KeyUp through `CallNextHookEx` so local Windows releases it!
+        if was_remote {
+            forward_normalized_remote_key(main_hwnd, shared, vk, scancode, extended, false, false);
+        }
+        return CallNextHookEx(null_mut(), code, wparam, lparam);
+    }
+
+    // KeyDown path:
+    let over_video = is_cursor_over_unoccluded_video(shared);
+    // Lock per-hold ownership across cursor boundary crossings & F8 toggles so local Windows never
+    // sees a mid-hold repeat KeyDown without KeyUp (or an initial local KeyDown with a swallowed KeyUp):
+    if vk_bit_get(&shared.ll_swallowed_down, vk) {
+        if !over_video || !shared.control_enabled.load(Ordering::Relaxed) {
+            return 1;
+        }
+    } else if vk_bit_get(&shared.ll_local_down, vk) {
+        if GetAsyncKeyState(vk as i32) < 0 {
+            return CallNextHookEx(null_mut(), code, wparam, lparam);
+        }
+        // Prior KeyUp was missed while an elevated (UIPI) window had focus; treat as fresh press.
+        vk_bit_set(&shared.ll_local_down, vk, false);
+        is_repeat = false;
+    }
+
+    if !over_video {
+        vk_bit_set(&shared.ll_local_down, vk, true);
+        return CallNextHookEx(null_mut(), code, wparam, lparam);
+    }
+
+    let ctrl = vk_bit_get(&shared.ll_phys_down, VK_LCONTROL)
+        || vk_bit_get(&shared.ll_phys_down, VK_RCONTROL);
+    let shift = vk_bit_get(&shared.ll_phys_down, VK_LSHIFT)
+        || vk_bit_get(&shared.ll_phys_down, VK_RSHIFT);
+    let alt =
+        vk_bit_get(&shared.ll_phys_down, VK_LMENU) || vk_bit_get(&shared.ll_phys_down, VK_RMENU);
+    let is_altgr = shared.ll_altgr_fake_lctrl.load(Ordering::Relaxed)
+        && vk_bit_get(&shared.ll_phys_down, VK_RMENU)
+        && !vk_bit_get(&shared.ll_phys_down, VK_LMENU)
+        && !vk_bit_get(&shared.ll_phys_down, VK_RCONTROL);
+
+    // Allow `F8` to resume remote control while hovering over `video_hwnd` even when paused!
+    if !shared.control_enabled.load(Ordering::Relaxed) {
+        if !ctrl && !alt && !shift && vk == VK_F8 {
+            vk_bit_set(&shared.ll_swallowed_down, vk, true);
+            if !main_hwnd.is_null() {
+                let _ = PostMessageW(
+                    main_hwnd,
+                    WM_APP_LOCAL_ACTION,
+                    LocalViewerAction::ToggleControl.to_wparam(),
+                    is_repeat as LPARAM,
+                );
+            }
+            return 1;
+        }
+        vk_bit_set(&shared.ll_local_down, vk, true);
+        return CallNextHookEx(null_mut(), code, wparam, lparam);
+    }
+
+    // Pointer is over the unoccluded remote screen and remote control is enabled!
+    vk_bit_set(&shared.ll_swallowed_down, vk, true);
+    if !main_hwnd.is_null() {
+        SetTimer(main_hwnd, TIMER_HOOK_WATCHDOG, 80, None);
+    }
+
+    if let Some(action) = match_local_viewer_hotkey(
+        vk,
+        scancode,
+        extended,
+        ctrl,
+        alt,
+        shift,
+        is_altgr,
+        shared.has_multiple_targets(),
+        true,
+    ) {
+        if !main_hwnd.is_null() {
+            let _ = PostMessageW(
+                main_hwnd,
+                WM_APP_LOCAL_ACTION,
+                action.to_wparam(),
+                is_repeat as LPARAM,
+            );
+        }
+        return 1;
+    }
+
+    forward_normalized_remote_key(main_hwnd, shared, vk, scancode, extended, true, is_repeat);
+    1
 }
 
 /// Tracks whether `WM_KEYDOWN(VK_HANGUL)` was seen prior to `WM_KEYUP(VK_HANGUL)`.
@@ -4533,12 +5295,17 @@ fn should_synthesize_hangul_down(saw_down: &AtomicBool, is_down: bool) -> bool {
 /// Always false on US/European/103-key-only systems so `Right Alt` / `AltGr` is preserved.
 /// Also preserves European `AltGr` (`LCtrl` + `0xE038`) when a trilingual user is actively
 /// typing in a non-Korean layout.
-unsafe fn system_maps_e038_to_hangul() -> bool {
+unsafe fn system_maps_e038_to_hangul(lctrl_down: bool, hook_active: bool) -> bool {
     const MAPVK_VSC_TO_VK_EX: u32 = 3;
     if MapVirtualKeyW(0xE038, MAPVK_VSC_TO_VK_EX) as u16 == VK_HANGUL {
         return true;
     }
-    if GetKeyState(VK_LCONTROL as i32) < 0 {
+    let os_lctrl = if hook_active {
+        GetAsyncKeyState(VK_LCONTROL as i32) < 0
+    } else {
+        GetKeyState(VK_LCONTROL as i32) < 0
+    };
+    if lctrl_down || os_lctrl {
         return false;
     }
     let count = GetKeyboardLayoutList(0, null_mut());
@@ -4555,8 +5322,8 @@ unsafe fn system_maps_e038_to_hangul() -> bool {
 }
 
 /// Normalizes Win32 `WM_KEYDOWN`/`WM_KEYUP` virtual-key codes, hardware scancodes, and extended
-/// flags so Left/Right Shift, Left/Right Ctrl/Alt, and Korean Hangul/Hanja always reach remote
-/// Windows/macOS/Linux hosts unambiguously.
+/// flags so Left/Right Shift, Left/Right Ctrl/Alt, Left/Right Win, and Korean Hangul/Hanja always
+/// reach remote Windows/macOS/Linux hosts unambiguously.
 fn normalize_win32_key(
     vk: u16,
     scancode: u16,
@@ -4601,34 +5368,42 @@ fn normalize_win32_key(
             (VK_LMENU, 0x38, false)
         };
     }
+    if vk == VK_LWIN || (extended && scancode == 0x5B) {
+        return (VK_LWIN, 0x5B, true);
+    }
+    if vk == VK_RWIN || (extended && scancode == 0x5C) {
+        return (VK_RWIN, 0x5C, true);
+    }
     (vk, scancode, extended)
 }
 
 /// Synchronizes remote Shift modifier state against either:
-/// - `use_async_state = false`: `GetKeyState` (thread message-queue-synchronized, SAFE inside
-///   `WM_KEYDOWN`/`WM_KEYUP`/`WM_*BUTTONDOWN` so fast typing never reorders Shift ahead of queued keys)
-/// - `use_async_state = true`: `GetAsyncKeyState` (live hardware state, ONLY used inside `WM_TIMER`,
-///   which Windows delivers only when no higher-priority keyboard messages are pending, catching the
-///   Win32 dual-Shift dropped `WM_KEYUP` quirk within 40ms).
+/// - `ll_swallowed_down` physical hook tracking when `WH_KEYBOARD_LL` swallowed Shift (since
+///   swallowing a key in `WH_KEYBOARD_LL` prevents Windows from updating `GetKeyState` /
+///   `GetAsyncKeyState`!)
+/// - `use_async_state = false`: `GetKeyState` (thread message-queue-synchronized)
+/// - `use_async_state = true`: `GetAsyncKeyState` (live hardware state inside `WM_TIMER`).
 unsafe fn sync_shift_modifiers(hwnd: HWND, shared: &ViewerShared, use_async_state: bool) {
     if !shared.control_enabled.load(Ordering::Relaxed) {
         return;
     }
-    let (phys_l, phys_r) = if use_async_state {
-        (
-            GetAsyncKeyState(VK_LSHIFT as i32) < 0,
-            GetAsyncKeyState(VK_RSHIFT as i32) < 0,
-        )
-    } else {
-        (
-            GetKeyState(VK_LSHIFT as i32) < 0,
-            GetKeyState(VK_RSHIFT as i32) < 0,
-        )
+    let hook_active = shared.ll_hook_active.load(Ordering::Relaxed);
+    let shift_phys = |vk: u16| -> bool {
+        if hook_active && vk_bit_get(&shared.ll_swallowed_down, vk) {
+            vk_bit_get(&shared.ll_phys_down, vk)
+        } else if hook_active || use_async_state {
+            (hook_active && vk_bit_get(&shared.ll_phys_down, vk))
+                || GetAsyncKeyState(vk as i32) < 0
+        } else {
+            GetKeyState(vk as i32) < 0
+        }
     };
+    let (phys_l, phys_r) = (shift_phys(VK_LSHIFT), shift_phys(VK_RSHIFT));
 
     let rem_l = shared.remote_lshift_down.load(Ordering::Relaxed);
     if phys_l != rem_l {
         shared.remote_lshift_down.store(phys_l, Ordering::Relaxed);
+        vk_bit_set(&shared.ll_remote_down, VK_LSHIFT, phys_l);
         shared.send_key(KeyEvent {
             flags: if phys_l { KEY_FLAG_DOWN } else { 0 },
             scancode: 0x2A,
@@ -4642,6 +5417,7 @@ unsafe fn sync_shift_modifiers(hwnd: HWND, shared: &ViewerShared, use_async_stat
     let rem_r = shared.remote_rshift_down.load(Ordering::Relaxed);
     if phys_r != rem_r {
         shared.remote_rshift_down.store(phys_r, Ordering::Relaxed);
+        vk_bit_set(&shared.ll_remote_down, VK_RSHIFT, phys_r);
         shared.send_key(KeyEvent {
             flags: if phys_r { KEY_FLAG_DOWN } else { 0 },
             scancode: 0x36,
@@ -4753,6 +5529,8 @@ mod tests {
         assert_eq!(normalize_win32_key(VK_HANJA, 0x1D, true, true), (VK_HANJA, 0, false));
         assert_eq!(normalize_win32_key(VK_CONTROL, 0x1D, true, true), (VK_RCONTROL, 0x1D, true));
         assert_eq!(normalize_win32_key(VK_CONTROL, 0x1D, false, false), (VK_LCONTROL, 0x1D, false));
+        assert_eq!(normalize_win32_key(VK_LWIN, 0x5B, false, false), (VK_LWIN, 0x5B, true));
+        assert_eq!(normalize_win32_key(VK_RWIN, 0x5C, false, false), (VK_RWIN, 0x5C, true));
 
         // Verify hangul_saw_down helper handles normal down->up, keyup-only 0xF2, and reset.
         let saw_down = AtomicBool::new(false);
@@ -4763,6 +5541,116 @@ mod tests {
         assert!(!should_synthesize_hangul_down(&saw_down, true));
         saw_down.store(false, Ordering::Relaxed);
         assert!(should_synthesize_hangul_down(&saw_down, false));
+    }
+
+    #[test]
+    fn vk_bitmap_and_local_hotkey_routing_respect_pointer_over_remote() {
+        let map = [const { AtomicU64::new(0) }; 4];
+        assert!(!vk_bit_any(&map));
+        for &vk in &[0x00u16, VK_HANGUL, VK_LMENU, VK_LWIN, VK_LSHIFT, VK_RMENU, 0xFF] {
+            assert!(!vk_bit_set(&map, vk, true));
+            assert!(vk_bit_get(&map, vk));
+            assert!(vk_bit_set(&map, vk, true));
+        }
+        assert!(vk_bit_any(&map));
+        assert!(vk_bit_set(&map, VK_LWIN, false));
+        assert!(!vk_bit_get(&map, VK_LWIN));
+        assert!(vk_bit_get(&map, VK_LSHIFT));
+        vk_bit_clear_all(&map);
+        assert!(!vk_bit_any(&map));
+
+        // Alt+F4 goes to the remote Host when pointer is over the remote screen, and closes the
+        // local viewer only when pointer is outside the remote video viewport!
+        assert_eq!(
+            match_local_viewer_hotkey(VK_F4, 0x3E, false, false, true, false, false, true, true),
+            None
+        );
+        assert_eq!(
+            match_local_viewer_hotkey(VK_F4, 0x3E, false, false, true, false, false, true, false),
+            Some(LocalViewerAction::CloseViewer)
+        );
+
+        // System shortcuts (Win, Win+E, Alt+Tab, Ctrl+Esc, Ctrl+C) pass straight to remote Host.
+        assert_eq!(
+            match_local_viewer_hotkey(VK_LWIN, 0x5B, true, false, false, false, false, true, true),
+            None
+        );
+        assert_eq!(
+            match_local_viewer_hotkey(b'E' as u16, 0x12, false, false, false, false, false, true, true),
+            None
+        );
+        assert_eq!(
+            match_local_viewer_hotkey(VK_TAB, 0x0F, false, false, true, false, false, true, true),
+            None
+        );
+        assert_eq!(
+            match_local_viewer_hotkey(VK_ESCAPE, 0x01, false, true, false, false, false, true, true),
+            None
+        );
+
+        // European AltGr (synthetic LCtrl + RAlt) MUST NOT trigger Ctrl+Alt viewer/KVM hotkeys!
+        assert_eq!(
+            match_local_viewer_hotkey(b'7' as u16, 0x08, false, true, true, false, true, true, true),
+            None
+        );
+        assert_eq!(
+            match_local_viewer_hotkey(VK_OEM_4, 0x1A, false, true, true, false, true, true, true),
+            None
+        );
+        assert_eq!(
+            match_local_viewer_hotkey(b'F' as u16, 0x21, false, true, true, false, true, true, true),
+            None
+        );
+        // Real Ctrl+Alt+1..9 still triggers KVM host switch!
+        assert_eq!(
+            match_local_viewer_hotkey(b'7' as u16, 0x08, false, true, true, false, false, true, true),
+            Some(LocalViewerAction::SwitchHost(HostSwitchAction::Index(6)))
+        );
+
+        // AltGr release order (`LCtrl Up` first, then `0xE038 Up` while `rmenu_phys_down == true`)
+        // must resolve `0xE038 Up` as `VK_RMENU` (`false`), never `VK_HANGUL`, even if Korean is installed!
+        assert!(!resolve_e038_is_hangul(true, 0x38, false, true, false, || true));
+        assert!(resolve_e038_is_hangul(true, 0x38, false, false, true, || false));
+        assert!(resolve_e038_is_hangul(true, 0x38, true, false, false, || true));
+
+        // Process integrity RID query works cleanly on live Windows tokens.
+        assert!(unsafe { handle_integrity_rid(GetCurrentProcess()) }.is_some());
+
+        // Dedicated Computer Mirror & Software-KVM hotkeys still match and round-trip cleanly.
+        let actions = [
+            LocalViewerAction::CloseViewer,
+            LocalViewerAction::ToggleControl,
+            LocalViewerAction::SmartFit,
+            LocalViewerAction::ToggleToolbar { release_mods: false },
+            LocalViewerAction::ToggleToolbar { release_mods: true },
+            LocalViewerAction::OpenSettings,
+            LocalViewerAction::MaxFit,
+            LocalViewerAction::ToggleFullscreen { release_mods: false },
+            LocalViewerAction::ToggleFullscreen { release_mods: true },
+            LocalViewerAction::ToggleHud,
+            LocalViewerAction::ToggleAudio,
+            LocalViewerAction::OpenFileTransfer,
+            LocalViewerAction::CycleMonitor,
+            LocalViewerAction::SwitchHost(HostSwitchAction::TogglePrevious),
+            LocalViewerAction::SwitchHost(HostSwitchAction::Prev),
+            LocalViewerAction::SwitchHost(HostSwitchAction::Next),
+            LocalViewerAction::SwitchHost(HostSwitchAction::Index(0)),
+            LocalViewerAction::SwitchHost(HostSwitchAction::Index(8)),
+            LocalViewerAction::ZoomIn,
+            LocalViewerAction::ZoomOut,
+            LocalViewerAction::ZoomReset,
+        ];
+        for act in actions {
+            assert_eq!(LocalViewerAction::from_wparam(act.to_wparam()), Some(act));
+        }
+        assert_eq!(
+            match_local_viewer_hotkey(VK_OEM_3, 0x29, false, true, true, false, false, true, true),
+            Some(LocalViewerAction::SwitchHost(HostSwitchAction::TogglePrevious))
+        );
+        assert_eq!(
+            match_local_viewer_hotkey(VK_F8, 0x42, false, false, false, false, false, true, true),
+            Some(LocalViewerAction::ToggleControl)
+        );
     }
 
     #[test]
