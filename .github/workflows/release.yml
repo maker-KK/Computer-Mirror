@@ -25,7 +25,7 @@ jobs:
       - name: Build Windows x64 ZIP
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v2.1.4' }
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v2.1.5' }
           .\packaging\build-windows.ps1 -Arch x64 -Version $tag -Zip
       - uses: actions/upload-artifact@v4
         with:
@@ -44,7 +44,7 @@ jobs:
       - name: Build Windows ARM64 ZIP
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v2.1.4' }
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v2.1.5' }
           .\packaging\build-windows.ps1 -Arch arm64 -Version $tag -Zip
       - uses: actions/upload-artifact@v4
         with:
@@ -72,7 +72,7 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             TAG="$GITHUB_REF_NAME"
           else
-            TAG="v2.1.4"
+            TAG="v2.1.5"
           fi
           STAGE="dist/Computer-Mirror-${TAG}-macos-${{ matrix.arch }}"
           rm -rf "$STAGE"
@@ -111,7 +111,7 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             TAG="$GITHUB_REF_NAME"
           else
-            TAG="v2.1.4"
+            TAG="v2.1.5"
           fi
           STAGE="dist/Computer-Mirror-${TAG}-ubuntu-${{ matrix.arch }}"
           sh packaging/build-ubuntu.sh "$STAGE"

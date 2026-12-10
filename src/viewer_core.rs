@@ -217,14 +217,15 @@ pub struct ActiveSession {
     pub nonce: [u8; 16],
 }
 
-struct KeyWindow {
-    seq: u32,
-    pending: VecDeque<(u32, KeyEvent)>,
+/// Non-blocking sliding-window keyboard sender shared across Windows, macOS, and Linux viewers.
+pub(crate) struct KeyWindow {
+    pub(crate) seq: u32,
+    pub(crate) pending: VecDeque<(u32, KeyEvent)>,
     last_tx: Instant,
 }
 
 impl KeyWindow {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             seq: 0,
             pending: VecDeque::with_capacity(32),
@@ -232,11 +233,8 @@ impl KeyWindow {
         }
     }
 
-    fn push(&mut self, ev: KeyEvent, nonce: &[u8; 16], sock: &UdpSocket) {
+    pub(crate) fn push(&mut self, ev: KeyEvent, nonce: &[u8; 16], sock: &UdpSocket) {
         self.seq = self.seq.wrapping_add(1);
-        if self.seq == 0 {
-            self.seq = 1;
-        }
         if self.pending.len() >= 32 {
             self.pending.pop_front();
         }
@@ -244,7 +242,20 @@ impl KeyWindow {
         self.flush(nonce, sock);
     }
 
-    fn ack(&mut self, ack_seq: u32) {
+    /// Processes `InputAck(ack_seq)` and self-heals if the host's `last_key_seq` is ever ahead of
+    /// our local `seq` (e.g. after reconnecting to a still-alive host session), re-sequencing any
+    /// unapplied pending events above `ack_seq` and flushing them immediately.
+    pub(crate) fn ack_and_resync(&mut self, ack_seq: u32, nonce: &[u8; 16], sock: &UdpSocket) {
+        let ahead = ack_seq.wrapping_sub(self.seq);
+        if ahead > 0 && ahead < i32::MAX as u32 {
+            self.seq = ack_seq;
+            for entry in self.pending.iter_mut() {
+                self.seq = self.seq.wrapping_add(1);
+                entry.0 = self.seq;
+            }
+            self.flush(nonce, sock);
+            return;
+        }
         while let Some(&(s, _)) = self.pending.front() {
             let diff = ack_seq.wrapping_sub(s);
             if diff < i32::MAX as u32 {
@@ -255,11 +266,16 @@ impl KeyWindow {
         }
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.pending.clear();
     }
 
-    fn retransmit_if_due(&mut self, nonce: &[u8; 16], sock: &UdpSocket) {
+    pub(crate) fn reset(&mut self) {
+        self.seq = 0;
+        self.pending.clear();
+    }
+
+    pub(crate) fn retransmit_if_due(&mut self, nonce: &[u8; 16], sock: &UdpSocket) {
         if !self.pending.is_empty() && self.last_tx.elapsed() >= Duration::from_millis(20) {
             self.flush(nonce, sock);
         }
@@ -649,6 +665,7 @@ fn run_control_loop(
     let mut srtt_us = 10_000.0f64;
     let mut jitter_us = 1_000.0f64;
     let mut last_cursor_seq = 0u32;
+    let mut last_established_session_id: Option<u64> = None;
     let mut incoming_clip: Option<(ClipboardMeta, Vec<Option<Vec<u8>>>, usize)> = None;
     let mut buf = [0u8; 2048];
 
@@ -693,6 +710,9 @@ fn run_control_loop(
                 *state.telemetry.status_line.lock().unwrap() =
                     "Signal lost — reconnecting...".into();
                 *state.session.lock().unwrap() = None;
+                // Clear stale unacked buffer ONLY; keep `KeyWindow.seq` intact in case the host
+                // session (6s timeout) is still alive when `HelloAck` returns!
+                state.keys.lock().unwrap().clear();
             }
         }
 
@@ -735,14 +755,23 @@ fn run_control_loop(
             }
             CtrlOp::HelloAck => {
                 if let Some(ack) = HelloAck::decode(&buf[..n]) {
-                    let is_new = state.active_session().map(|s| s.session_id) != Some(ack.session_id);
-                    if is_new {
+                    let was_disconnected =
+                        state.active_session().map(|s| s.session_id) != Some(ack.session_id);
+                    let is_brand_new_host_session =
+                        Some(ack.session_id) != last_established_session_id;
+                    if was_disconnected {
+                        if is_brand_new_host_session {
+                            last_established_session_id = Some(ack.session_id);
+                            state.keys.lock().unwrap().reset();
+                            state.mouse_seq.store(0, Ordering::Relaxed);
+                            last_cursor_seq = 0;
+                        } else {
+                            state.keys.lock().unwrap().clear();
+                        }
                         *state.session.lock().unwrap() = Some(ActiveSession {
                             session_id: ack.session_id,
                             nonce: ack.nonce,
                         });
-                        state.keys.lock().unwrap().clear();
-                        last_cursor_seq = 0;
                     }
                     state.telemetry.codec.store(ack.codec as u8, Ordering::Relaxed);
                     state
@@ -794,7 +823,11 @@ fn run_control_loop(
                     if body.len() >= 21 && body[0..16] == nonce {
                         let ack_seq = u32::from_be_bytes(body[16..20].try_into().unwrap());
                         let uipi = body[20] != 0;
-                        state.keys.lock().unwrap().ack(ack_seq);
+                        state
+                            .keys
+                            .lock()
+                            .unwrap()
+                            .ack_and_resync(ack_seq, &nonce, &sock);
                         state.telemetry.uipi_blocked.store(uipi, Ordering::Relaxed);
                         last_host_activity = Instant::now();
                     }
@@ -1177,5 +1210,78 @@ mod tests {
             resolve_host_switch(HostSwitchAction::TogglePrevious, 0, None, None),
             None
         );
+    }
+
+    #[test]
+    fn key_window_preserves_seq_on_clear_and_self_heals_when_host_ack_is_ahead() {
+        let tx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let nonce = [0x42u8; 16];
+
+        let mut kw = KeyWindow::new();
+        let ev_down = KeyEvent {
+            flags: KEY_FLAG_DOWN,
+            scancode: 0x1E,
+            vk: 0x41,
+        };
+        let ev_up = KeyEvent {
+            flags: 0,
+            scancode: 0x1E,
+            vk: 0x41,
+        };
+
+        // Initial typing advances sequence to 2; normal InputAck(2) drains pending.
+        kw.push(ev_down, &nonce, &tx);
+        kw.push(ev_up, &nonce, &tx);
+        let mut drain = [0u8; 256];
+        let _ = rx.recv(&mut drain);
+        let _ = rx.recv(&mut drain);
+        kw.ack_and_resync(2, &nonce, &tx);
+        assert_eq!(kw.seq, 2);
+        assert!(kw.pending.is_empty());
+
+        // Same-session 4s reconnect calls `clear()`, NOT `reset()`, keeping monotonic `seq == 2`.
+        kw.clear();
+        assert_eq!(kw.seq, 2);
+        kw.push(ev_down, &nonce, &tx);
+        let n = rx.recv(&mut drain).unwrap();
+        let (end_seq, batch) = decode_key_batch(&drain[..n], &nonce).unwrap();
+        assert_eq!(end_seq, 3);
+        assert_eq!(batch.len(), 1);
+        kw.ack_and_resync(3, &nonce, &tx);
+        assert!(kw.pending.is_empty());
+
+        // Simulate desync where viewer seq reset to 0 while host still has `last_key_seq == 500`:
+        // viewer pushes (1, ev_down) & (2, ev_up), host rejects both and replies `InputAck(500)`.
+        kw.reset();
+        kw.push(ev_down, &nonce, &tx);
+        kw.push(ev_up, &nonce, &tx);
+        let _ = rx.recv(&mut drain);
+        let _ = rx.recv(&mut drain);
+        assert_eq!(kw.seq, 2);
+        assert_eq!(kw.pending.len(), 2);
+
+        // `ack_and_resync(500)` must NOT discard the unapplied events; it must fast-forward `seq`
+        // to 501..=502 and immediately re-flush `KeyBatch(end_seq = 502)`!
+        kw.ack_and_resync(500, &nonce, &tx);
+        assert_eq!(kw.seq, 502);
+        assert_eq!(kw.pending.len(), 2);
+        assert_eq!(kw.pending[0].0, 501);
+        assert_eq!(kw.pending[1].0, 502);
+        let n = rx.recv(&mut drain).unwrap();
+        let (end_seq, batch) = decode_key_batch(&drain[..n], &nonce).unwrap();
+        assert_eq!(end_seq, 502);
+        assert_eq!(batch, vec![ev_down, ev_up]);
+
+        // Duplicate stale `InputAck(500)` arriving right after resync must be ignored cleanly.
+        kw.ack_and_resync(500, &nonce, &tx);
+        assert_eq!(kw.pending.len(), 2);
+
+        // Host now applies 501..=502 and replies `InputAck(502)`, draining `pending`.
+        kw.ack_and_resync(502, &nonce, &tx);
+        assert!(kw.pending.is_empty());
+        assert_eq!(kw.seq, 502);
     }
 }

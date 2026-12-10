@@ -11,7 +11,7 @@
 use crate::config::{AppConfig, CodecChoice, HostTarget};
 use crate::fec_transport::{AssembledFrame, FrameReassembler};
 use crate::protocol::*;
-use crate::viewer_core::{resolve_host_switch, HostSwitchAction, ViewerExit};
+use crate::viewer_core::{resolve_host_switch, HostSwitchAction, KeyWindow, ViewerExit};
 use crate::win_audio::{run_wasapi_player, ViewerAudioTelemetry};
 use crate::win_clipboard::{read_clipboard, spawn_clipboard_watcher, write_clipboard, ClipboardPayload};
 use crate::win_d3d::{win_err, D3dContext, GpuVideoProcessor, HighResTimer, MfGuard};
@@ -19,7 +19,7 @@ use crate::win_decoder::HwDecoder;
 use crate::win_file_ui::{enable_drag_drop, extract_dropped_paths, FileTransferController};
 use crate::win_input::{CM_SYNTHETIC_EXTRA_INFO, CURSOR_IDS};
 use socket2::SockRef;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
@@ -43,9 +43,13 @@ use windows_sys::Win32::Security::{
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenProcess,
+    OpenProcessToken, SetThreadPriority, PROCESS_QUERY_LIMITED_INFORMATION,
+    THREAD_PRIORITY_HIGHEST,
 };
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::{
@@ -61,14 +65,30 @@ const WM_APP_TITLE: u32 = WM_APP + 3;
 const WM_APP_AUTO_FIT: u32 = WM_APP + 4;
 const WM_APP_BAR_REFRESH: u32 = WM_APP + 5;
 const WM_APP_LOCAL_ACTION: u32 = WM_APP + 6;
+const WM_APP_ARM_TIMERS: u32 = WM_APP + 7;
+const WM_APP_REHOOK: u32 = WM_APP + 20;
 
 const TIMER_SHIFT_SYNC: usize = 9001;
 const TIMER_HOOK_WATCHDOG: usize = 9002;
+const ARM_TIMER_SHIFT_SYNC: u8 = 1 << 0;
+const ARM_TIMER_HOOK_WATCHDOG: u8 = 1 << 1;
+const DWMWA_CLOAKED: u32 = 14;
+const LL_PASSTHROUGH_RING_LEN: usize = 64;
 
 #[link(name = "imm32")]
 extern "system" {
     fn ImmAssociateContext(hwnd: HWND, himc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
     fn ImmGetVirtualKey(hwnd: HWND) -> u32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmGetWindowAttribute(
+        hwnd: HWND,
+        dwattribute: u32,
+        pvattribute: *mut std::ffi::c_void,
+        cbattribute: u32,
+    ) -> i32;
 }
 
 const BAR_BASE_HEIGHT_PX: i32 = 34;
@@ -211,72 +231,6 @@ impl SharedTelemetry {
     }
 }
 
-/// Non-blocking sliding-window keyboard sender (never stalls UI or mouse!).
-struct KeyWindow {
-    seq: u32,
-    pending: VecDeque<(u32, KeyEvent)>,
-    last_tx: Instant,
-}
-
-impl KeyWindow {
-    fn new() -> Self {
-        Self {
-            seq: 0,
-            pending: VecDeque::with_capacity(32),
-            last_tx: Instant::now(),
-        }
-    }
-
-    fn push(&mut self, ev: KeyEvent, nonce: &[u8; 16], sock: &UdpSocket) {
-        self.seq = self.seq.wrapping_add(1);
-        if self.seq == 0 {
-            self.seq = 1;
-        }
-        if self.pending.len() >= 32 {
-            self.pending.pop_front();
-        }
-        self.pending.push_back((self.seq, ev));
-        self.flush(nonce, sock);
-    }
-
-    fn ack(&mut self, ack_seq: u32) {
-        while let Some(&(s, _)) = self.pending.front() {
-            let diff = ack_seq.wrapping_sub(s);
-            if diff < i32::MAX as u32 {
-                self.pending.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.pending.clear();
-    }
-
-    fn reset(&mut self) {
-        self.seq = 0;
-        self.pending.clear();
-    }
-
-    fn retransmit_if_due(&mut self, nonce: &[u8; 16], sock: &UdpSocket) {
-        if !self.pending.is_empty() && self.last_tx.elapsed() >= Duration::from_millis(20) {
-            self.flush(nonce, sock);
-        }
-    }
-
-    fn flush(&mut self, nonce: &[u8; 16], sock: &UdpSocket) {
-        if self.pending.is_empty() {
-            return;
-        }
-        let end_seq = self.pending.back().unwrap().0;
-        let events: Vec<KeyEvent> = self.pending.iter().map(|&(_, e)| e).collect();
-        let pkt = encode_key_batch(nonce, end_seq, &events);
-        let _ = sock.send(&pkt);
-        self.last_tx = Instant::now();
-    }
-}
-
 struct VideoViewRect {
     left: AtomicI32,
     top: AtomicI32,
@@ -302,6 +256,7 @@ impl Default for VideoViewRect {
 }
 
 struct ViewerShared {
+    epoch: Instant,
     running: Arc<AtomicBool>,
     control_enabled: AtomicBool,
     hud_visible: AtomicBool,
@@ -347,6 +302,12 @@ struct ViewerShared {
     hangul_saw_down: AtomicBool,
     hanja_saw_down: AtomicBool,
     ll_hook_active: AtomicBool,
+    ll_hook_tid: AtomicU32,
+    ll_last_rehook_ms: AtomicU64,
+    ll_last_passthrough_ms: AtomicU64,
+    ll_passthrough_idx: AtomicU32,
+    ll_passthrough_ring: [AtomicU64; LL_PASSTHROUGH_RING_LEN],
+    pending_timer_arm: AtomicU8,
     ll_altgr_fake_lctrl: AtomicBool,
     ll_phys_down: [AtomicU64; 4],
     ll_swallowed_down: [AtomicU64; 4],
@@ -498,6 +459,90 @@ impl ViewerShared {
         self.keys.lock().unwrap().clear();
         let pkt = encode_simple_ctrl(CtrlOp::ReleaseAll, &nonce, &[]);
         let _ = sock.send(&pkt);
+    }
+
+    /// Monotonic millisecond timestamp (`>= 1`) relative to viewer startup (`0` = never observed).
+    fn now_epoch_ms(&self) -> u64 {
+        (self.epoch.elapsed().as_millis().min((u64::MAX - 1) as u128) as u64) + 1
+    }
+
+    /// Arms Win32 UI timers asynchronously on Thread 0 (safe and non-blocking from any thread,
+    /// including the dedicated `WH_KEYBOARD_LL` hook thread).
+    fn arm_timers(&self, mask: u8) {
+        if mask == 0 {
+            return;
+        }
+        let prev = self.pending_timer_arm.fetch_or(mask, Ordering::AcqRel);
+        if (prev & mask) != mask {
+            let hwnd = self.hwnd_raw.load(Ordering::Relaxed) as HWND;
+            if !hwnd.is_null() {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_ARM_TIMERS, 0, 0);
+                }
+            }
+        }
+    }
+
+    fn reset_ll_hook_key_state(&self, release_remote: bool) {
+        vk_bit_clear_all(&self.ll_phys_down);
+        vk_bit_clear_all(&self.ll_swallowed_down);
+        vk_bit_clear_all(&self.ll_local_down);
+        self.ll_altgr_fake_lctrl.store(false, Ordering::Relaxed);
+        if release_remote {
+            self.release_all_remote();
+        }
+    }
+
+    fn clear_ll_passthrough_ring(&self) {
+        for slot in &self.ll_passthrough_ring {
+            slot.store(0, Ordering::Relaxed);
+        }
+        self.ll_last_passthrough_ms.store(0, Ordering::Release);
+    }
+
+    fn record_ll_passthrough(&self, kb_time: u32, raw_scan_lo: u8, is_down: bool) {
+        let token = pack_ll_passthrough_token(kb_time, raw_scan_lo, is_down);
+        let idx = (self.ll_passthrough_idx.fetch_add(1, Ordering::Relaxed) as usize)
+            & (LL_PASSTHROUGH_RING_LEN - 1);
+        self.ll_passthrough_ring[idx].store(token, Ordering::Release);
+        self.ll_last_passthrough_ms
+            .store(self.now_epoch_ms(), Ordering::Release);
+    }
+
+    /// Requests the dedicated `WH_KEYBOARD_LL` hook thread to reinstall its hook (rate-limited so
+    /// third-party anti-keylogger hook blockers never cause per-keypress thrashing).
+    fn request_ll_rehook(&self, force: bool) {
+        let tid = self.ll_hook_tid.load(Ordering::Acquire);
+        if tid == 0 || !self.running.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = self.now_epoch_ms();
+        let min_gap_ms = if force { 200 } else { 1500 };
+        let prev = self.ll_last_rehook_ms.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < min_gap_ms {
+            return;
+        }
+        if self
+            .ll_last_rehook_ms
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_APP_REHOOK, usize::from(force), 0);
+            }
+        }
+    }
+
+    /// Invoked immediately by `viewer_wndproc` when a keyboard message arrives that `WH_KEYBOARD_LL`
+    /// failed to observe (meaning Windows kernel silently evicted the low-level hook).
+    fn handle_ll_hook_eviction(&self) {
+        self.ll_hook_active.store(false, Ordering::Release);
+        self.clear_ll_passthrough_ring();
+        let had_remote = vk_bit_any(&self.ll_remote_down)
+            || self.remote_lshift_down.load(Ordering::Relaxed)
+            || self.remote_rshift_down.load(Ordering::Relaxed);
+        self.reset_ll_hook_key_state(had_remote);
+        self.request_ll_rehook(false);
     }
 
     fn cycle_monitor(&self) {
@@ -837,6 +882,7 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
     let (switch_tx, switch_rx) = mpsc::channel::<HostSwitchAction>();
 
     let shared = Arc::new(ViewerShared {
+        epoch: Instant::now(),
         running: Arc::new(AtomicBool::new(true)),
         control_enabled: AtomicBool::new(true),
         hud_visible: AtomicBool::new(opts.show_hud),
@@ -882,6 +928,12 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
         hangul_saw_down: AtomicBool::new(false),
         hanja_saw_down: AtomicBool::new(false),
         ll_hook_active: AtomicBool::new(false),
+        ll_hook_tid: AtomicU32::new(0),
+        ll_last_rehook_ms: AtomicU64::new(0),
+        ll_last_passthrough_ms: AtomicU64::new(0),
+        ll_passthrough_idx: AtomicU32::new(0),
+        ll_passthrough_ring: [const { AtomicU64::new(0) }; LL_PASSTHROUGH_RING_LEN],
+        pending_timer_arm: AtomicU8::new(0),
         ll_altgr_fake_lctrl: AtomicBool::new(false),
         ll_phys_down: [const { AtomicU64::new(0) }; 4],
         ll_swallowed_down: [const { AtomicU64::new(0) }; 4],
@@ -1146,12 +1198,11 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
         shared.running.store(false, Ordering::Release);
     } else {
         // Thread 0 (Main): Win32 UI & Sub-millisecond Input Message Loop!
-        // Install `WH_KEYBOARD_LL` so whenever the mouse cursor is positioned over the remote
-        // screen (`video_hwnd`), system keys (`Win`, `Win+*`, `Alt+Tab`, `Alt+Esc`, `Ctrl+Esc`,
-        // `Ctrl`, `Alt`) and typing route directly to the remote Host — even without clicking first —
-        // while moving the cursor outside the remote screen returns all keys to the local PC!
+        // Run `WH_KEYBOARD_LL` on a dedicated high-priority message-only thread (`LlKeyboardHookThread`)
+        // so UI modal menus, window drag/resize loops, file dialogs, or clipboard I/O on Thread 0
+        // can NEVER trigger Windows' `LowLevelHooksTimeout` (~300ms) silent hook eviction!
+        let _ll_hook = LlKeyboardHookThread::spawn(shared.clone());
         unsafe {
-            let _ll_hook = LlKeyboardHookGuard::install(shared.clone());
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 let ft = shared.file_ui.window_hwnd();
@@ -1173,6 +1224,7 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
                 DispatchMessageW(&msg);
             }
         }
+        drop(_ll_hook);
         shared.running.store(false, Ordering::Release);
     }
 
@@ -1282,6 +1334,7 @@ fn control_loop(
     let mut srtt_us = 10_000.0f64;
     let mut jitter_us = 1_000.0f64;
     let mut last_cursor_seq = 0u32;
+    let mut last_established_session_id: Option<u64> = None;
     let mut clipboard_bridged = !spec.push_clipboard_on_connect;
 
     // Pipelined clipboard state (outgoing & incoming).
@@ -1354,7 +1407,9 @@ fn control_loop(
                     "신호 끊김 — 자동 재연결 중...".into();
                 *shared.session.lock().unwrap() = None;
                 shared.audio_session_id.store(0, Ordering::Release);
-                shared.keys.lock().unwrap().reset();
+                // Clear stale unacked buffer ONLY; keep `KeyWindow.seq` intact so a 4..6s hiccup
+                // reconnecting to the same still-alive Host session never drops subsequent keys!
+                shared.keys.lock().unwrap().clear();
                 shared.remote_lshift_down.store(false, Ordering::Relaxed);
                 shared.remote_rshift_down.store(false, Ordering::Relaxed);
                 shared.hangul_saw_down.store(false, Ordering::Relaxed);
@@ -1455,23 +1510,33 @@ fn control_loop(
                         last_hello = Instant::now() - Duration::from_millis(180);
                         continue;
                     }
-                    let is_new = shared
+                    let was_disconnected = shared
                         .session
                         .lock()
                         .unwrap()
                         .as_ref()
                         .map(|s| s.session_id)
                         != Some(ack.session_id);
-                    if is_new {
-                        // Reset KeyWindow & Shift state BEFORE publishing `shared.session` so the
-                        // UI thread cannot push a high-seq key before `reset()` zeroes `seq`!
-                        shared.keys.lock().unwrap().reset();
+                    let is_brand_new_host_session =
+                        Some(ack.session_id) != last_established_session_id;
+                    if was_disconnected {
+                        // Reset or clear KeyWindow BEFORE publishing `shared.session` so the UI
+                        // or hook thread cannot push a new key before sequence state is ready!
+                        if is_brand_new_host_session {
+                            last_established_session_id = Some(ack.session_id);
+                            shared.keys.lock().unwrap().reset();
+                            shared.mouse_seq.store(0, Ordering::Relaxed);
+                            last_cursor_seq = 0;
+                        } else {
+                            // Reconnected after a 4..6s stall to the SAME still-alive Host session
+                            // (`last_key_seq` & `last_mouse_seq` unchanged on Host): preserve `seq`!
+                            shared.keys.lock().unwrap().clear();
+                        }
                         shared.remote_lshift_down.store(false, Ordering::Relaxed);
                         shared.remote_rshift_down.store(false, Ordering::Relaxed);
                         shared.hangul_saw_down.store(false, Ordering::Relaxed);
                         shared.hanja_saw_down.store(false, Ordering::Relaxed);
                         vk_bit_clear_all(&shared.ll_remote_down);
-                        last_cursor_seq = 0;
                         // Publish audio_session_id BEFORE `shared.session` so early CMA2 packets never race.
                         shared
                             .audio_session_id
@@ -1518,7 +1583,10 @@ fn control_loop(
                     }
                     // Cross-host clipboard bridge: after KVM host switch, push local OS clipboard once
                     // so text/images copied on the previous host paste immediately on the new host!
-                    if is_new && !clipboard_bridged && shared.control_enabled.load(Ordering::Relaxed) {
+                    if is_brand_new_host_session
+                        && !clipboard_bridged
+                        && shared.control_enabled.load(Ordering::Relaxed)
+                    {
                         clipboard_bridged = true;
                         if let Some(payload) = read_clipboard() {
                             clip_tx_id = clip_tx_id.wrapping_add(1);
@@ -1563,7 +1631,11 @@ fn control_loop(
                     if body.len() >= 21 && body[0..16] == nonce {
                         let ack_seq = u32::from_be_bytes(body[16..20].try_into().unwrap());
                         let uipi = body[20] != 0;
-                        shared.keys.lock().unwrap().ack(ack_seq);
+                        shared
+                            .keys
+                            .lock()
+                            .unwrap()
+                            .ack_and_resync(ack_seq, &nonce, &sock);
                         shared.telemetry.uipi_blocked.store(uipi, Ordering::Relaxed);
                         last_host_activity = Instant::now();
                     }
@@ -2691,14 +2763,17 @@ unsafe fn reposition_hud(hwnd: HWND, shared: &ViewerShared) {
     } else {
         46
     };
+    // Keep `hud_hwnd` in its owned Z-order right above `main_hwnd`/`video_hwnd` (`SWP_NOZORDER`)
+    // rather than `HWND_TOPMOST`, so it never floats over unrelated local foreground apps or
+    // intercepts cross-thread `WindowFromPoint` when `main_hwnd` is in the background!
     SetWindowPos(
         hud,
-        HWND_TOPMOST,
+        null_mut(),
         pt.x,
         pt.y,
         hud_w,
         hud_h,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
     InvalidateRect(hud, null(), 1);
 }
@@ -3597,6 +3672,9 @@ fn create_viewer_windows(
         // intercepts Shift, Hangul, or shortcuts meant for the remote host.
         let _ = ImmAssociateContext(hwnd, null_mut());
         let _ = ImmAssociateContext(video_hwnd, null_mut());
+        // Receive lock/unlock notifications (`WM_WTSSESSION_CHANGE`) even while unfocused so
+        // `WH_KEYBOARD_LL` refreshes immediately after Windows session unlock / Modern Standby!
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
 
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
@@ -4041,7 +4119,7 @@ unsafe extern "system" fn video_wndproc(
                 {
                     set_fullscreen_bar_revealed(main_hwnd, shared, false);
                 }
-                sync_held_modifiers_to_remote(main_hwnd, shared, None);
+                sync_held_modifiers_to_remote(shared, None);
             }
             // Alt + Left-Drag pans smoothly when zoomed in!
             let alt_down = is_mod_pair_down(shared, VK_LMENU, VK_RMENU);
@@ -4233,6 +4311,46 @@ unsafe extern "system" fn viewer_wndproc(
             }
             0
         }
+        WM_APP_ARM_TIMERS => {
+            let mask = shared.pending_timer_arm.swap(0, Ordering::AcqRel);
+            if (mask & ARM_TIMER_SHIFT_SYNC) != 0 {
+                SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+            }
+            if (mask & ARM_TIMER_HOOK_WATCHDOG) != 0 {
+                SetTimer(hwnd, TIMER_HOOK_WATCHDOG, 80, None);
+            }
+            0
+        }
+        WM_POWERBROADCAST => {
+            let evt = wp as u32;
+            if evt == PBT_APMSUSPEND
+                || evt == PBT_APMRESUMESUSPEND
+                || evt == PBT_APMRESUMEAUTOMATIC
+            {
+                shared.reset_ll_hook_key_state(true);
+                if evt == PBT_APMRESUMESUSPEND || evt == PBT_APMRESUMEAUTOMATIC {
+                    shared.request_ll_rehook(true);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_WTSSESSION_CHANGE => {
+            let state_code = wp as u32;
+            if state_code == WTS_SESSION_LOCK {
+                shared.reset_ll_hook_key_state(true);
+            } else if state_code == WTS_SESSION_UNLOCK {
+                shared.reset_ll_hook_key_state(true);
+                // Clear rate-limit cooldown so an unlock arriving <200ms after `PBT_APMRESUME*`
+                // (which may have fired while `Winlogon` desktop was still active) always rehooks!
+                shared.ll_last_rehook_ms.store(0, Ordering::Release);
+                shared.request_ll_rehook(true);
+            }
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            shared.request_ll_rehook(false);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_DROPFILES => {
             let paths = extract_dropped_paths(wp as HDROP);
             if !paths.is_empty() {
@@ -4250,7 +4368,7 @@ unsafe extern "system" fn viewer_wndproc(
         }
         WM_TIMER => {
             if wp == TIMER_SHIFT_SYNC {
-                sync_shift_modifiers(hwnd, shared, true);
+                sync_shift_modifiers(shared, true);
                 if !shared.remote_lshift_down.load(Ordering::Relaxed)
                     && !shared.remote_rshift_down.load(Ordering::Relaxed)
                 {
@@ -4284,7 +4402,7 @@ unsafe extern "system" fn viewer_wndproc(
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             if is_cursor_over_remote_screen(shared) {
-                sync_held_modifiers_to_remote(hwnd, shared, None);
+                sync_held_modifiers_to_remote(shared, None);
             }
             let delta = ((wp >> 16) & 0xFFFF) as i16;
             let mut pt = POINT {
@@ -4332,7 +4450,36 @@ unsafe extern "system" fn viewer_wndproc(
                     raw_vk = real_vk;
                 }
             }
-            let hook_active = shared.ll_hook_active.load(Ordering::Relaxed);
+            let raw_hook_active = shared.ll_hook_active.load(Ordering::Acquire);
+            let msg_time = GetMessageTime() as u32;
+            let pass_scan_lo = if raw_vk == VK_PACKET {
+                0u8
+            } else {
+                (raw_scan & 0xFF) as u8
+            };
+            let hook_active = if raw_hook_active {
+                let alive = consume_ll_passthrough_proof(
+                    true,
+                    msg_time,
+                    pass_scan_lo,
+                    is_down,
+                    &shared.ll_passthrough_ring,
+                    shared.ll_passthrough_idx.load(Ordering::Acquire),
+                    shared.now_epoch_ms(),
+                    shared.ll_last_passthrough_ms.load(Ordering::Acquire),
+                );
+                if !alive {
+                    // Windows silently evicted `WH_KEYBOARD_LL` (e.g., `LowLevelHooksTimeout`,
+                    // Modern Standby sleep/wake, or third-party hook block): clear stale hook
+                    // bitmaps, trigger rate-limited background re-hooking, and fall straight
+                    // through so EVEN THIS VERY FIRST KEYSTROKE is forwarded with zero loss!
+                    shared.handle_ll_hook_eviction();
+                }
+                alive
+            } else {
+                shared.request_ll_rehook(false);
+                false
+            };
             if hook_active && is_down {
                 reconcile_unswallowed_modifiers(shared, None);
             }
@@ -4381,17 +4528,29 @@ unsafe extern "system" fn viewer_wndproc(
                 }
             }
 
-            // When `WH_KEYBOARD_LL` is active, `ll_keyboard_proc` is the single owner of remote key
-            // forwarding (preventing synthetic loopback feedback, duplicate cross-border KeyUps,
-            // and orphan KeyUps, while keeping non-remote keys strictly local!).
+            // When `WH_KEYBOARD_LL` is proven alive on this event, `ll_keyboard_proc` is the single
+            // owner of remote key forwarding (preventing synthetic loopback feedback, duplicate
+            // cross-border KeyUps, and orphan KeyUps, while keeping non-remote keys strictly local!).
             if hook_active {
+                return 0;
+            }
+            if !shared.control_enabled.load(Ordering::Relaxed)
+                || shared.settings_open.load(Ordering::Relaxed)
+                || shared.bar_popup_open.load(Ordering::Relaxed)
+            {
                 return 0;
             }
             if is_down && (vk as usize) < 256 {
                 shared.suppressed_keyups.lock().unwrap()[vk as usize] = false;
             }
+            // Record that this fallback key press/release already traversed local Windows so if
+            // `WM_APP_REHOOK` reinstalls `WH_KEYBOARD_LL` mid-hold and an auto-repeat sets
+            // `ll_swallowed_down`, the subsequent `KeyUp` still passes through `CallNextHookEx`
+            // to release local Windows (`GetAsyncKeyState`) cleanly!
+            vk_bit_set(&shared.ll_phys_down, vk, is_down);
+            vk_bit_set(&shared.ll_local_down, vk, is_down);
 
-            forward_normalized_remote_key(hwnd, shared, vk, scancode, extended, is_down, is_repeat);
+            forward_normalized_remote_key(shared, vk, scancode, extended, is_down, is_repeat);
             0
         }
         WM_CLOSE => {
@@ -4400,6 +4559,7 @@ unsafe extern "system" fn viewer_wndproc(
         }
         WM_DESTROY => {
             shared.running.store(false, Ordering::Release);
+            let _ = WTSUnRegisterSessionNotification(hwnd);
             KillTimer(hwnd, TIMER_SHIFT_SYNC);
             KillTimer(hwnd, TIMER_HOOK_WATCHDOG);
             shared.file_ui.close_window();
@@ -4455,6 +4615,55 @@ fn vk_bit_any(map: &[AtomicU64; 4]) -> bool {
     map.iter().any(|w| w.load(Ordering::Relaxed) != 0)
 }
 
+fn pack_ll_passthrough_token(kb_time: u32, raw_scan_lo: u8, is_down: bool) -> u64 {
+    (1u64 << 63)
+        | (u64::from(is_down) << 40)
+        | (u64::from(raw_scan_lo) << 32)
+        | u64::from(kb_time)
+}
+
+/// Atomically verifies and consumes the oldest matching `CallNextHookEx` pass-through token
+/// recorded by `ll_keyboard_proc`. Handles multi-key FIFO bursts (up to 64 queued events) and
+/// slow Thread 0 queue drains (up to 10s) without false evictions, while detecting genuine silent
+/// kernel `WH_KEYBOARD_LL` eviction in 0ms (even within the exact same 15.6ms `GetTickCount` tick).
+#[allow(clippy::too_many_arguments)]
+fn consume_ll_passthrough_proof(
+    hook_active: bool,
+    msg_time: u32,
+    raw_scan_lo: u8,
+    is_down: bool,
+    ring: &[AtomicU64; LL_PASSTHROUGH_RING_LEN],
+    write_idx: u32,
+    now_epoch_ms: u64,
+    last_passthrough_ms: u64,
+) -> bool {
+    if !hook_active || last_passthrough_ms == 0 {
+        return false;
+    }
+    if now_epoch_ms.saturating_sub(last_passthrough_ms) > 10_000 {
+        return false;
+    }
+    let head = write_idx as usize;
+    for offset in 0..LL_PASSTHROUGH_RING_LEN {
+        let slot = &ring[(head.wrapping_add(offset)) & (LL_PASSTHROUGH_RING_LEN - 1)];
+        let entry = slot.load(Ordering::Acquire);
+        if (entry & (1u64 << 63)) == 0 {
+            continue;
+        }
+        let slot_time = (entry & 0xFFFF_FFFF) as u32;
+        let slot_scan = ((entry >> 32) & 0xFF) as u8;
+        let slot_down = ((entry >> 40) & 1) != 0;
+        let scan_ok = slot_scan == raw_scan_lo || raw_scan_lo == 0 || slot_scan == 0;
+        let time_ok =
+            msg_time.wrapping_sub(slot_time) <= 50 || slot_time.wrapping_sub(msg_time) <= 16;
+        if slot_down == is_down && scan_ok && time_ok {
+            let _ = slot.compare_exchange(entry, 0, Ordering::AcqRel, Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
+}
+
 fn is_vk_down_ui(shared: &ViewerShared, vk: u16) -> bool {
     if shared.ll_hook_active.load(Ordering::Relaxed) {
         if vk_bit_get(&shared.ll_swallowed_down, vk) {
@@ -4464,7 +4673,7 @@ fn is_vk_down_ui(shared: &ViewerShared, vk: u16) -> bool {
         // `main_hwnd` is unfocused and would otherwise report stale modifiers on hover!).
         vk_bit_get(&shared.ll_phys_down, vk) || (unsafe { GetAsyncKeyState(vk as i32) } < 0)
     } else {
-        unsafe { GetKeyState(vk as i32) < 0 }
+        unsafe { GetKeyState(vk as i32) < 0 || GetAsyncKeyState(vk as i32) < 0 }
     }
 }
 
@@ -4830,6 +5039,51 @@ unsafe fn execute_local_viewer_action(
     }
 }
 
+/// Walks top-level Z-order downward from a click-through overlay (`hud_hwnd` or third-party
+/// `WS_EX_LAYERED | WS_EX_TRANSPARENT` window, which cross-thread `WindowFromPoint` returns
+/// without sending `WM_NCHITTEST`) and returns `true` ONLY when `main_hwnd` is the very first
+/// visible, uncloaked, non-click-through window beneath `overlay_hwnd` at screen point `pt`.
+unsafe fn is_main_hwnd_directly_under_overlay(
+    overlay_hwnd: HWND,
+    main_hwnd: HWND,
+    pt: POINT,
+) -> bool {
+    let mut cur = GetWindow(overlay_hwnd, GW_HWNDNEXT);
+    for _ in 0..256 {
+        if cur.is_null() {
+            return false;
+        }
+        if IsWindowVisible(cur) != 0 && IsIconic(cur) == 0 {
+            let mut cloaked = 0u32;
+            let is_cloaked = DwmGetWindowAttribute(
+                cur,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            ) == 0
+                && cloaked != 0;
+            if !is_cloaked {
+                let ex = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+                let click_through =
+                    (ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT);
+                if !click_through {
+                    let mut r = RECT::default();
+                    if GetWindowRect(cur, &mut r) != 0
+                        && pt.x >= r.left
+                        && pt.x < r.right
+                        && pt.y >= r.top
+                        && pt.y < r.bottom
+                    {
+                        return cur == main_hwnd;
+                    }
+                }
+            }
+        }
+        cur = GetWindow(cur, GW_HWNDNEXT);
+    }
+    false
+}
+
 /// Returns `true` when no local viewer modal/popup is open and the mouse cursor is directly over
 /// the visible, unoccluded remote video viewport (`video_hwnd` or click-through `hud_hwnd`).
 unsafe fn is_cursor_over_unoccluded_video(shared: &ViewerShared) -> bool {
@@ -4849,17 +5103,27 @@ unsafe fn is_cursor_over_unoccluded_video(shared: &ViewerShared) -> bool {
         return false;
     }
     // Never hijack keyboard input when our own File Transfer window has a modal file picker open
-    // (`IsWindowEnabled(ft_hwnd) == 0`) or when another window in our own process (`ft_hwnd`,
-    // `IFileOpenDialog`, `SettingsModal`) holds active foreground focus!
+    // (`IsWindowEnabled(ft_hwnd) == 0`) or when another visible local dialog in our own process
+    // (`ft_hwnd`, `IFileOpenDialog`, `SettingsModal`) holds active foreground focus!
     let ft_hwnd = shared.file_ui.window_hwnd();
     if !ft_hwnd.is_null() && IsWindow(ft_hwnd) != 0 && IsWindowEnabled(ft_hwnd) == 0 {
         return false;
     }
+    let bar_hwnd = shared.bar_hwnd_raw.load(Ordering::Relaxed) as HWND;
+    let fs_bar_hwnd = shared.fs_bar_hwnd_raw.load(Ordering::Relaxed) as HWND;
+    let hud_hwnd = shared.hud_hwnd_raw.load(Ordering::Relaxed) as HWND;
     let fg = GetForegroundWindow();
-    if !fg.is_null() && fg != main_hwnd {
+    if !fg.is_null()
+        && fg != main_hwnd
+        && fg != video_hwnd
+        && fg != bar_hwnd
+        && fg != fs_bar_hwnd
+        && fg != hud_hwnd
+        && IsChild(main_hwnd, fg) == 0
+    {
         let mut fg_pid = 0u32;
         GetWindowThreadProcessId(fg, &mut fg_pid);
-        if fg_pid == GetCurrentProcessId() {
+        if fg_pid == GetCurrentProcessId() && IsWindowVisible(fg) != 0 {
             return false;
         }
     }
@@ -4878,8 +5142,19 @@ unsafe fn is_cursor_over_unoccluded_video(shared: &ViewerShared) -> bool {
     if hit.is_null() {
         return false;
     }
-    let hud_hwnd = shared.hud_hwnd_raw.load(Ordering::Relaxed) as HWND;
-    hit == video_hwnd || (!hud_hwnd.is_null() && hit == hud_hwnd)
+    if (!bar_hwnd.is_null() && hit == bar_hwnd) || (!fs_bar_hwnd.is_null() && hit == fs_bar_hwnd) {
+        return false;
+    }
+    if hit == video_hwnd || IsChild(video_hwnd, hit) != 0 || hit == main_hwnd {
+        return true;
+    }
+    let hit_ex = GetWindowLongW(hit, GWL_EXSTYLE) as u32;
+    let is_click_through_overlay = (!hud_hwnd.is_null() && hit == hud_hwnd)
+        || (hit_ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT);
+    if is_click_through_overlay {
+        return is_main_hwnd_directly_under_overlay(hit, main_hwnd, pt);
+    }
+    false
 }
 
 unsafe fn is_cursor_over_remote_screen(shared: &ViewerShared) -> bool {
@@ -4890,7 +5165,6 @@ unsafe fn is_cursor_over_remote_screen(shared: &ViewerShared) -> bool {
 /// session before a remote key or mouse button press (so holding `Ctrl` outside the window and
 /// moving onto the remote screen to press `V` or click works seamlessly!).
 unsafe fn sync_held_modifiers_to_remote(
-    hwnd: HWND,
     shared: &ViewerShared,
     skip_vk: Option<u16>,
 ) {
@@ -4909,13 +5183,13 @@ unsafe fn sync_held_modifiers_to_remote(
             vk_bit_set(&shared.ll_remote_down, mod_vk, phys);
             if mod_vk == VK_LSHIFT {
                 shared.remote_lshift_down.store(phys, Ordering::Relaxed);
-                if phys && !hwnd.is_null() {
-                    SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+                if phys {
+                    shared.arm_timers(ARM_TIMER_SHIFT_SYNC);
                 }
             } else if mod_vk == VK_RSHIFT {
                 shared.remote_rshift_down.store(phys, Ordering::Relaxed);
-                if phys && !hwnd.is_null() {
-                    SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+                if phys {
+                    shared.arm_timers(ARM_TIMER_SHIFT_SYNC);
                 }
             }
             let mut flags = 0u8;
@@ -4935,13 +5209,12 @@ unsafe fn sync_held_modifiers_to_remote(
             any_down = true;
         }
     }
-    if any_down && !hwnd.is_null() {
-        SetTimer(hwnd, TIMER_HOOK_WATCHDOG, 80, None);
+    if any_down {
+        shared.arm_timers(ARM_TIMER_HOOK_WATCHDOG);
     }
 }
 
 unsafe fn forward_normalized_remote_key(
-    hwnd: HWND,
     shared: &ViewerShared,
     vk: u16,
     scancode: u16,
@@ -4949,6 +5222,9 @@ unsafe fn forward_normalized_remote_key(
     is_down: bool,
     is_repeat: bool,
 ) {
+    if !shared.control_enabled.load(Ordering::Relaxed) {
+        return;
+    }
     let is_lshift = vk == VK_LSHIFT;
     let is_rshift = vk == VK_RSHIFT;
     let is_pure_mod = matches!(
@@ -4967,21 +5243,21 @@ unsafe fn forward_normalized_remote_key(
     }
 
     if is_down {
-        sync_held_modifiers_to_remote(hwnd, shared, Some(vk));
+        sync_held_modifiers_to_remote(shared, Some(vk));
     }
 
     if is_lshift {
         shared.remote_lshift_down.store(is_down, Ordering::Relaxed);
-        if is_down && !hwnd.is_null() {
-            SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+        if is_down {
+            shared.arm_timers(ARM_TIMER_SHIFT_SYNC);
         }
     } else if is_rshift {
         shared.remote_rshift_down.store(is_down, Ordering::Relaxed);
-        if is_down && !hwnd.is_null() {
-            SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+        if is_down {
+            shared.arm_timers(ARM_TIMER_SHIFT_SYNC);
         }
     } else {
-        sync_shift_modifiers(hwnd, shared, false);
+        sync_shift_modifiers(shared, false);
     }
 
     vk_bit_set(&shared.ll_remote_down, vk, is_down);
@@ -5019,44 +5295,118 @@ std::thread_local! {
         const { std::cell::Cell::new(null()) };
 }
 
-struct LlKeyboardHookGuard {
-    hhook: HHOOK,
+struct LlKeyboardHookThread {
+    tid: u32,
     shared: Arc<ViewerShared>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
-impl LlKeyboardHookGuard {
-    unsafe fn install(shared: Arc<ViewerShared>) -> Self {
-        LL_HOOK_SHARED_PTR.with(|c| c.set(Arc::as_ptr(&shared)));
-        let hhook = SetWindowsHookExW(
-            WH_KEYBOARD_LL,
-            Some(ll_keyboard_proc),
-            GetModuleHandleW(null()),
-            0,
-        );
-        if !hhook.is_null() {
-            shared.ll_hook_active.store(true, Ordering::Release);
+impl LlKeyboardHookThread {
+    fn spawn(shared: Arc<ViewerShared>) -> Self {
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<u32>(1);
+        let th_shared = shared.clone();
+        let builder = std::thread::Builder::new().name("cm-ll-kbd-hook".into());
+        let handle = builder
+            .spawn(move || unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                // Force creation of this thread's Win32 message queue BEFORE publishing `tid` so
+                // `PostThreadMessageW(WM_APP_REHOOK / WM_QUIT)` can never fail with `ERROR_INVALID_THREAD_ID`.
+                let mut init_msg = MSG::default();
+                let _ = PeekMessageW(&mut init_msg, null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+                let tid = GetCurrentThreadId();
+
+                LL_HOOK_SHARED_PTR.with(|c| c.set(Arc::as_ptr(&th_shared)));
+                let mut hhook = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(ll_keyboard_proc),
+                    GetModuleHandleW(null()),
+                    0,
+                );
+                th_shared
+                    .ll_hook_active
+                    .store(!hhook.is_null(), Ordering::Release);
+                th_shared.ll_hook_tid.store(tid, Ordering::Release);
+                let _ = ready_tx.send(tid);
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_APP_REHOOK {
+                        let mut force = msg.wParam != 0;
+                        let mut extra = MSG::default();
+                        while PeekMessageW(
+                            &mut extra,
+                            null_mut(),
+                            WM_APP_REHOOK,
+                            WM_APP_REHOOK,
+                            PM_REMOVE,
+                        ) != 0
+                        {
+                            force |= extra.wParam != 0;
+                        }
+                        if !force && vk_bit_any(&th_shared.ll_swallowed_down) {
+                            continue;
+                        }
+                        // Install the replacement hook BEFORE unhooking the previous `hhook`: if
+                        // `PBT_APMRESUME*` fires while the active input desktop is still `Winlogon`
+                        // (`SetWindowsHookExW` returns `NULL`), we preserve a still-valid `Default`
+                        // desktop hook instead of destroying it!
+                        let new_hook = SetWindowsHookExW(
+                            WH_KEYBOARD_LL,
+                            Some(ll_keyboard_proc),
+                            GetModuleHandleW(null()),
+                            0,
+                        );
+                        if !new_hook.is_null() {
+                            if !hhook.is_null() {
+                                let _ = UnhookWindowsHookEx(hhook);
+                            }
+                            hhook = new_hook;
+                            th_shared.ll_hook_active.store(true, Ordering::Release);
+                        } else if !th_shared.ll_hook_active.load(Ordering::Acquire) {
+                            if !hhook.is_null() {
+                                let _ = UnhookWindowsHookEx(hhook);
+                                hhook = null_mut();
+                            }
+                        }
+                    }
+                }
+
+                th_shared.ll_hook_tid.store(0, Ordering::Release);
+                th_shared.ll_hook_active.store(false, Ordering::Release);
+                th_shared.clear_ll_passthrough_ring();
+                LL_HOOK_SHARED_PTR.with(|c| c.set(null()));
+                if !hhook.is_null() {
+                    let _ = UnhookWindowsHookEx(hhook);
+                }
+                th_shared.reset_ll_hook_key_state(false);
+                vk_bit_clear_all(&th_shared.ll_remote_down);
+            })
+            .ok();
+
+        let tid = if handle.is_some() {
+            ready_rx.recv().unwrap_or(0)
         } else {
-            LL_HOOK_SHARED_PTR.with(|c| c.set(null()));
+            0
+        };
+        Self {
+            tid,
+            shared,
+            handle,
         }
-        Self { hhook, shared }
     }
 }
 
-impl Drop for LlKeyboardHookGuard {
+impl Drop for LlKeyboardHookThread {
     fn drop(&mut self) {
-        self.shared.ll_hook_active.store(false, Ordering::Release);
-        LL_HOOK_SHARED_PTR.with(|c| c.set(null()));
-        if !self.hhook.is_null() {
+        self.shared.ll_hook_tid.store(0, Ordering::Release);
+        if self.tid != 0 {
             unsafe {
-                let _ = UnhookWindowsHookEx(self.hhook);
+                let _ = PostThreadMessageW(self.tid, WM_QUIT, 0, 0);
             }
-            self.hhook = null_mut();
         }
-        vk_bit_clear_all(&self.shared.ll_phys_down);
-        vk_bit_clear_all(&self.shared.ll_swallowed_down);
-        vk_bit_clear_all(&self.shared.ll_local_down);
-        vk_bit_clear_all(&self.shared.ll_remote_down);
-        self.shared.ll_altgr_fake_lctrl.store(false, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -5083,6 +5433,19 @@ fn resolve_e038_is_hangul<F: FnOnce() -> bool>(
         }
     }
     query_layouts()
+}
+
+unsafe fn passthrough_ll_key(
+    shared: &ViewerShared,
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    kb_time: u32,
+    raw_scan_lo: u8,
+    is_down: bool,
+) -> LRESULT {
+    shared.record_ll_passthrough(kb_time, raw_scan_lo, is_down);
+    CallNextHookEx(null_mut(), code, wparam, lparam)
 }
 
 unsafe extern "system" fn ll_keyboard_proc(
@@ -5120,7 +5483,7 @@ unsafe extern "system" fn ll_keyboard_proc(
     if raw_vk == VK_PACKET {
         if is_cursor_over_remote_screen(shared) {
             if is_down {
-                sync_held_modifiers_to_remote(main_hwnd, shared, None);
+                sync_held_modifiers_to_remote(shared, None);
             }
             let mut flags = KEY_FLAG_UNICODE;
             if is_down {
@@ -5133,7 +5496,7 @@ unsafe extern "system" fn ll_keyboard_proc(
             });
             return 1;
         }
-        return CallNextHookEx(null_mut(), code, wparam, lparam);
+        return passthrough_ll_key(shared, code, wparam, lparam, kb.time, 0, is_down);
     }
 
     let raw_scan = (kb.scanCode & 0xFF) as u16;
@@ -5173,9 +5536,10 @@ unsafe extern "system" fn ll_keyboard_proc(
         let was_swallowed = vk_bit_set(&shared.ll_swallowed_down, vk, false);
         let was_remote = vk_bit_set(&shared.ll_remote_down, vk, false);
 
-        if was_swallowed {
+        let raw_scan_lo = raw_scan as u8;
+        if was_swallowed && !was_local {
             if was_remote {
-                forward_normalized_remote_key(main_hwnd, shared, vk, scancode, extended, false, false);
+                forward_normalized_remote_key(shared, vk, scancode, extended, false, false);
             }
             return 1;
         }
@@ -5183,19 +5547,21 @@ unsafe extern "system" fn ll_keyboard_proc(
         // Korean 103/106-key PS/2 make-only 0xF2/0xF1 keyboards emit KeyUp(VK_HANGUL/VK_HANJA) with NO KeyDown:
         if (vk == VK_HANGUL || vk == VK_HANJA) && !was_local && is_cursor_over_remote_screen(shared)
         {
-            forward_normalized_remote_key(main_hwnd, shared, vk, scancode, extended, false, false);
+            forward_normalized_remote_key(shared, vk, scancode, extended, false, false);
             return 1;
         }
 
-        // If a modifier was pressed outside `video_hwnd` and synced across entry, release it on
-        // the remote Host AND still pass KeyUp through `CallNextHookEx` so local Windows releases it!
+        // If a modifier was pressed outside `video_hwnd` and synced across entry (or initiated in
+        // `viewer_wndproc` fallback mode before `WM_APP_REHOOK`), release it on the remote Host AND
+        // still pass KeyUp through `CallNextHookEx` so local Windows releases it!
         if was_remote {
-            forward_normalized_remote_key(main_hwnd, shared, vk, scancode, extended, false, false);
+            forward_normalized_remote_key(shared, vk, scancode, extended, false, false);
         }
-        return CallNextHookEx(null_mut(), code, wparam, lparam);
+        return passthrough_ll_key(shared, code, wparam, lparam, kb.time, raw_scan_lo, false);
     }
 
     // KeyDown path:
+    let raw_scan_lo = raw_scan as u8;
     let over_video = is_cursor_over_unoccluded_video(shared);
     // Lock per-hold ownership across cursor boundary crossings & F8 toggles so local Windows never
     // sees a mid-hold repeat KeyDown without KeyUp (or an initial local KeyDown with a swallowed KeyUp):
@@ -5203,9 +5569,9 @@ unsafe extern "system" fn ll_keyboard_proc(
         if !over_video || !shared.control_enabled.load(Ordering::Relaxed) {
             return 1;
         }
-    } else if vk_bit_get(&shared.ll_local_down, vk) {
+    } else if vk_bit_get(&shared.ll_local_down, vk) && !vk_bit_get(&shared.ll_remote_down, vk) {
         if GetAsyncKeyState(vk as i32) < 0 {
-            return CallNextHookEx(null_mut(), code, wparam, lparam);
+            return passthrough_ll_key(shared, code, wparam, lparam, kb.time, raw_scan_lo, true);
         }
         // Prior KeyUp was missed while an elevated (UIPI) window had focus; treat as fresh press.
         vk_bit_set(&shared.ll_local_down, vk, false);
@@ -5214,7 +5580,7 @@ unsafe extern "system" fn ll_keyboard_proc(
 
     if !over_video {
         vk_bit_set(&shared.ll_local_down, vk, true);
-        return CallNextHookEx(null_mut(), code, wparam, lparam);
+        return passthrough_ll_key(shared, code, wparam, lparam, kb.time, raw_scan_lo, true);
     }
 
     let ctrl = vk_bit_get(&shared.ll_phys_down, VK_LCONTROL)
@@ -5243,14 +5609,12 @@ unsafe extern "system" fn ll_keyboard_proc(
             return 1;
         }
         vk_bit_set(&shared.ll_local_down, vk, true);
-        return CallNextHookEx(null_mut(), code, wparam, lparam);
+        return passthrough_ll_key(shared, code, wparam, lparam, kb.time, raw_scan_lo, true);
     }
 
     // Pointer is over the unoccluded remote screen and remote control is enabled!
     vk_bit_set(&shared.ll_swallowed_down, vk, true);
-    if !main_hwnd.is_null() {
-        SetTimer(main_hwnd, TIMER_HOOK_WATCHDOG, 80, None);
-    }
+    shared.arm_timers(ARM_TIMER_HOOK_WATCHDOG);
 
     if let Some(action) = match_local_viewer_hotkey(
         vk,
@@ -5274,7 +5638,7 @@ unsafe extern "system" fn ll_keyboard_proc(
         return 1;
     }
 
-    forward_normalized_remote_key(main_hwnd, shared, vk, scancode, extended, true, is_repeat);
+    forward_normalized_remote_key(shared, vk, scancode, extended, true, is_repeat);
     1
 }
 
@@ -5297,13 +5661,24 @@ fn should_synthesize_hangul_down(saw_down: &AtomicBool, is_down: bool) -> bool {
 /// typing in a non-Korean layout.
 unsafe fn system_maps_e038_to_hangul(lctrl_down: bool, hook_active: bool) -> bool {
     const MAPVK_VSC_TO_VK_EX: u32 = 3;
+    let fg = GetForegroundWindow();
+    let fg_tid = if !fg.is_null() {
+        GetWindowThreadProcessId(fg, null_mut())
+    } else {
+        0
+    };
+    let fg_hkl = GetKeyboardLayout(fg_tid);
+    if !fg_hkl.is_null() && MapVirtualKeyExW(0xE038, MAPVK_VSC_TO_VK_EX, fg_hkl) as u16 == VK_HANGUL
+    {
+        return true;
+    }
     if MapVirtualKeyW(0xE038, MAPVK_VSC_TO_VK_EX) as u16 == VK_HANGUL {
         return true;
     }
     let os_lctrl = if hook_active {
         GetAsyncKeyState(VK_LCONTROL as i32) < 0
     } else {
-        GetKeyState(VK_LCONTROL as i32) < 0
+        GetKeyState(VK_LCONTROL as i32) < 0 || GetAsyncKeyState(VK_LCONTROL as i32) < 0
     };
     if lctrl_down || os_lctrl {
         return false;
@@ -5383,7 +5758,7 @@ fn normalize_win32_key(
 ///   `GetAsyncKeyState`!)
 /// - `use_async_state = false`: `GetKeyState` (thread message-queue-synchronized)
 /// - `use_async_state = true`: `GetAsyncKeyState` (live hardware state inside `WM_TIMER`).
-unsafe fn sync_shift_modifiers(hwnd: HWND, shared: &ViewerShared, use_async_state: bool) {
+unsafe fn sync_shift_modifiers(shared: &ViewerShared, use_async_state: bool) {
     if !shared.control_enabled.load(Ordering::Relaxed) {
         return;
     }
@@ -5409,8 +5784,8 @@ unsafe fn sync_shift_modifiers(hwnd: HWND, shared: &ViewerShared, use_async_stat
             scancode: 0x2A,
             vk: VK_LSHIFT,
         });
-        if phys_l && !hwnd.is_null() {
-            SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+        if phys_l {
+            shared.arm_timers(ARM_TIMER_SHIFT_SYNC);
         }
     }
 
@@ -5423,8 +5798,8 @@ unsafe fn sync_shift_modifiers(hwnd: HWND, shared: &ViewerShared, use_async_stat
             scancode: 0x36,
             vk: VK_RSHIFT,
         });
-        if phys_r && !hwnd.is_null() {
-            SetTimer(hwnd, TIMER_SHIFT_SYNC, 40, None);
+        if phys_r {
+            shared.arm_timers(ARM_TIMER_SHIFT_SYNC);
         }
     }
 }
@@ -5668,5 +6043,87 @@ mod tests {
         kw.reset();
         assert_eq!(kw.seq, 0);
         assert!(kw.pending.is_empty());
+    }
+
+    #[test]
+    fn ll_hook_passthrough_ring_handles_multi_key_fifo_slow_drain_and_eviction() {
+        let ring: [AtomicU64; LL_PASSTHROUGH_RING_LEN] =
+            [const { AtomicU64::new(0) }; LL_PASSTHROUGH_RING_LEN];
+        let idx = AtomicU32::new(0);
+        let push_token = |t: u32, scan: u8, down: bool| {
+            let slot = (idx.fetch_add(1, Ordering::AcqRel) as usize) & (LL_PASSTHROUGH_RING_LEN - 1);
+            ring[slot].store(pack_ll_passthrough_token(t, scan, down), Ordering::Release);
+        };
+
+        // Never hooked / blocked before first pass-through:
+        assert!(!consume_ll_passthrough_proof(
+            false,
+            1000,
+            0x1E,
+            true,
+            &ring,
+            idx.load(Ordering::Acquire),
+            500,
+            500
+        ));
+        assert!(!consume_ll_passthrough_proof(
+            true,
+            1000,
+            0x1E,
+            true,
+            &ring,
+            idx.load(Ordering::Acquire),
+            500,
+            0
+        ));
+
+        // 1. Multi-key FIFO burst (`Shift` Down @ t=1000, `A` Down @ t=1005, `A` Up @ t=1045)
+        // queued BEFORE Thread 0 drains event #1 (`msg_time = 1000 < latest 1045`), AND drained
+        // after a 650ms Thread 0 modal/paint stall (`now_epoch = 1650`, `last_pass = 1000`):
+        push_token(1000, 0x2A, true);
+        push_token(1005, 0x1E, true);
+        push_token(1045, 0x1E, false);
+        let w1 = idx.load(Ordering::Acquire);
+
+        assert!(consume_ll_passthrough_proof(
+            true, 1000, 0x2A, true, &ring, w1, 1650, 1000
+        ));
+        assert!(consume_ll_passthrough_proof(
+            true, 1005, 0x1E, true, &ring, w1, 1651, 1000
+        ));
+        assert!(consume_ll_passthrough_proof(
+            true, 1045, 0x1E, false, &ring, w1, 1652, 1000
+        ));
+
+        // Once consumed, a subsequent keypress after silent hook eviction (even 10ms later or
+        // with the exact same scancode/tick!) is NOT falsely treated as alive:
+        assert!(!consume_ll_passthrough_proof(
+            true, 1010, 0x1E, true, &ring, w1, 1655, 1000
+        ));
+
+        // 2. Valid `msg_time == 0` at 32-bit `GetMessageTime()` 49.7-day wraparound:
+        push_token(0xFFFF_FFF8, 0x1C, true);
+        push_token(0, 0x1C, false);
+        let w2 = idx.load(Ordering::Acquire);
+        assert!(consume_ll_passthrough_proof(
+            true,
+            0x0000_0004,
+            0x1C,
+            true,
+            &ring,
+            w2,
+            2015,
+            2000
+        ));
+        assert!(consume_ll_passthrough_proof(
+            true, 0, 0x1C, false, &ring, w2, 2020, 2000
+        ));
+
+        // 3. Stale token older than 10s epoch guard is rejected (prevents 49.7-day tick aliasing):
+        push_token(5000, 0x39, true);
+        let w3 = idx.load(Ordering::Acquire);
+        assert!(!consume_ll_passthrough_proof(
+            true, 5000, 0x39, true, &ring, w3, 15_001, 5000
+        ));
     }
 }
