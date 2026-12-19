@@ -1,0 +1,4 @@
+module CmIosCore {
+    header "cm_ios_core.h"
+    export *
+}

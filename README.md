@@ -1,14 +1,25 @@
-# Computer Mirror v2.0
+# Computer Mirror v2.4
 
 **English** | [한국어](README.ko.md)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
-[![Platforms](https://img.shields.io/badge/platforms-Win%20x64%20%7C%20Win%20ARM64%20%7C%20macOS%20%7C%20Ubuntu-informational.svg)](#4x4-cross-platform-compatibility-matrix)
+[![Platforms](https://img.shields.io/badge/platforms-Win%20x64%20%7C%20Win%20ARM64%20%7C%20macOS%20%7C%20Ubuntu%20%7C%20iOS-informational.svg)](#4x4-cross-platform-compatibility-matrix)
 
-**Ultra-low-latency native remote desktop written in Rust — full 4×4 Host ↔ Viewer interoperability across Windows x64, Windows ARM64, macOS (Apple Silicon & Intel), and Ubuntu Linux (x64 & ARM64, Wayland & X11).**
+**Ultra-low-latency native remote desktop & zero-cloud local AI Computer-Use suite written in Rust — full 4×4 Host ↔ Viewer interoperability across Windows x64, Windows ARM64, macOS (Apple Silicon & Intel), and Ubuntu Linux (x64 & ARM64, Wayland & X11), plus iOS & Desktop AI voice control.**
 
 Built directly on native OS GPU & media pipelines (**DXGI + Direct3D 11 + Media Foundation** on Windows, **ScreenCaptureKit + VideoToolbox + AudioToolbox + IOSurface** on macOS, **X11/Wayland Portal+PipeWire + in-process `libavcodec` NVENC/VA-API + PulseAudio + SDL2** on Ubuntu) with **zero `ffmpeg`/`mpv` subprocesses and zero virtual audio/display driver dependencies**.
+
+---
+
+## What's New in v2.4 — Zero-Cloud Local AI Computer-Use (`mirror-ai` & `mirror-mobile` & iOS/macOS)
+
+- **UIA Fast-Path + On-Demand Vision Hybrid Loop:** Persistent UTF-8 Windows UI Automation (`UiaWorker`) + direct OS tools (`search_files`, `open_path`, Start Menu `open_app`, `clipboard_read/write`) run before vision, falling back to live frame VLM only when needed.
+- **Hands-Free Local Voice Control:** Continuous VAD voice pipeline supporting local WebSocket ASR (e.g., `Qwen3-ASR`) with zero-echo `GainNode(0)` Web Audio isolation — talk while watching your live 60 fps remote desktop without pressing Send.
+- **3-Profile OpenAI-Compatible Local LLM Routing:** Switch between `smart`, `fast`, and `accurate` local LLM/VLM endpoints via CLI flags or environment variables (`CM_LLM_SMART_URL`, `CM_LLM_FAST_URL`, `CM_LLM_ACCURATE_URL`, `CM_LLM_API_KEY_FILE`, `CM_GATEWAY_URL`, `CM_ASR_ENDPOINT`).
+- **State-Tracked Safe `STOP` Kill-Switch:** Tracks the exact mouse button bitmask and keys held by the agent so hitting `STOP` never fires phantom `MOUSEEVENTF_RIGHTUP` / `WM_CONTEXTMENU` popups.
+- **Zero-PIN Private-VPN Owner Auto-Auth:** `mirror-mobile` verifies the identity header injected by your private VPN HTTPS reverse proxy against the local owner account (staying fail-closed HTTP 401 on unauthenticated access, with optional 6-digit PIN fallback).
+- **Native Mobile & Desktop Companions:** Includes `mirror-ai` (Windows/macOS/WebView), `mobile/macos/ComputerMirrorAI` (SwiftUI macOS app), and `mobile/ios/ComputerMirrorMobile` (native SwiftUI + Metal + Rust C-ABI `cm-ios-core` iOS app).
 
 ---
 

@@ -737,6 +737,153 @@ pub fn fnv1a_64(data: &[u8]) -> u64 {
     })
 }
 
+/// Stateful reassembler for `CtrlOp::ClipboardMeta` + `CtrlOp::ClipboardChunk` transfers.
+#[derive(Default)]
+pub struct ClipboardReassembler {
+    in_flight: Option<(ClipboardMeta, Vec<Option<Vec<u8>>>, usize)>,
+    last_completed: Option<(u32, u64)>,
+}
+
+impl ClipboardReassembler {
+    pub fn new() -> Self {
+        Self {
+            in_flight: None,
+            last_completed: None,
+        }
+    }
+
+    /// Starts (or replaces) an incoming clipboard transfer on a valid `ClipboardMeta`.
+    /// Returns `true` if the packet carried a valid nonce and metadata.
+    pub fn on_meta(&mut self, body: &[u8], expected_nonce: &[u8; 16]) -> bool {
+        let Some(meta) = ClipboardMeta::decode(body, expected_nonce) else {
+            return false;
+        };
+        if meta.total_len == 0 || (meta.total_len as usize) > CLIPBOARD_MAX_BYTES {
+            self.in_flight = None;
+            return true;
+        }
+        // Ignore late duplicate Meta for a transfer that already completed.
+        if self.last_completed == Some((meta.transfer_id, meta.hash64)) {
+            return true;
+        }
+        // Ignore duplicate retransmitted ClipboardMeta for the same in-flight transfer_id
+        // so already-received chunks are not discarded when the sender sends Meta twice!
+        if let Some((cur, _, _)) = &self.in_flight {
+            if cur.transfer_id == meta.transfer_id
+                && cur.format == meta.format
+                && cur.total_len == meta.total_len
+                && cur.hash64 == meta.hash64
+            {
+                return true;
+            }
+        }
+        let chunks = ((meta.total_len as usize) + CLIPBOARD_CHUNK_SIZE - 1) / CLIPBOARD_CHUNK_SIZE;
+        self.in_flight = Some((meta, vec![None; chunks], 0));
+        true
+    }
+
+    /// Processes a `ClipboardChunk` body.
+    /// Returns `(valid_nonce, Some((format, payload)))` when all chunks arrive and FNV-1a matches.
+    pub fn on_chunk(
+        &mut self,
+        body: &[u8],
+        expected_nonce: &[u8; 16],
+    ) -> (bool, Option<(ClipboardFormat, Vec<u8>)>) {
+        if body.len() <= 24 || &body[0..16] != expected_nonce {
+            return (false, None);
+        }
+        let tid = u32::from_be_bytes(body[16..20].try_into().unwrap());
+        let idx = u32::from_be_bytes(body[20..24].try_into().unwrap()) as usize;
+        let chunk_bytes = &body[24..];
+        let completed = if let Some((meta, ref mut slots, ref mut filled)) = self.in_flight {
+            let expected_len = if idx + 1 < slots.len() {
+                CLIPBOARD_CHUNK_SIZE
+            } else {
+                let rem = (meta.total_len as usize) % CLIPBOARD_CHUNK_SIZE;
+                if rem == 0 {
+                    CLIPBOARD_CHUNK_SIZE
+                } else {
+                    rem
+                }
+            };
+            if meta.transfer_id == tid
+                && idx < slots.len()
+                && slots[idx].is_none()
+                && chunk_bytes.len() == expected_len
+            {
+                slots[idx] = Some(chunk_bytes.to_vec());
+                *filled += 1;
+                if *filled == slots.len() {
+                    let mut full = Vec::with_capacity(meta.total_len as usize);
+                    for s in slots.iter() {
+                        if let Some(b) = s {
+                            full.extend_from_slice(b);
+                        }
+                    }
+                    full.truncate(meta.total_len as usize);
+                    let valid = fnv1a_64(&full) == meta.hash64;
+                    Some((
+                        meta.transfer_id,
+                        meta.hash64,
+                        if valid { Some((meta.format, full)) } else { None },
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((tid, hash64, result)) = completed {
+            self.in_flight = None;
+            if result.is_some() {
+                self.last_completed = Some((tid, hash64));
+            }
+            return (true, result);
+        }
+        (true, None)
+    }
+}
+
+/// Encodes a clipboard payload into wire packets (`ClipboardMeta` + chunked `ClipboardChunk`s).
+/// Set `duplicate_meta = false` when sending from Host -> legacy Viewers that reset in-flight
+/// state on duplicate `ClipboardMeta` packets.
+pub fn encode_clipboard_packets(
+    nonce: &[u8; 16],
+    transfer_id: u32,
+    format: ClipboardFormat,
+    data: &[u8],
+    duplicate_meta: bool,
+) -> Vec<Vec<u8>> {
+    if data.is_empty() || data.len() > CLIPBOARD_MAX_BYTES {
+        return Vec::new();
+    }
+    let meta = ClipboardMeta {
+        transfer_id,
+        format,
+        total_len: data.len() as u32,
+        hash64: fnv1a_64(data),
+    };
+    let meta_pkt = meta.encode(nonce);
+    let chunk_count = (data.len() + CLIPBOARD_CHUNK_SIZE - 1) / CLIPBOARD_CHUNK_SIZE;
+    let meta_copies = if duplicate_meta { 2 } else { 1 };
+    let mut out = Vec::with_capacity(meta_copies + chunk_count);
+    out.push(meta_pkt.clone());
+    if duplicate_meta {
+        out.push(meta_pkt);
+    }
+    for (idx, chunk) in data.chunks(CLIPBOARD_CHUNK_SIZE).enumerate() {
+        let mut extra = Vec::with_capacity(8 + chunk.len());
+        extra.extend_from_slice(&transfer_id.to_be_bytes());
+        extra.extend_from_slice(&(idx as u32).to_be_bytes());
+        extra.extend_from_slice(chunk);
+        out.push(encode_simple_ctrl(CtrlOp::ClipboardChunk, nonce, &extra));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,5 +1008,83 @@ mod tests {
         let mut bad_nonce = nonce;
         bad_nonce[0] ^= 1;
         assert!(!verify_video_bind(&vb, 999, &bad_nonce));
+    }
+
+    #[test]
+    fn clipboard_reassembler_handles_korean_multichunk_duplicate_meta_and_reordering() {
+        let nonce = [0x5Au8; 16];
+        // Build a >3 KiB Korean + ASCII UTF-8 payload spanning 4 chunks (splitting multi-byte chars).
+        let text = "서피스 ↔ ZGX 양방향 클립보드 동기화 테스트! ".repeat(80);
+        let bytes = text.as_bytes();
+        assert!(bytes.len() > CLIPBOARD_CHUNK_SIZE * 3);
+
+        let pkts = encode_clipboard_packets(&nonce, 42, ClipboardFormat::Utf8Text, bytes, true);
+        assert!(pkts.len() >= 6); // 2x meta + >=4 chunks
+
+        let mut reasm = ClipboardReassembler::new();
+        // Receive first Meta, then chunk 2, then duplicate Meta (must NOT wipe chunk 2!),
+        // then chunks 0, 3, duplicate 2, and finally chunk 1.
+        let (op0, body0) = parse_ctrl_header(&pkts[0]).unwrap();
+        assert_eq!(op0, CtrlOp::ClipboardMeta);
+        assert!(reasm.on_meta(body0, &nonce));
+
+        let (_, c2) = parse_ctrl_header(&pkts[2 + 2]).unwrap();
+        assert_eq!(reasm.on_chunk(c2, &nonce), (true, None));
+
+        // Duplicate retransmitted Meta arrives AFTER chunk 2 (UDP reordering)
+        let (op1, body1) = parse_ctrl_header(&pkts[1]).unwrap();
+        assert_eq!(op1, CtrlOp::ClipboardMeta);
+        assert!(reasm.on_meta(body1, &nonce));
+
+        let (_, c0) = parse_ctrl_header(&pkts[2]).unwrap();
+        assert_eq!(reasm.on_chunk(c0, &nonce), (true, None));
+
+        for p in &pkts[2 + 3..] {
+            let (_, body) = parse_ctrl_header(p).unwrap();
+            let (ok, out) = reasm.on_chunk(body, &nonce);
+            assert!(ok);
+            assert!(out.is_none());
+        }
+        // Duplicate chunk 2 ignored
+        assert_eq!(reasm.on_chunk(c2, &nonce), (true, None));
+        // Final missing chunk 1 completes transfer
+        let (_, c1) = parse_ctrl_header(&pkts[2 + 1]).unwrap();
+        let (ok, last_out) = reasm.on_chunk(c1, &nonce);
+        assert!(ok);
+
+        let (fmt, assembled) = last_out.expect("reassembly must complete");
+        assert_eq!(fmt, ClipboardFormat::Utf8Text);
+        assert_eq!(assembled, bytes);
+
+        // Late duplicate Meta after completion must NOT re-arm in_flight.
+        assert!(reasm.on_meta(body1, &nonce));
+        assert!(reasm.in_flight.is_none());
+    }
+
+    #[test]
+    fn clipboard_reassembler_rejects_corrupted_payload_oversized_chunk_and_bad_nonce() {
+        let nonce = [0xA5u8; 16];
+        let bad_nonce = [0x01u8; 16];
+        let data = b"clipboard integrity check";
+        let mut pkts = encode_clipboard_packets(&nonce, 7, ClipboardFormat::Utf8Text, data, false);
+        assert_eq!(pkts.len(), 2); // 1x meta + 1 chunk
+
+        let mut reasm = ClipboardReassembler::new();
+        let (_, mbody) = parse_ctrl_header(&pkts[0]).unwrap();
+        assert!(!reasm.on_meta(mbody, &bad_nonce));
+        assert!(reasm.on_meta(mbody, &nonce));
+
+        // Oversized chunk must be rejected (expected len != actual len)
+        let mut oversized = pkts[1].clone();
+        oversized.extend_from_slice(b"EXTRA");
+        let (_, obody) = parse_ctrl_header(&oversized).unwrap();
+        assert_eq!(reasm.on_chunk(obody, &nonce), (true, None));
+
+        // Corrupt last byte of chunk 0
+        let last = pkts[1].len() - 1;
+        pkts[1][last] ^= 0xFF;
+        let (_, cbody) = parse_ctrl_header(&pkts[1]).unwrap();
+        assert_eq!(reasm.on_chunk(cbody, &bad_nonce), (false, None));
+        assert_eq!(reasm.on_chunk(cbody, &nonce), (true, None));
     }
 }

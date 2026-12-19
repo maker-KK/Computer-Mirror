@@ -10,7 +10,9 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -28,6 +30,7 @@
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
 
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XShm.h>
@@ -61,6 +64,24 @@ static uint64_t cm_now_us(void) {
 
 void cm_linux_free(void *ptr) {
     free(ptr);
+}
+
+static pthread_once_t cm_x11_init_once = PTHREAD_ONCE_INIT;
+
+static int cm_x11_nonfatal_error_handler(Display *dpy, XErrorEvent *err) {
+    (void)dpy;
+    (void)err;
+    // Ignore transient X11 protocol errors (e.g. BadWindow if a clipboard requestor closed mid-transfer).
+    return 0;
+}
+
+static void cm_x11_init_impl(void) {
+    XInitThreads();
+    XSetErrorHandler(cm_x11_nonfatal_error_handler);
+}
+
+static void cm_x11_ensure_init(void) {
+    pthread_once(&cm_x11_init_once, cm_x11_init_impl);
 }
 
 // ============================================================================
@@ -778,6 +799,7 @@ CmLinuxDisplay *cm_linux_display_open(
     }
 #endif
 
+    cm_x11_ensure_init();
     Display *xdisp = XOpenDisplay(NULL);
     if (xdisp) {
         d->mode = 1;
@@ -1788,4 +1810,1394 @@ void cm_linux_viewer_close(CmLinuxViewerWin *w) {
     if (w->win) SDL_DestroyWindow(w->win);
     SDL_Quit();
     free(w);
+}
+
+// ============================================================================
+// 7. Native X11 Host Clipboard Engine (XFixes + ICCCM/INCR + DIB<->PNG/BMP)
+// ============================================================================
+//
+// Dedicated thread owning its own X11 Display connection (ZERO contention with
+// screen capture/input, ZERO xclip/xsel subprocess dependency, ZERO polling!):
+// - Remote -> Linux Host: claims CLIPBOARD selection and serves TARGETS,
+//   TIMESTAMP, MULTIPLE, UTF8_STRING, text/plain;charset=utf-8, text/plain,
+//   STRING, TEXT, image/png, image/bmp (with full ICCCM INCR for large payloads).
+// - Linux Host -> Remote: listens via XFixesSelectSelectionInput for CLIPBOARD
+//   owner changes, fetches text or PNG/BMP images (with INCR support), converts
+//   images to Windows CF_DIB, suppresses self-echo via FNV-1a hash, and queues
+//   updates for immediate transmission by the Rust host control loop.
+
+#define CM_CLIP_UTF8_TEXT 1u
+#define CM_CLIP_DIB_IMAGE 2u
+#define CM_CLIP_MAX_BYTES (4u * 1024u * 1024u)
+#define CM_X11_INCR_CHUNK (196608u) // 192 KiB (safely below X11 256 KiB base max request)
+#define CM_X11_MAX_INCR_SEND 4
+
+static uint64_t cm_fnv1a_64(const uint8_t *data, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < len; i++) {
+        h = (h ^ (uint64_t)data[i]) * 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static uint16_t cm_read_le16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t cm_read_le32(const uint8_t *p) {
+    return (uint32_t)p[0]
+        | ((uint32_t)p[1] << 8)
+        | ((uint32_t)p[2] << 16)
+        | ((uint32_t)p[3] << 24);
+}
+
+static void cm_write_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void cm_write_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint8_t cm_extract_mask_u8(uint32_t px, uint32_t mask) {
+    if (mask == 0) return 0;
+    unsigned shift = (unsigned)__builtin_ctz(mask);
+    uint32_t maxv = mask >> shift;
+    uint32_t v = (px & mask) >> shift;
+    if (maxv == 255u) return (uint8_t)v;
+    if (maxv == 0) return 0;
+    return (uint8_t)((v * 255u + maxv / 2u) / maxv);
+}
+
+static bool cm_dib_pixel_offset(const uint8_t *dib, size_t dib_len, size_t *out_off) {
+    if (!dib || dib_len < 40 || !out_off) return false;
+    uint32_t bi_size = cm_read_le32(dib + 0);
+    uint16_t bpp = cm_read_le16(dib + 14);
+    uint32_t comp = cm_read_le32(dib + 16);
+    uint32_t clr_used = cm_read_le32(dib + 32);
+    if (bi_size < 40 || (size_t)bi_size > dib_len) return false;
+
+    size_t extra = 0;
+    if (bi_size == 40 && comp == 3u) {
+        extra += 12u; // BI_BITFIELDS RGB masks
+    } else if (bi_size == 40 && comp == 6u) {
+        extra += 16u; // BI_ALPHABITFIELDS RGBA masks
+    }
+    if (bpp <= 8) {
+        if (bpp == 0) return false;
+        uint32_t ncolors = clr_used ? clr_used : (1u << bpp);
+        if (ncolors > 256u) return false;
+        extra += (size_t)ncolors * 4u;
+    } else if (clr_used > 0) {
+        if (clr_used > 256u) return false;
+        extra += (size_t)clr_used * 4u;
+    }
+    if ((size_t)bi_size > dib_len || extra > dib_len - (size_t)bi_size) return false;
+    *out_off = (size_t)bi_size + extra;
+    return true;
+}
+
+// Wraps a Windows CF_DIB payload in a 14-byte BITMAPFILEHEADER to form a valid BMP file.
+uint8_t *cm_linux_dib_to_bmp(const uint8_t *dib, size_t dib_len, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!dib || dib_len < 40 || dib_len > CM_CLIP_MAX_BYTES || !out_len) return NULL;
+
+    size_t pixel_off = 0;
+    if (!cm_dib_pixel_offset(dib, dib_len, &pixel_off)) return NULL;
+
+    size_t total = 14u + dib_len;
+    uint8_t *bmp = (uint8_t *)malloc(total);
+    if (!bmp) return NULL;
+
+    bmp[0] = 'B';
+    bmp[1] = 'M';
+    cm_write_le32(bmp + 2, (uint32_t)total);
+    cm_write_le16(bmp + 6, 0);
+    cm_write_le16(bmp + 8, 0);
+    cm_write_le32(bmp + 10, (uint32_t)(14u + pixel_off));
+    memcpy(bmp + 14, dib, dib_len);
+    *out_len = total;
+    return bmp;
+}
+
+// Strips the 14-byte BITMAPFILEHEADER (and any gap before bfOffBits) to produce a packed CF_DIB.
+uint8_t *cm_linux_bmp_to_dib(const uint8_t *bmp, size_t bmp_len, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!bmp || bmp_len < 54 || bmp[0] != 'B' || bmp[1] != 'M' || !out_len) return NULL;
+
+    uint32_t bf_off = cm_read_le32(bmp + 10);
+    if (bf_off < 54u || (size_t)bf_off > bmp_len) return NULL;
+
+    const uint8_t *raw_dib = bmp + 14;
+    size_t raw_dib_len = bmp_len - 14u;
+    size_t hdr_and_pal = 0;
+    if (!cm_dib_pixel_offset(raw_dib, raw_dib_len, &hdr_and_pal)) return NULL;
+    if ((size_t)bf_off < 14u + hdr_and_pal) return NULL;
+
+    size_t gap = (size_t)bf_off - (14u + hdr_and_pal);
+    size_t pixel_bytes = bmp_len - (size_t)bf_off;
+    size_t dib_len = hdr_and_pal + pixel_bytes;
+    if (dib_len < 40 || dib_len > CM_CLIP_MAX_BYTES) return NULL;
+
+    uint8_t *dib = (uint8_t *)malloc(dib_len);
+    if (!dib) return NULL;
+    if (gap == 0) {
+        memcpy(dib, raw_dib, dib_len);
+    } else {
+        memcpy(dib, raw_dib, hdr_and_pal);
+        if (pixel_bytes > 0) {
+            memcpy(dib + hdr_and_pal, bmp + bf_off, pixel_bytes);
+        }
+    }
+    *out_len = dib_len;
+    return dib;
+}
+
+// Encodes a 24/32-bpp BI_RGB/BI_BITFIELDS CF_DIB into PNG using in-process libavcodec.
+uint8_t *cm_linux_dib_to_png(const uint8_t *dib, size_t dib_len, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!dib || dib_len < 40 || dib_len > CM_CLIP_MAX_BYTES || !out_len) return NULL;
+
+    size_t pixel_off = 0;
+    if (!cm_dib_pixel_offset(dib, dib_len, &pixel_off)) return NULL;
+
+    uint32_t hdr_size = cm_read_le32(dib + 0);
+    int32_t bi_w = (int32_t)cm_read_le32(dib + 4);
+    int32_t bi_h = (int32_t)cm_read_le32(dib + 8);
+    uint16_t bpp = cm_read_le16(dib + 14);
+    uint32_t comp = cm_read_le32(dib + 16);
+
+    bool top_down = (bi_h < 0);
+    int64_t h64 = top_down ? -(int64_t)bi_h : (int64_t)bi_h;
+    if (hdr_size < 40 || bi_w <= 0 || h64 <= 0 || bi_w > 4096 || h64 > 4096) return NULL;
+    bool valid_fmt = (comp == 0u && (bpp == 24 || bpp == 32))
+        || ((comp == 3u || comp == 6u) && bpp == 32);
+    if (!valid_fmt) return NULL;
+
+    uint32_t r_mask = 0x00FF0000u, g_mask = 0x0000FF00u, b_mask = 0x000000FFu;
+    bool custom_masks = false;
+    if ((comp == 3u || comp == 6u) && dib_len >= 52u) {
+        uint32_t rm = cm_read_le32(dib + 40);
+        uint32_t gm = cm_read_le32(dib + 44);
+        uint32_t bm = cm_read_le32(dib + 48);
+        if (rm != 0 && gm != 0 && bm != 0) {
+            r_mask = rm;
+            g_mask = gm;
+            b_mask = bm;
+            custom_masks = (r_mask != 0x00FF0000u || g_mask != 0x0000FF00u || b_mask != 0x000000FFu);
+        }
+    }
+
+    int32_t w = bi_w;
+    int32_t h = (int32_t)h64;
+    size_t src_stride = (((size_t)w * (size_t)bpp + 31u) / 32u) * 4u;
+    if (pixel_off > dib_len || src_stride * (size_t)h > dib_len - pixel_off) return NULL;
+
+    const AVCodec *codec = avcodec_find_encoder(AV_CODEC_ID_PNG);
+    if (!codec) return NULL;
+
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    AVFrame *frame = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    if (!ctx || !frame || !pkt) {
+        if (pkt) av_packet_free(&pkt);
+        if (frame) av_frame_free(&frame);
+        if (ctx) avcodec_free_context(&ctx);
+        return NULL;
+    }
+
+    ctx->width = w;
+    ctx->height = h;
+    ctx->pix_fmt = AV_PIX_FMT_RGB24;
+    ctx->time_base = (AVRational){1, 1};
+    ctx->compression_level = 3; // fast PNG compression for snappy paste
+
+    uint8_t *result = NULL;
+    if (avcodec_open2(ctx, codec, NULL) == 0) {
+        frame->format = AV_PIX_FMT_RGB24;
+        frame->width = w;
+        frame->height = h;
+        if (av_frame_get_buffer(frame, 32) == 0 && av_frame_make_writable(frame) == 0) {
+            const uint8_t *src_base = dib + pixel_off;
+            for (int32_t y = 0; y < h; y++) {
+                int32_t sy = top_down ? y : (h - 1 - y);
+                const uint8_t *sr = src_base + (size_t)sy * src_stride;
+                uint8_t *dr = frame->data[0] + (size_t)y * (size_t)frame->linesize[0];
+                if (bpp == 32 && custom_masks) {
+                    for (int32_t x = 0; x < w; x++) {
+                        uint32_t px = cm_read_le32(sr + (size_t)x * 4u);
+                        dr[x * 3 + 0] = cm_extract_mask_u8(px, r_mask);
+                        dr[x * 3 + 1] = cm_extract_mask_u8(px, g_mask);
+                        dr[x * 3 + 2] = cm_extract_mask_u8(px, b_mask);
+                    }
+                } else if (bpp == 32) {
+                    for (int32_t x = 0; x < w; x++) {
+                        dr[x * 3 + 0] = sr[x * 4 + 2]; // R
+                        dr[x * 3 + 1] = sr[x * 4 + 1]; // G
+                        dr[x * 3 + 2] = sr[x * 4 + 0]; // B
+                    }
+                } else {
+                    for (int32_t x = 0; x < w; x++) {
+                        dr[x * 3 + 0] = sr[x * 3 + 2];
+                        dr[x * 3 + 1] = sr[x * 3 + 1];
+                        dr[x * 3 + 2] = sr[x * 3 + 0];
+                    }
+                }
+            }
+            frame->pts = 0;
+            if (avcodec_send_frame(ctx, frame) == 0) {
+                (void)avcodec_send_frame(ctx, NULL);
+                if (avcodec_receive_packet(ctx, pkt) == 0 && pkt->size > 0
+                    && (size_t)pkt->size <= CM_CLIP_MAX_BYTES) {
+                    result = (uint8_t *)malloc((size_t)pkt->size);
+                    if (result) {
+                        memcpy(result, pkt->data, (size_t)pkt->size);
+                        *out_len = (size_t)pkt->size;
+                    }
+                }
+            }
+        }
+    }
+
+    av_packet_free(&pkt);
+    av_frame_free(&frame);
+    avcodec_free_context(&ctx);
+    return result;
+}
+
+// Decodes a PNG image into a bottom-up Windows CF_DIB (<= 4 MiB) using libavcodec + libswscale.
+// Uses 32-bpp BGRA when it fits within 4 MiB; falls back to 24-bpp BGR24 and proportional
+// downscaling so large Linux desktop screenshots (e.g. 1920x1080) still sync cleanly.
+uint8_t *cm_linux_png_to_dib(const uint8_t *png, size_t png_len, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!png || png_len < 8 || png_len > CM_CLIP_MAX_BYTES || !out_len) return NULL;
+
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_PNG);
+    if (!codec) return NULL;
+
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    AVFrame *frame = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    if (!ctx || !frame || !pkt) {
+        if (pkt) av_packet_free(&pkt);
+        if (frame) av_frame_free(&frame);
+        if (ctx) avcodec_free_context(&ctx);
+        return NULL;
+    }
+
+    uint8_t *dib = NULL;
+    if (avcodec_open2(ctx, codec, NULL) == 0 && av_new_packet(pkt, (int)png_len) == 0) {
+        memcpy(pkt->data, png, png_len);
+        if (avcodec_send_packet(ctx, pkt) == 0 && avcodec_receive_frame(ctx, frame) == 0) {
+            int w = frame->width;
+            int h = frame->height;
+            if (w > 0 && h > 0 && w <= 8192 && h <= 8192) {
+                int dst_w = w;
+                int dst_h = h;
+                uint16_t dst_bpp = 32;
+                size_t max_px = CM_CLIP_MAX_BYTES - 40u;
+                uint64_t bytes32 = (uint64_t)w * (uint64_t)h * 4ULL;
+                if (bytes32 > (uint64_t)max_px) {
+                    dst_bpp = 24;
+                    size_t stride24 = (((size_t)w * 3u + 3u) & ~3u);
+                    if ((uint64_t)stride24 * (uint64_t)h > (uint64_t)max_px) {
+                        double scale = sqrt((double)max_px / ((double)w * (double)h * 3.0));
+                        dst_w = (int)floor((double)w * scale);
+                        dst_h = (int)floor((double)h * scale);
+                        if (dst_w < 1) dst_w = 1;
+                        if (dst_h < 1) dst_h = 1;
+                        while ((((size_t)dst_w * 3u + 3u) & ~3u) * (size_t)dst_h > max_px) {
+                            if (dst_w >= dst_h && dst_w > 1) dst_w--;
+                            else if (dst_h > 1) dst_h--;
+                            else break;
+                        }
+                    }
+                }
+                size_t row_bytes = (dst_bpp == 32) ? ((size_t)dst_w * 4u) : ((size_t)dst_w * 3u);
+                size_t dst_stride = (row_bytes + 3u) & ~3u;
+                size_t pixel_bytes = dst_stride * (size_t)dst_h;
+                if (pixel_bytes > 0 && 40u + pixel_bytes <= CM_CLIP_MAX_BYTES) {
+                    enum AVPixelFormat out_fmt =
+                        (dst_bpp == 32) ? AV_PIX_FMT_BGRA : AV_PIX_FMT_BGR24;
+                    int sws_flags = (dst_w == w && dst_h == h) ? SWS_POINT : SWS_AREA;
+                    struct SwsContext *sws = sws_getContext(
+                        w, h, (enum AVPixelFormat)frame->format,
+                        dst_w, dst_h, out_fmt,
+                        sws_flags, NULL, NULL, NULL);
+                    uint8_t *tmp = sws ? (uint8_t *)calloc(1, pixel_bytes) : NULL;
+                    if (sws && tmp) {
+                        uint8_t *dst_slices[1] = {tmp};
+                        int dst_strides[1] = {(int)dst_stride};
+                        sws_scale(
+                            sws,
+                            (const uint8_t * const *)frame->data,
+                            frame->linesize,
+                            0,
+                            h,
+                            dst_slices,
+                            dst_strides);
+                        dib = (uint8_t *)calloc(1, 40u + pixel_bytes);
+                        if (dib) {
+                            cm_write_le32(dib + 0, 40u);
+                            cm_write_le32(dib + 4, (uint32_t)dst_w);
+                            cm_write_le32(dib + 8, (uint32_t)dst_h); // positive = bottom-up DIB
+                            cm_write_le16(dib + 12, 1u);
+                            cm_write_le16(dib + 14, dst_bpp);
+                            cm_write_le32(dib + 20, (uint32_t)pixel_bytes);
+                            uint8_t *dib_px = dib + 40;
+                            for (int y = 0; y < dst_h; y++) {
+                                memcpy(
+                                    dib_px + (size_t)y * dst_stride,
+                                    tmp + (size_t)(dst_h - 1 - y) * dst_stride,
+                                    row_bytes);
+                            }
+                            *out_len = 40u + pixel_bytes;
+                        }
+                    }
+                    free(tmp);
+                    if (sws) sws_freeContext(sws);
+                }
+            }
+        }
+    }
+
+    av_packet_free(&pkt);
+    av_frame_free(&frame);
+    avcodec_free_context(&ctx);
+    return dib;
+}
+
+typedef enum CmClipReadStage {
+    CM_READ_IDLE = 0,
+    CM_READ_TARGETS = 1,
+    CM_READ_DATA = 2,
+    CM_READ_INCR = 3,
+} CmClipReadStage;
+
+typedef struct CmIncrSend {
+    bool active;
+    Window requestor;
+    Atom prop;
+    Atom type;
+    uint8_t *data;
+    size_t len;
+    size_t offset;
+    uint64_t deadline_us;
+} CmIncrSend;
+
+typedef struct CmLinuxClipboard {
+    pthread_t thread;
+    bool thread_started;
+    int wake_pipe[2];
+    pthread_mutex_t lock;
+    bool stop;
+    bool alive;
+
+    // Pending Remote -> Linux Host write command (protected by lock)
+    bool has_pending_write;
+    uint32_t pending_write_seq;
+    uint8_t pending_format;
+    uint8_t *pending_data;
+    size_t pending_len;
+    uint64_t last_written_hash;
+    uint64_t last_written_png_hash;
+    uint64_t last_written_bmp_hash;
+
+    // Pending Linux Host -> Remote read output (protected by lock)
+    bool has_outgoing;
+    uint8_t out_format;
+    uint8_t *out_data;
+    size_t out_len;
+    uint64_t last_emitted_hash;
+    uint64_t last_emitted_us;
+
+    // X11 thread-private state (ONLY touched by clipboard thread)
+    Display *dpy;
+    Window win;
+    int xfixes_ev_base;
+    bool has_xfixes;
+
+    Atom a_clipboard;
+    Atom a_targets;
+    Atom a_timestamp;
+    Atom a_multiple;
+    Atom a_incr;
+    Atom a_utf8;
+    Atom a_text;
+    Atom a_text_plain_utf8;
+    Atom a_text_plain;
+    Atom a_image_png;
+    Atom a_image_bmp;
+    Atom a_image_xbmp;
+    Atom a_prop_sel[4];
+    Atom a_prop_ts;
+    Atom a_atom_pair;
+
+    bool has_owned;
+    uint8_t owned_format;
+    Time owned_timestamp;
+    uint8_t *owned_utf8;
+    size_t owned_utf8_len;
+    uint8_t *owned_png;
+    size_t owned_png_len;
+    uint8_t *owned_bmp;
+    size_t owned_bmp_len;
+
+    CmIncrSend incr_sends[CM_X11_MAX_INCR_SEND];
+
+    CmClipReadStage read_stage;
+    uint32_t read_gen;
+    Atom read_prop;
+    Atom read_target;
+    Time read_req_time;
+    uint8_t read_kind; // 0=text, 1=png, 2=bmp
+    Atom read_fallback_img_target;
+    uint8_t read_fallback_img_kind;
+    bool read_tried_string_fallback;
+    uint8_t *incr_rx_buf;
+    size_t incr_rx_len;
+    size_t incr_rx_cap;
+    uint64_t read_deadline_us;
+    size_t max_single_prop;
+} CmLinuxClipboard;
+
+static const unsigned char cm_empty_prop_byte = 0;
+
+static void cm_clip_clear_owned(CmLinuxClipboard *cb) {
+    cb->has_owned = false;
+    cb->owned_format = 0;
+    cb->owned_timestamp = CurrentTime;
+    free(cb->owned_utf8);
+    cb->owned_utf8 = NULL;
+    cb->owned_utf8_len = 0;
+    free(cb->owned_png);
+    cb->owned_png = NULL;
+    cb->owned_png_len = 0;
+    free(cb->owned_bmp);
+    cb->owned_bmp = NULL;
+    cb->owned_bmp_len = 0;
+}
+
+static void cm_clip_cancel_read(CmLinuxClipboard *cb) {
+    cb->read_stage = CM_READ_IDLE;
+    cb->read_prop = None;
+    cb->read_target = None;
+    cb->read_req_time = CurrentTime;
+    cb->read_kind = 0;
+    cb->read_fallback_img_target = None;
+    cb->read_fallback_img_kind = 0;
+    cb->read_tried_string_fallback = false;
+    cb->incr_rx_len = 0;
+    cb->read_deadline_us = 0;
+}
+
+static void cm_clip_clear_incr_slot(CmLinuxClipboard *cb, CmIncrSend *s, bool touch_x11) {
+    if (!s->active) return;
+    Window req_win = s->requestor;
+    free(s->data);
+    memset(s, 0, sizeof(*s));
+    if (touch_x11 && cb && cb->dpy && req_win != None && req_win != cb->win) {
+        bool still_used = false;
+        for (int i = 0; i < CM_X11_MAX_INCR_SEND; i++) {
+            if (cb->incr_sends[i].active && cb->incr_sends[i].requestor == req_win) {
+                still_used = true;
+                break;
+            }
+        }
+        if (!still_used) {
+            XSelectInput(cb->dpy, req_win, NoEventMask);
+        }
+    }
+}
+
+static Time cm_x11_get_server_time(CmLinuxClipboard *cb) {
+    XChangeProperty(
+        cb->dpy, cb->win, cb->a_prop_ts, XA_INTEGER, 8, PropModeAppend, &cm_empty_prop_byte, 0);
+    XFlush(cb->dpy);
+    uint64_t deadline = cm_now_us() + 25000ULL; // 25ms max
+    XEvent ev;
+    while (true) {
+        if (XCheckTypedWindowEvent(cb->dpy, cb->win, PropertyNotify, &ev)) {
+            if (ev.xproperty.atom == cb->a_prop_ts) {
+                return ev.xproperty.time;
+            }
+            // Re-queue unrelated PropertyNotify (e.g. active INCR) so the main loop handles it.
+            XPutBackEvent(cb->dpy, &ev);
+            break;
+        }
+        uint64_t now = cm_now_us();
+        if (now >= deadline) break;
+        int wait_ms = (int)((deadline - now + 999ULL) / 1000ULL);
+        if (wait_ms > 5) wait_ms = 5;
+        struct pollfd pfd = {.fd = ConnectionNumber(cb->dpy), .events = POLLIN};
+        int rc = poll(&pfd, 1, wait_ms);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            break;
+        }
+    }
+    return CurrentTime;
+}
+
+// Serves one target into (requestor, prop). Returns true if satisfied (immediately or via INCR).
+static bool cm_clip_serve_target(CmLinuxClipboard *cb, Window requestor, Atom target, Atom prop) {
+    if (!cb->has_owned || prop == None) return false;
+
+    if (target == cb->a_targets) {
+        Atom list[12];
+        int n = 0;
+        list[n++] = cb->a_targets;
+        list[n++] = cb->a_timestamp;
+        list[n++] = cb->a_multiple;
+        if (cb->owned_format == CM_CLIP_UTF8_TEXT) {
+            list[n++] = cb->a_utf8;
+            list[n++] = cb->a_text_plain_utf8;
+            list[n++] = cb->a_text_plain;
+            list[n++] = XA_STRING;
+            list[n++] = cb->a_text;
+        } else if (cb->owned_format == CM_CLIP_DIB_IMAGE) {
+            if (cb->owned_png && cb->owned_png_len > 0) {
+                list[n++] = cb->a_image_png;
+            }
+            if (cb->owned_bmp && cb->owned_bmp_len > 0) {
+                list[n++] = cb->a_image_bmp;
+                list[n++] = cb->a_image_xbmp;
+            }
+        }
+        XChangeProperty(cb->dpy, requestor, prop, XA_ATOM, 32, PropModeReplace, (unsigned char *)list, n);
+        return true;
+    }
+
+    if (target == cb->a_timestamp) {
+        unsigned long ts = (unsigned long)cb->owned_timestamp;
+        XChangeProperty(cb->dpy, requestor, prop, XA_INTEGER, 32, PropModeReplace, (unsigned char *)&ts, 1);
+        return true;
+    }
+
+    const uint8_t *payload = NULL;
+    size_t payload_len = 0;
+    Atom prop_type = target;
+
+    if (cb->owned_format == CM_CLIP_UTF8_TEXT && cb->owned_utf8 && cb->owned_utf8_len > 0) {
+        if (target == cb->a_utf8 || target == cb->a_text_plain_utf8 || target == cb->a_text_plain
+            || target == XA_STRING || target == cb->a_text) {
+            payload = cb->owned_utf8;
+            payload_len = cb->owned_utf8_len;
+            prop_type = (target == cb->a_text) ? cb->a_utf8 : target;
+        }
+    } else if (cb->owned_format == CM_CLIP_DIB_IMAGE) {
+        if (target == cb->a_image_png && cb->owned_png && cb->owned_png_len > 0) {
+            payload = cb->owned_png;
+            payload_len = cb->owned_png_len;
+            prop_type = cb->a_image_png;
+        } else if ((target == cb->a_image_bmp || target == cb->a_image_xbmp)
+                   && cb->owned_bmp && cb->owned_bmp_len > 0) {
+            payload = cb->owned_bmp;
+            payload_len = cb->owned_bmp_len;
+            prop_type = target;
+        }
+    }
+
+    if (!payload || payload_len == 0) return false;
+
+    if (payload_len <= cb->max_single_prop) {
+        XChangeProperty(
+            cb->dpy, requestor, prop, prop_type, 8, PropModeReplace, payload, (int)payload_len);
+        return true;
+    }
+
+    // ICCCM INCR protocol for payloads larger than a single X11 property write.
+    // Reuse any existing slot for the same (requestor, prop) to avoid stale data collisions.
+    int slot = -1;
+    uint64_t now = cm_now_us();
+    for (int i = 0; i < CM_X11_MAX_INCR_SEND; i++) {
+        if (cb->incr_sends[i].active
+            && cb->incr_sends[i].requestor == requestor
+            && cb->incr_sends[i].prop == prop) {
+            cm_clip_clear_incr_slot(cb, &cb->incr_sends[i], false);
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < CM_X11_MAX_INCR_SEND; i++) {
+            if (cb->incr_sends[i].active && cb->incr_sends[i].deadline_us <= now) {
+                cm_clip_clear_incr_slot(cb, &cb->incr_sends[i], true);
+            }
+            if (!cb->incr_sends[i].active && slot < 0) {
+                slot = i;
+            }
+        }
+    }
+    if (slot < 0) {
+        cm_clip_clear_incr_slot(cb, &cb->incr_sends[0], true);
+        slot = 0;
+    }
+
+    uint8_t *copy = (uint8_t *)malloc(payload_len);
+    if (!copy) return false;
+    memcpy(copy, payload, payload_len);
+
+    CmIncrSend *s = &cb->incr_sends[slot];
+    s->active = true;
+    s->requestor = requestor;
+    s->prop = prop;
+    s->type = prop_type;
+    s->data = copy;
+    s->len = payload_len;
+    s->offset = 0;
+    s->deadline_us = now + 10000000ULL; // 10s
+
+    XSelectInput(cb->dpy, requestor, PropertyChangeMask);
+    unsigned long size_hint = (unsigned long)payload_len;
+    XChangeProperty(
+        cb->dpy, requestor, prop, cb->a_incr, 32, PropModeReplace, (unsigned char *)&size_hint, 1);
+    return true;
+}
+
+static void cm_clip_handle_selection_request(CmLinuxClipboard *cb, const XSelectionRequestEvent *req) {
+    XSelectionEvent resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.type = SelectionNotify;
+    resp.display = req->display;
+    resp.requestor = req->requestor;
+    resp.selection = req->selection;
+    resp.target = req->target;
+    resp.time = req->time;
+    resp.property = None;
+
+    if (req->selection == cb->a_clipboard && cb->has_owned) {
+        Atom prop = (req->property != None) ? req->property : req->target;
+        if (req->target == cb->a_multiple) {
+            if (req->property != None) {
+                Atom actual_type = None;
+                int actual_fmt = 0;
+                unsigned long nitems = 0, bytes_after = 0;
+                unsigned char *raw = NULL;
+                if (XGetWindowProperty(
+                        cb->dpy, req->requestor, req->property, 0, 1024, False,
+                        AnyPropertyType, &actual_type, &actual_fmt, &nitems, &bytes_after, &raw) == Success
+                    && raw && actual_fmt == 32 && nitems >= 2 && (nitems % 2 == 0)) {
+                    Atom *pairs = (Atom *)raw;
+                    bool modified = false;
+                    for (unsigned long i = 0; i < nitems; i += 2) {
+                        Atom t = pairs[i];
+                        Atom p = pairs[i + 1];
+                        if (t == None || p == None || !cm_clip_serve_target(cb, req->requestor, t, p)) {
+                            pairs[i + 1] = None;
+                            modified = true;
+                        }
+                    }
+                    if (modified) {
+                        XChangeProperty(
+                            cb->dpy, req->requestor, req->property,
+                            actual_type ? actual_type : cb->a_atom_pair,
+                            32, PropModeReplace, (unsigned char *)pairs, (int)nitems);
+                    }
+                    resp.property = req->property;
+                }
+                if (raw) XFree(raw);
+            }
+        } else if (cm_clip_serve_target(cb, req->requestor, req->target, prop)) {
+            resp.property = prop;
+        }
+    }
+
+    XSendEvent(cb->dpy, req->requestor, False, 0, (XEvent *)&resp);
+    XFlush(cb->dpy);
+}
+
+static void cm_clip_handle_incr_send_step(CmLinuxClipboard *cb, const XPropertyEvent *pev) {
+    if (pev->state != PropertyDelete) return;
+    for (int i = 0; i < CM_X11_MAX_INCR_SEND; i++) {
+        CmIncrSend *s = &cb->incr_sends[i];
+        if (!s->active || s->requestor != pev->window || s->prop != pev->atom) continue;
+        if (s->offset >= s->len) {
+            XChangeProperty(
+                cb->dpy, s->requestor, s->prop, s->type, 8, PropModeReplace, &cm_empty_prop_byte, 0);
+            cm_clip_clear_incr_slot(cb, s, true);
+            XFlush(cb->dpy);
+        } else {
+            size_t rem = s->len - s->offset;
+            size_t chunk = rem > cb->max_single_prop ? cb->max_single_prop : rem;
+            XChangeProperty(
+                cb->dpy, s->requestor, s->prop, s->type, 8, PropModeReplace,
+                s->data + s->offset, (int)chunk);
+            XFlush(cb->dpy);
+            s->offset += chunk;
+            s->deadline_us = cm_now_us() + 10000000ULL;
+        }
+        return;
+    }
+}
+
+static void cm_clip_emit_read(CmLinuxClipboard *cb, uint8_t kind, const uint8_t *raw, size_t raw_len) {
+    if (!raw || raw_len == 0 || raw_len > CM_CLIP_MAX_BYTES) return;
+
+    // Fast raw-hash echo suppression BEFORE PNG/BMP decoding (prevents GNOME clipboard managers
+    // or XWayland bridges that re-own our generated PNG/BMP from echoing back to Windows!).
+    uint64_t raw_hash = cm_fnv1a_64(raw, raw_len);
+    pthread_mutex_lock(&cb->lock);
+    bool raw_echo = (kind == 0 && raw_hash == cb->last_written_hash)
+        || (kind == 1 && raw_hash == cb->last_written_png_hash && cb->last_written_png_hash != 0)
+        || (kind == 2 && raw_hash == cb->last_written_bmp_hash && cb->last_written_bmp_hash != 0);
+    pthread_mutex_unlock(&cb->lock);
+    if (raw_echo) return;
+
+    uint8_t wire_fmt = 0;
+    uint8_t *wire_buf = NULL;
+    size_t wire_len = 0;
+
+    if (kind == 0) {
+        wire_buf = (uint8_t *)malloc(raw_len);
+        if (!wire_buf) return;
+        memcpy(wire_buf, raw, raw_len);
+        wire_fmt = CM_CLIP_UTF8_TEXT;
+        wire_len = raw_len;
+    } else if (kind == 1) {
+        wire_buf = cm_linux_png_to_dib(raw, raw_len, &wire_len);
+        if (!wire_buf || wire_len == 0) {
+            free(wire_buf);
+            return;
+        }
+        wire_fmt = CM_CLIP_DIB_IMAGE;
+    } else if (kind == 2) {
+        wire_buf = cm_linux_bmp_to_dib(raw, raw_len, &wire_len);
+        if (!wire_buf || wire_len == 0) {
+            free(wire_buf);
+            return;
+        }
+        wire_fmt = CM_CLIP_DIB_IMAGE;
+    } else {
+        return;
+    }
+
+    uint64_t hash = cm_fnv1a_64(wire_buf, wire_len);
+    uint64_t now = cm_now_us();
+
+    pthread_mutex_lock(&cb->lock);
+    bool is_echo = (hash == cb->last_written_hash);
+    bool is_dup_burst = (hash == cb->last_emitted_hash && (now - cb->last_emitted_us) < 100000ULL);
+    if (!is_echo && !is_dup_burst) {
+        free(cb->out_data);
+        cb->out_data = wire_buf;
+        cb->out_len = wire_len;
+        cb->out_format = wire_fmt;
+        cb->has_outgoing = true;
+        cb->last_written_hash = 0;
+        cb->last_written_png_hash = 0;
+        cb->last_written_bmp_hash = 0;
+        cb->last_emitted_hash = hash;
+        cb->last_emitted_us = now;
+        wire_buf = NULL;
+    }
+    pthread_mutex_unlock(&cb->lock);
+    free(wire_buf);
+}
+
+static void cm_clip_begin_read_data(CmLinuxClipboard *cb, Atom target, uint8_t kind) {
+    cb->read_gen++;
+    cb->read_prop = cb->a_prop_sel[cb->read_gen & 3u];
+    cb->read_stage = CM_READ_DATA;
+    cb->read_target = target;
+    cb->read_kind = kind;
+    cb->read_deadline_us = cm_now_us() + 3000000ULL;
+    XDeleteProperty(cb->dpy, cb->win, cb->read_prop);
+    XConvertSelection(
+        cb->dpy, cb->a_clipboard, target, cb->read_prop, cb->win,
+        cb->read_req_time ? cb->read_req_time : CurrentTime);
+    XFlush(cb->dpy);
+}
+
+static void cm_clip_handle_selection_notify(CmLinuxClipboard *cb, const XSelectionEvent *sev) {
+    if (sev->selection != cb->a_clipboard) return;
+    if (cb->read_stage == CM_READ_IDLE) {
+        if (sev->property != None) XDeleteProperty(cb->dpy, cb->win, sev->property);
+        return;
+    }
+    // Discard stale SelectionNotify from an earlier superseded request without cancelling active read.
+    if (sev->property != None && sev->property != cb->read_prop) {
+        XDeleteProperty(cb->dpy, cb->win, sev->property);
+        return;
+    }
+    if (cb->read_stage == CM_READ_TARGETS && sev->target != cb->a_targets) {
+        if (sev->property != None) XDeleteProperty(cb->dpy, cb->win, sev->property);
+        return;
+    }
+    if (cb->read_stage == CM_READ_DATA && sev->target != cb->read_target) {
+        if (sev->property != None) XDeleteProperty(cb->dpy, cb->win, sev->property);
+        return;
+    }
+
+    if (cb->read_stage == CM_READ_TARGETS) {
+        if (sev->property == None) {
+            // Owner does not support TARGETS; fall back directly to UTF8_STRING.
+            cb->read_tried_string_fallback = false;
+            cb->read_fallback_img_target = None;
+            cb->read_fallback_img_kind = 0;
+            cm_clip_begin_read_data(cb, cb->a_utf8, 0);
+            return;
+        }
+        Atom actual_type = None;
+        int actual_fmt = 0;
+        unsigned long nitems = 0, bytes_after = 0;
+        unsigned char *raw = NULL;
+        Atom chosen = None;
+        uint8_t chosen_kind = 0;
+        Atom img_fb = None;
+        uint8_t img_fb_kind = 0;
+
+        if (XGetWindowProperty(
+                cb->dpy, cb->win, sev->property, 0, 1024, True, AnyPropertyType,
+                &actual_type, &actual_fmt, &nitems, &bytes_after, &raw) == Success
+            && raw && actual_fmt == 32 && nitems > 0) {
+            const Atom *atoms = (const Atom *)raw;
+            bool has_utf8 = false, has_tp_utf8 = false, has_tp = false, has_str = false;
+            bool has_png = false, has_bmp = false, has_xbmp = false;
+            for (unsigned long i = 0; i < nitems; i++) {
+                Atom a = atoms[i];
+                if (a == cb->a_utf8) has_utf8 = true;
+                else if (a == cb->a_text_plain_utf8) has_tp_utf8 = true;
+                else if (a == cb->a_text_plain) has_tp = true;
+                else if (a == XA_STRING) has_str = true;
+                else if (a == cb->a_image_png) has_png = true;
+                else if (a == cb->a_image_bmp) has_bmp = true;
+                else if (a == cb->a_image_xbmp) has_xbmp = true;
+            }
+            if (has_png) { img_fb = cb->a_image_png; img_fb_kind = 1; }
+            else if (has_bmp) { img_fb = cb->a_image_bmp; img_fb_kind = 2; }
+            else if (has_xbmp) { img_fb = cb->a_image_xbmp; img_fb_kind = 2; }
+
+            if (has_utf8) { chosen = cb->a_utf8; chosen_kind = 0; }
+            else if (has_tp_utf8) { chosen = cb->a_text_plain_utf8; chosen_kind = 0; }
+            else if (has_tp) { chosen = cb->a_text_plain; chosen_kind = 0; }
+            else if (has_str) { chosen = XA_STRING; chosen_kind = 0; }
+            else if (img_fb != None) { chosen = img_fb; chosen_kind = img_fb_kind; img_fb = None; }
+        }
+        if (raw) XFree(raw);
+
+        if (chosen != None) {
+            cb->read_tried_string_fallback = (chosen == XA_STRING);
+            cb->read_fallback_img_target = img_fb;
+            cb->read_fallback_img_kind = img_fb_kind;
+            cm_clip_begin_read_data(cb, chosen, chosen_kind);
+        } else {
+            cm_clip_cancel_read(cb);
+        }
+        return;
+    }
+
+    if (cb->read_stage == CM_READ_DATA) {
+        if (sev->property == None) {
+            if (cb->read_kind == 0 && !cb->read_tried_string_fallback && cb->read_target != XA_STRING) {
+                cb->read_tried_string_fallback = true;
+                cm_clip_begin_read_data(cb, XA_STRING, 0);
+                return;
+            }
+            if (cb->read_kind == 0 && cb->read_fallback_img_target != None) {
+                Atom fb = cb->read_fallback_img_target;
+                uint8_t fbk = cb->read_fallback_img_kind;
+                cb->read_fallback_img_target = None;
+                cm_clip_begin_read_data(cb, fb, fbk);
+                return;
+            }
+            cm_clip_cancel_read(cb);
+            return;
+        }
+        Atom actual_type = None;
+        int actual_fmt = 0;
+        unsigned long nitems = 0, bytes_after = 0;
+        unsigned char *raw = NULL;
+        int rc = XGetWindowProperty(
+            cb->dpy, cb->win, sev->property, 0, (long)(CM_CLIP_MAX_BYTES / 4u + 1u), True,
+            AnyPropertyType, &actual_type, &actual_fmt, &nitems, &bytes_after, &raw);
+        if (rc != Success) {
+            if (raw) XFree(raw);
+            cm_clip_cancel_read(cb);
+            return;
+        }
+        if (actual_type == cb->a_incr) {
+            if (raw) XFree(raw);
+            cb->read_stage = CM_READ_INCR;
+            cb->incr_rx_len = 0;
+            cb->read_deadline_us = cm_now_us() + 5000000ULL;
+            XFlush(cb->dpy);
+            return;
+        }
+        if (raw && actual_fmt == 8 && nitems > 0 && bytes_after == 0) {
+            uint8_t kind = cb->read_kind;
+            cm_clip_cancel_read(cb);
+            cm_clip_emit_read(cb, kind, raw, (size_t)nitems);
+        } else if (cb->read_kind == 0 && cb->read_fallback_img_target != None) {
+            Atom fb = cb->read_fallback_img_target;
+            uint8_t fbk = cb->read_fallback_img_kind;
+            cb->read_fallback_img_target = None;
+            cm_clip_begin_read_data(cb, fb, fbk);
+        } else {
+            cm_clip_cancel_read(cb);
+        }
+        if (raw) XFree(raw);
+    }
+}
+
+static void cm_clip_handle_incr_recv(CmLinuxClipboard *cb, const XPropertyEvent *pev) {
+    if (cb->read_stage != CM_READ_INCR || pev->window != cb->win
+        || pev->atom != cb->read_prop || pev->state != PropertyNewValue) {
+        return;
+    }
+    Atom actual_type = None;
+    int actual_fmt = 0;
+    unsigned long nitems = 0, bytes_after = 0;
+    unsigned char *raw = NULL;
+    int rc = XGetWindowProperty(
+        cb->dpy, cb->win, cb->read_prop, 0, (long)(CM_CLIP_MAX_BYTES / 4u + 1u), True,
+        AnyPropertyType, &actual_type, &actual_fmt, &nitems, &bytes_after, &raw);
+    if (rc != Success) {
+        if (raw) XFree(raw);
+        cm_clip_cancel_read(cb);
+        return;
+    }
+    if (nitems == 0) {
+        if (raw) XFree(raw);
+        uint8_t kind = cb->read_kind;
+        size_t total = cb->incr_rx_len;
+        cm_clip_cancel_read(cb);
+        if (total > 0 && cb->incr_rx_buf) {
+            cm_clip_emit_read(cb, kind, cb->incr_rx_buf, total);
+        }
+        return;
+    }
+    if (actual_fmt == 8 && raw && cb->incr_rx_len + (size_t)nitems <= CM_CLIP_MAX_BYTES) {
+        size_t need = cb->incr_rx_len + (size_t)nitems;
+        if (need > cb->incr_rx_cap) {
+            size_t new_cap = cb->incr_rx_cap ? cb->incr_rx_cap * 2u : 65536u;
+            while (new_cap < need) new_cap *= 2u;
+            if (new_cap > CM_CLIP_MAX_BYTES) new_cap = CM_CLIP_MAX_BYTES;
+            uint8_t *nb = (uint8_t *)realloc(cb->incr_rx_buf, new_cap);
+            if (!nb) {
+                XFree(raw);
+                cm_clip_cancel_read(cb);
+                return;
+            }
+            cb->incr_rx_buf = nb;
+            cb->incr_rx_cap = new_cap;
+        }
+        memcpy(cb->incr_rx_buf + cb->incr_rx_len, raw, (size_t)nitems);
+        cb->incr_rx_len += (size_t)nitems;
+        cb->read_deadline_us = cm_now_us() + 5000000ULL;
+    } else {
+        cm_clip_cancel_read(cb);
+    }
+    if (raw) XFree(raw);
+    XFlush(cb->dpy);
+}
+
+static void cm_clip_apply_pending_write(CmLinuxClipboard *cb) {
+    uint8_t fmt = 0;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    uint32_t seq = 0;
+
+    pthread_mutex_lock(&cb->lock);
+    if (cb->has_pending_write) {
+        cb->has_pending_write = false;
+        seq = cb->pending_write_seq;
+        fmt = cb->pending_format;
+        data = cb->pending_data;
+        len = cb->pending_len;
+        cb->pending_data = NULL;
+        cb->pending_len = 0;
+    }
+    pthread_mutex_unlock(&cb->lock);
+
+    if (!data || len == 0) {
+        free(data);
+        return;
+    }
+
+    // Cancel any in-flight local read so it cannot complete afterward and overwrite this remote update.
+    // Note: keep any active INCR sends alive — each holds its own heap copy so pasting apps finish cleanly.
+    cm_clip_cancel_read(cb);
+    cm_clip_clear_owned(cb);
+
+    uint64_t png_hash = 0;
+    uint64_t bmp_hash = 0;
+    if (fmt == CM_CLIP_UTF8_TEXT) {
+        cb->owned_utf8 = data;
+        cb->owned_utf8_len = len;
+        cb->owned_format = CM_CLIP_UTF8_TEXT;
+        cb->has_owned = true;
+    } else if (fmt == CM_CLIP_DIB_IMAGE) {
+        cb->owned_bmp = cm_linux_dib_to_bmp(data, len, &cb->owned_bmp_len);
+        cb->owned_png = cm_linux_dib_to_png(data, len, &cb->owned_png_len);
+        free(data);
+        if (cb->owned_png && cb->owned_png_len > 0) {
+            png_hash = cm_fnv1a_64(cb->owned_png, cb->owned_png_len);
+        }
+        if (cb->owned_bmp && cb->owned_bmp_len > 0) {
+            bmp_hash = cm_fnv1a_64(cb->owned_bmp, cb->owned_bmp_len);
+        }
+        if ((cb->owned_bmp && cb->owned_bmp_len > 0) || (cb->owned_png && cb->owned_png_len > 0)) {
+            cb->owned_format = CM_CLIP_DIB_IMAGE;
+            cb->has_owned = true;
+        }
+    } else {
+        free(data);
+    }
+
+    pthread_mutex_lock(&cb->lock);
+    if (cb->pending_write_seq == seq) {
+        cb->last_written_png_hash = png_hash;
+        cb->last_written_bmp_hash = bmp_hash;
+    }
+    pthread_mutex_unlock(&cb->lock);
+
+    if (cb->has_owned) {
+        cb->owned_timestamp = cm_x11_get_server_time(cb);
+        XSetSelectionOwner(cb->dpy, cb->a_clipboard, cb->win, cb->owned_timestamp);
+        if (XGetSelectionOwner(cb->dpy, cb->a_clipboard) != cb->win) {
+            // Retry once with CurrentTime if timestamp was slightly stale.
+            cb->owned_timestamp = CurrentTime;
+            XSetSelectionOwner(cb->dpy, cb->a_clipboard, cb->win, CurrentTime);
+        }
+        XFlush(cb->dpy);
+    }
+}
+
+static void *cm_clip_thread_main(void *arg) {
+    CmLinuxClipboard *cb = (CmLinuxClipboard *)arg;
+
+    cm_x11_ensure_init();
+    Display *dpy = XOpenDisplay(NULL);
+    if (!dpy) {
+        pthread_mutex_lock(&cb->lock);
+        cb->alive = false;
+        pthread_mutex_unlock(&cb->lock);
+        return NULL;
+    }
+    cb->dpy = dpy;
+
+    int screen = DefaultScreen(dpy);
+    Window root = RootWindow(dpy, screen);
+    cb->win = XCreateSimpleWindow(dpy, root, -10, -10, 1, 1, 0, 0, 0);
+    XSelectInput(dpy, cb->win, PropertyChangeMask);
+
+    cb->a_clipboard = XInternAtom(dpy, "CLIPBOARD", False);
+    cb->a_targets = XInternAtom(dpy, "TARGETS", False);
+    cb->a_timestamp = XInternAtom(dpy, "TIMESTAMP", False);
+    cb->a_multiple = XInternAtom(dpy, "MULTIPLE", False);
+    cb->a_incr = XInternAtom(dpy, "INCR", False);
+    cb->a_utf8 = XInternAtom(dpy, "UTF8_STRING", False);
+    cb->a_text = XInternAtom(dpy, "TEXT", False);
+    cb->a_text_plain_utf8 = XInternAtom(dpy, "text/plain;charset=utf-8", False);
+    cb->a_text_plain = XInternAtom(dpy, "text/plain", False);
+    cb->a_image_png = XInternAtom(dpy, "image/png", False);
+    cb->a_image_bmp = XInternAtom(dpy, "image/bmp", False);
+    cb->a_image_xbmp = XInternAtom(dpy, "image/x-bmp", False);
+    cb->a_prop_sel[0] = XInternAtom(dpy, "CM_CLIP_SEL_0", False);
+    cb->a_prop_sel[1] = XInternAtom(dpy, "CM_CLIP_SEL_1", False);
+    cb->a_prop_sel[2] = XInternAtom(dpy, "CM_CLIP_SEL_2", False);
+    cb->a_prop_sel[3] = XInternAtom(dpy, "CM_CLIP_SEL_3", False);
+    cb->a_prop_ts = XInternAtom(dpy, "CM_CLIP_TS", False);
+    cb->a_atom_pair = XInternAtom(dpy, "ATOM_PAIR", False);
+
+    long max_req = XExtendedMaxRequestSize(dpy);
+    if (max_req <= 0) max_req = XMaxRequestSize(dpy);
+    size_t max_bytes = (max_req > 64) ? (size_t)(max_req - 64) * 4u : CM_X11_INCR_CHUNK;
+    if (max_bytes > CM_X11_INCR_CHUNK) max_bytes = CM_X11_INCR_CHUNK;
+    if (max_bytes < 16384u) max_bytes = 16384u;
+    cb->max_single_prop = max_bytes;
+
+    int ev_base = 0, err_base = 0;
+    if (XFixesQueryExtension(dpy, &ev_base, &err_base)) {
+        cb->has_xfixes = true;
+        cb->xfixes_ev_base = ev_base;
+        XFixesSelectSelectionInput(dpy, cb->win, cb->a_clipboard, XFixesSetSelectionOwnerNotifyMask);
+    }
+    XFlush(dpy);
+
+    pthread_mutex_lock(&cb->lock);
+    cb->alive = true;
+    pthread_mutex_unlock(&cb->lock);
+
+    int xfd = ConnectionNumber(dpy);
+    bool x11_dead = false;
+    while (true) {
+        pthread_mutex_lock(&cb->lock);
+        bool should_stop = cb->stop;
+        bool has_write = cb->has_pending_write;
+        pthread_mutex_unlock(&cb->lock);
+        if (should_stop) break;
+        if (has_write) {
+            cm_clip_apply_pending_write(cb);
+        }
+
+        while (XPending(dpy) > 0) {
+            XEvent ev;
+            XNextEvent(dpy, &ev);
+            if (ev.type == SelectionRequest) {
+                cm_clip_handle_selection_request(cb, &ev.xselectionrequest);
+            } else if (ev.type == SelectionClear) {
+                if (ev.xselectionclear.selection == cb->a_clipboard && cb->has_owned) {
+                    bool is_stale = false;
+                    if (cb->owned_timestamp != CurrentTime && ev.xselectionclear.time != CurrentTime) {
+                        if ((int32_t)(ev.xselectionclear.time - cb->owned_timestamp) < 0) {
+                            is_stale = true;
+                        }
+                    } else if (XGetSelectionOwner(cb->dpy, cb->a_clipboard) == cb->win) {
+                        is_stale = true;
+                    }
+                    if (!is_stale) {
+                        cm_clip_clear_owned(cb);
+                    }
+                }
+            } else if (ev.type == SelectionNotify) {
+                cm_clip_handle_selection_notify(cb, &ev.xselection);
+            } else if (ev.type == PropertyNotify) {
+                if (ev.xproperty.window == cb->win) {
+                    cm_clip_handle_incr_recv(cb, &ev.xproperty);
+                } else {
+                    cm_clip_handle_incr_send_step(cb, &ev.xproperty);
+                }
+            } else if (cb->has_xfixes && ev.type == cb->xfixes_ev_base + XFixesSelectionNotify) {
+                XFixesSelectionNotifyEvent *xfe = (XFixesSelectionNotifyEvent *)&ev;
+                if (xfe->selection == cb->a_clipboard
+                    && xfe->subtype == XFixesSetSelectionOwnerNotify) {
+                    if (xfe->owner == cb->win) {
+                        if (cb->has_owned && cb->owned_timestamp == CurrentTime
+                            && xfe->selection_timestamp != CurrentTime) {
+                            cb->owned_timestamp = xfe->selection_timestamp;
+                        }
+                    } else if (xfe->owner != None) {
+                        bool is_stale = cb->has_owned
+                            && cb->owned_timestamp != CurrentTime
+                            && xfe->selection_timestamp != CurrentTime
+                            && (int32_t)(xfe->selection_timestamp - cb->owned_timestamp) < 0;
+                        if (!is_stale) {
+                            cm_clip_cancel_read(cb);
+                            cb->read_gen++;
+                            cb->read_prop = cb->a_prop_sel[cb->read_gen & 3u];
+                            cb->read_req_time = xfe->selection_timestamp
+                                ? xfe->selection_timestamp
+                                : CurrentTime;
+                            cb->read_stage = CM_READ_TARGETS;
+                            cb->read_deadline_us = cm_now_us() + 3000000ULL;
+                            XDeleteProperty(cb->dpy, cb->win, cb->read_prop);
+                            XConvertSelection(
+                                cb->dpy, cb->a_clipboard, cb->a_targets, cb->read_prop, cb->win,
+                                cb->read_req_time);
+                            XFlush(cb->dpy);
+                        }
+                    }
+                }
+            }
+        }
+
+        uint64_t now = cm_now_us();
+        if (cb->read_stage != CM_READ_IDLE && cb->read_deadline_us > 0 && now >= cb->read_deadline_us) {
+            cm_clip_cancel_read(cb);
+        }
+        bool expired_incr = false;
+        for (int i = 0; i < CM_X11_MAX_INCR_SEND; i++) {
+            if (cb->incr_sends[i].active && now >= cb->incr_sends[i].deadline_us) {
+                cm_clip_clear_incr_slot(cb, &cb->incr_sends[i], true);
+                expired_incr = true;
+            }
+        }
+        if (expired_incr) {
+            XFlush(cb->dpy);
+        }
+
+        int timeout_ms = (cb->read_stage != CM_READ_IDLE) ? 200 : 1000;
+        struct pollfd pfds[2] = {
+            {.fd = xfd, .events = POLLIN},
+            {.fd = cb->wake_pipe[0], .events = POLLIN},
+        };
+        int prc = poll(pfds, 2, timeout_ms);
+        if (prc > 0) {
+            if (pfds[1].revents & POLLIN) {
+                char drain[64];
+                while (read(cb->wake_pipe[0], drain, sizeof(drain)) > 0) {}
+            }
+            if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                x11_dead = true;
+                break;
+            }
+        }
+    }
+
+    for (int i = 0; i < CM_X11_MAX_INCR_SEND; i++) {
+        cm_clip_clear_incr_slot(cb, &cb->incr_sends[i], !x11_dead);
+    }
+    cm_clip_clear_owned(cb);
+    free(cb->incr_rx_buf);
+    cb->incr_rx_buf = NULL;
+    if (!x11_dead) {
+        if (cb->win) {
+            XDestroyWindow(dpy, cb->win);
+            cb->win = None;
+        }
+        XCloseDisplay(dpy);
+    } else if (xfd >= 0) {
+        // Avoid calling XCloseDisplay on a dead X11 socket (Xlib default IO error calls exit(1)).
+        close(xfd);
+    }
+    cb->dpy = NULL;
+
+    pthread_mutex_lock(&cb->lock);
+    cb->alive = false;
+    pthread_mutex_unlock(&cb->lock);
+    return NULL;
+}
+
+static void cm_clip_wake(CmLinuxClipboard *cb) {
+    if (!cb || cb->wake_pipe[1] < 0) return;
+    char b = 'W';
+    ssize_t _ignored = write(cb->wake_pipe[1], &b, 1);
+    (void)_ignored;
+}
+
+CmLinuxClipboard *cm_linux_clipboard_open(void) {
+    CmLinuxClipboard *cb = (CmLinuxClipboard *)calloc(1, sizeof(CmLinuxClipboard));
+    if (!cb) return NULL;
+    cb->wake_pipe[0] = -1;
+    cb->wake_pipe[1] = -1;
+
+    if (pipe(cb->wake_pipe) != 0) {
+        free(cb);
+        return NULL;
+    }
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(cb->wake_pipe[i], F_GETFL, 0);
+        if (fl >= 0) fcntl(cb->wake_pipe[i], F_SETFL, fl | O_NONBLOCK);
+        int fdfl = fcntl(cb->wake_pipe[i], F_GETFD, 0);
+        if (fdfl >= 0) fcntl(cb->wake_pipe[i], F_SETFD, fdfl | FD_CLOEXEC);
+    }
+
+    pthread_mutex_init(&cb->lock, NULL);
+    cb->alive = true; // optimistic until thread checks XOpenDisplay
+    if (pthread_create(&cb->thread, NULL, cm_clip_thread_main, cb) != 0) {
+        pthread_mutex_destroy(&cb->lock);
+        close(cb->wake_pipe[0]);
+        close(cb->wake_pipe[1]);
+        free(cb);
+        return NULL;
+    }
+    cb->thread_started = true;
+    return cb;
+}
+
+uint8_t cm_linux_clipboard_is_alive(CmLinuxClipboard *cb) {
+    if (!cb) return 0;
+    pthread_mutex_lock(&cb->lock);
+    uint8_t ok = cb->alive ? 1 : 0;
+    pthread_mutex_unlock(&cb->lock);
+    return ok;
+}
+
+uint8_t cm_linux_clipboard_write(CmLinuxClipboard *cb, uint8_t format, const uint8_t *data, size_t len) {
+    if (!cb || !data || len == 0 || len > CM_CLIP_MAX_BYTES) return 0;
+    if (format != CM_CLIP_UTF8_TEXT && format != CM_CLIP_DIB_IMAGE) return 0;
+
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (!copy) return 0;
+    memcpy(copy, data, len);
+    uint64_t hash = cm_fnv1a_64(data, len);
+
+    pthread_mutex_lock(&cb->lock);
+    if (!cb->alive) {
+        pthread_mutex_unlock(&cb->lock);
+        free(copy);
+        return 0;
+    }
+    free(cb->pending_data);
+    cb->pending_data = copy;
+    cb->pending_len = len;
+    cb->pending_format = format;
+    cb->has_pending_write = true;
+    cb->pending_write_seq++;
+    cb->last_written_hash = hash;
+    cb->last_written_png_hash = 0;
+    cb->last_written_bmp_hash = 0;
+    // Drop any stale queued local copy so it cannot race out after this newer remote update.
+    free(cb->out_data);
+    cb->out_data = NULL;
+    cb->out_len = 0;
+    cb->has_outgoing = false;
+    pthread_mutex_unlock(&cb->lock);
+
+    cm_clip_wake(cb);
+    return 1;
+}
+
+// Non-blocking pop of a locally copied Linux clipboard payload.
+// On success returns 1 and writes a malloc'd buffer into *out_ptr (free via cm_linux_free).
+uint8_t cm_linux_clipboard_take(
+    CmLinuxClipboard *cb,
+    uint8_t *out_format,
+    uint8_t **out_ptr,
+    size_t *out_len
+) {
+    if (out_ptr) *out_ptr = NULL;
+    if (out_len) *out_len = 0;
+    if (!cb || !out_format || !out_ptr || !out_len) return 0;
+
+    pthread_mutex_lock(&cb->lock);
+    if (!cb->has_outgoing || !cb->out_data || cb->out_len == 0) {
+        pthread_mutex_unlock(&cb->lock);
+        return 0;
+    }
+    *out_format = cb->out_format;
+    *out_ptr = cb->out_data;
+    *out_len = cb->out_len;
+    cb->out_data = NULL;
+    cb->out_len = 0;
+    cb->has_outgoing = false;
+    pthread_mutex_unlock(&cb->lock);
+    return 1;
+}
+
+void cm_linux_clipboard_drain(CmLinuxClipboard *cb) {
+    if (!cb) return;
+    pthread_mutex_lock(&cb->lock);
+    free(cb->out_data);
+    cb->out_data = NULL;
+    cb->out_len = 0;
+    cb->has_outgoing = false;
+    cb->last_written_hash = 0;
+    cb->last_written_png_hash = 0;
+    cb->last_written_bmp_hash = 0;
+    cb->last_emitted_hash = 0;
+    cb->last_emitted_us = 0;
+    pthread_mutex_unlock(&cb->lock);
+}
+
+void cm_linux_clipboard_close(CmLinuxClipboard *cb) {
+    if (!cb) return;
+    pthread_mutex_lock(&cb->lock);
+    cb->stop = true;
+    pthread_mutex_unlock(&cb->lock);
+    cm_clip_wake(cb);
+
+    if (cb->thread_started) {
+        pthread_join(cb->thread, NULL);
+        cb->thread_started = false;
+    }
+    pthread_mutex_lock(&cb->lock);
+    free(cb->pending_data);
+    cb->pending_data = NULL;
+    free(cb->out_data);
+    cb->out_data = NULL;
+    pthread_mutex_unlock(&cb->lock);
+    pthread_mutex_destroy(&cb->lock);
+    if (cb->wake_pipe[0] >= 0) close(cb->wake_pipe[0]);
+    if (cb->wake_pipe[1] >= 0) close(cb->wake_pipe[1]);
+    free(cb);
 }

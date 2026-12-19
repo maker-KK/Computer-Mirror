@@ -4,6 +4,7 @@
 //! - Encode: In-process `libavcodec` (`NVENC` -> `VA-API` -> `V4L2-M2M` -> `libx264`/`libx265` zerolatency)
 //! - Audio: Native 48 kHz stereo PulseAudio / PipeWire-Pulse (`@DEFAULT_MONITOR@`) + 1-of-4 XOR FEC
 //! - Input: Native `XTest` (X11) / Wayland `RemoteDesktop` portal (`evdev` keycodes)
+//! - Clipboard: Native X11 (`XFixes` + ICCCM/`INCR` + `CF_DIB`<->PNG/BMP) bidirectional sync
 //! - File Transfer: Authenticated `CMF2` TCP `48762` server + HMAC-SHA256 PSK handshake.
 
 use crate::audio::{AudioPacketizer, AUDIO_FRAME_I16_COUNT};
@@ -91,11 +92,118 @@ extern "C" {
         timeout_ms: u32,
     ) -> i32;
     fn cm_linux_audio_capture_close(cap: *mut c_void);
+
+    fn cm_linux_clipboard_open() -> *mut c_void;
+    fn cm_linux_clipboard_is_alive(cb: *mut c_void) -> u8;
+    fn cm_linux_clipboard_write(
+        cb: *mut c_void,
+        format: u8,
+        data: *const u8,
+        len: usize,
+    ) -> u8;
+    fn cm_linux_clipboard_take(
+        cb: *mut c_void,
+        out_format: *mut u8,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> u8;
+    fn cm_linux_clipboard_drain(cb: *mut c_void);
+    fn cm_linux_clipboard_close(cb: *mut c_void);
 }
 
 struct SendPtr(*mut c_void);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
+
+/// Process-lifetime native X11 clipboard daemon so copied content persists across
+/// KVM host switches and session reconnects without any external tool (`xclip`/`xsel`).
+struct LinuxClipboard {
+    raw: Mutex<(*mut c_void, Instant)>,
+}
+
+unsafe impl Send for LinuxClipboard {}
+unsafe impl Sync for LinuxClipboard {}
+
+impl LinuxClipboard {
+    fn new() -> Self {
+        let ptr = unsafe { cm_linux_clipboard_open() };
+        Self {
+            raw: Mutex::new((ptr, Instant::now())),
+        }
+    }
+
+    fn ensure_alive(&self) {
+        let mut guard = self.raw.lock().unwrap();
+        let alive = !guard.0.is_null() && unsafe { cm_linux_clipboard_is_alive(guard.0) != 0 };
+        if !alive {
+            if !guard.0.is_null() {
+                unsafe { cm_linux_clipboard_close(guard.0) };
+            }
+            guard.0 = unsafe { cm_linux_clipboard_open() };
+            guard.1 = Instant::now();
+        }
+    }
+
+    fn drain(&self) {
+        let guard = self.raw.lock().unwrap();
+        if !guard.0.is_null() {
+            unsafe { cm_linux_clipboard_drain(guard.0) };
+        }
+    }
+
+    fn write(&self, format: ClipboardFormat, data: &[u8]) -> bool {
+        if data.is_empty() || data.len() > CLIPBOARD_MAX_BYTES {
+            return false;
+        }
+        self.ensure_alive();
+        let guard = self.raw.lock().unwrap();
+        if guard.0.is_null() {
+            return false;
+        }
+        unsafe { cm_linux_clipboard_write(guard.0, format as u8, data.as_ptr(), data.len()) != 0 }
+    }
+
+    fn take(&self) -> Option<(ClipboardFormat, Vec<u8>)> {
+        let mut guard = self.raw.lock().unwrap();
+        if (guard.0.is_null() || unsafe { cm_linux_clipboard_is_alive(guard.0) == 0 })
+            && guard.1.elapsed() >= Duration::from_secs(2)
+        {
+            if !guard.0.is_null() {
+                unsafe { cm_linux_clipboard_close(guard.0) };
+            }
+            guard.0 = unsafe { cm_linux_clipboard_open() };
+            guard.1 = Instant::now();
+        }
+        if guard.0.is_null() {
+            return None;
+        }
+        let mut fmt_raw = 0u8;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        let ok = unsafe { cm_linux_clipboard_take(guard.0, &mut fmt_raw, &mut ptr, &mut len) };
+        if ok == 0 || ptr.is_null() || len == 0 {
+            if !ptr.is_null() {
+                unsafe { cm_linux_free(ptr.cast()) };
+            }
+            return None;
+        }
+        let data = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
+        unsafe { cm_linux_free(ptr.cast()) };
+        let format = ClipboardFormat::from_u8(fmt_raw)?;
+        Some((format, data))
+    }
+}
+
+impl Drop for LinuxClipboard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.raw.lock() {
+            if !guard.0.is_null() {
+                unsafe { cm_linux_clipboard_close(guard.0) };
+                guard.0 = std::ptr::null_mut();
+            }
+        }
+    }
+}
 
 fn linux_log(msg: &str) {
     eprintln!("{msg}");
@@ -137,10 +245,14 @@ fn codec_to_req_u8(c: CodecChoice) -> u8 {
 
 pub fn run() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--rescue-daemon") {
+        return crate::linux_rescue::run_rescue_daemon(&args);
+    }
     if args.iter().any(|a| a == "--probe-hw") {
         unsafe { cm_linux_probe_hw() };
         return Ok(());
     }
+    crate::linux_rescue::wait_for_pid_exit_if_requested(&args);
 
     let cfg_path = arg_value(&args, "--config").map(PathBuf::from);
     let mut cfg = AppConfig::load(cfg_path.as_deref());
@@ -161,7 +273,8 @@ pub fn run() -> io::Result<()> {
     if let Some(m) = arg_value(&args, "--monitor").and_then(|s| s.parse::<u8>().ok()) {
         cfg.monitor_index = m;
     }
-    if let Some(bind) = arg_value(&args, "--bind").and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+    let cli_bind = arg_value(&args, "--bind").and_then(|s| s.parse::<Ipv4Addr>().ok());
+    if let Some(bind) = cli_bind {
         cfg.bind_ip = bind;
     }
     if force_no_audio {
@@ -170,8 +283,9 @@ pub fn run() -> io::Result<()> {
     if let Some(ac) = arg_value(&args, "--audio-codec") {
         cfg.audio_codec = AudioCodecChoice::parse(&ac);
     }
-    if let Some(psk) = arg_value(&args, "--psk") {
-        cfg.auth_psk = psk;
+    let cli_psk = arg_value(&args, "--psk");
+    if let Some(ref psk) = cli_psk {
+        cfg.auth_psk = psk.clone();
     }
 
     let bind_ip = if loopback {
@@ -191,14 +305,24 @@ pub fn run() -> io::Result<()> {
     ctrl_sock.set_read_timeout(Some(Duration::from_millis(8)))?;
 
     linux_log(&format!(
-        "Computer Mirror v2.0 Ubuntu/Linux Host listening on {bind_ip} (video UDP {}, ctrl UDP {}, file TCP {}, loopback={loopback}, psk={}, audio={} [{}])",
+        "Computer Mirror v2.0 Ubuntu/Linux Host listening on {bind_ip} (video UDP {}, ctrl UDP {}, file TCP {}, rescue UDP {}, loopback={loopback}, psk={}, audio={} [{}])",
         cfg.video_port,
         cfg.control_port,
         cfg.file_port,
+        cfg.rescue_port,
         if cfg.auth_psk.is_empty() { "off" } else { "hmac-sha256" },
         cfg.audio_enabled,
         cfg.audio_codec.as_str()
     ));
+
+    let _rescue_fallback = crate::linux_rescue::spawn_linux_host_rescue_fallback(
+        &cfg,
+        cfg_path.as_deref(),
+        cli_bind,
+        cli_psk,
+        loopback,
+    );
+    crate::linux_rescue::pulse_worker_heartbeat();
 
     let file_stop = Arc::new(AtomicBool::new(false));
     let file_server = match spawn_file_server(
@@ -219,11 +343,18 @@ pub fn run() -> io::Result<()> {
         }
     };
 
+    let clipboard = if !loopback && !pattern {
+        Some(Arc::new(LinuxClipboard::new()))
+    } else {
+        None
+    };
+
     let replay_guard = Mutex::new(ReplayGuard::new());
     let mut last_auth_reject = Instant::now() - Duration::from_secs(10);
     let mut buf = [0u8; 2048];
 
     loop {
+        crate::linux_rescue::pulse_worker_heartbeat();
         let (n, peer) = match ctrl_sock.recv_from(&mut buf) {
             Ok(x) => x,
             Err(e)
@@ -298,6 +429,7 @@ pub fn run() -> io::Result<()> {
                     force_no_audio,
                     &replay_guard,
                     file_server.as_ref(),
+                    clipboard.as_ref(),
                 ) {
                     linux_log(&format!("[linux-host] Session ended: {e}"));
                 }
@@ -320,6 +452,7 @@ fn run_session(
     force_no_audio: bool,
     replay_guard: &Mutex<ReplayGuard>,
     file_server: Option<&FileServerControl>,
+    clipboard: Option<&Arc<LinuxClipboard>>,
 ) -> io::Result<()> {
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| io::Error::other("CSPRNG failed"))?;
@@ -465,6 +598,11 @@ fn run_session(
         wire_codec
     ));
 
+    if let Some(cb) = clipboard {
+        cb.ensure_alive();
+        cb.drain();
+    }
+
     let alive = Arc::new(AtomicBool::new(true));
     let force_idr = Arc::new(AtomicBool::new(true));
     let audio_enabled = Arc::new(AtomicBool::new(
@@ -557,6 +695,7 @@ fn run_session(
         let ctrl_br = target_bitrate.clone();
         let ctrl_mon = requested_monitor.clone();
         let ctrl_disp = disp.clone();
+        let ctrl_clip = clipboard.cloned();
         let ack_copy = ack_bytes.clone();
 
         let _ctrl_handle = scope.spawn(move || {
@@ -564,6 +703,9 @@ fn run_session(
             let mut last_seen = Instant::now();
             let mut last_mouse_seq = 0u32;
             let mut last_key_seq = 0u32;
+            let mut clip_tx_id = 1000u32;
+            let clip_tx_gen = Arc::new(AtomicU32::new(0));
+            let mut incoming_clip = ClipboardReassembler::new();
             let mut last_auth_reject = Instant::now() - Duration::from_secs(10);
             let mut buf = [0u8; 2048];
             let start_epoch = Instant::now();
@@ -573,6 +715,45 @@ fn run_session(
                     linux_log("[linux-host] Session timed out (6s without control activity)");
                     ctrl_alive.store(false, Ordering::Release);
                     break;
+                }
+
+                // Push local Linux X11 clipboard changes immediately (event-driven XFixes).
+                if let Some(ref cb) = ctrl_clip {
+                    if let Some((fmt, data)) = cb.take() {
+                        clip_tx_id = clip_tx_id.wrapping_add(1);
+                        let my_gen = clip_tx_gen
+                            .fetch_add(1, Ordering::AcqRel)
+                            .wrapping_add(1);
+                        // Send single ClipboardMeta for full compatibility with existing viewers.
+                        let pkts =
+                            encode_clipboard_packets(&nonce, clip_tx_id, fmt, &data, false);
+                        if !pkts.is_empty() {
+                            if pkts.len() <= 65 {
+                                for (idx, pkt) in pkts.iter().enumerate() {
+                                    let _ = ctrl_sock.send_to(pkt, peer_ctrl);
+                                    if idx > 0 && (idx - 1) % 16 == 15 {
+                                        std::thread::sleep(Duration::from_millis(1));
+                                    }
+                                }
+                            } else if let Ok(tx_sock) = ctrl_sock.try_clone() {
+                                let tx_gen = clip_tx_gen.clone();
+                                let tx_alive = ctrl_alive.clone();
+                                std::thread::spawn(move || {
+                                    for (idx, pkt) in pkts.iter().enumerate() {
+                                        if !tx_alive.load(Ordering::Acquire)
+                                            || tx_gen.load(Ordering::Acquire) != my_gen
+                                        {
+                                            break;
+                                        }
+                                        let _ = tx_sock.send_to(pkt, peer_ctrl);
+                                        if idx > 0 && (idx - 1) % 16 == 15 {
+                                            std::thread::sleep(Duration::from_millis(1));
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
                 }
                 let (n, sender) = match ctrl_sock.recv_from(&mut buf) {
                     Ok(x) => x,
@@ -755,6 +936,22 @@ fn run_session(
                             ctrl_audio.store(audio, Ordering::Release);
                         }
                     }
+                    CtrlOp::ClipboardMeta => {
+                        if incoming_clip.on_meta(body, &nonce) {
+                            last_seen = Instant::now();
+                        }
+                    }
+                    CtrlOp::ClipboardChunk => {
+                        let (valid_nonce, completed) = incoming_clip.on_chunk(body, &nonce);
+                        if valid_nonce {
+                            last_seen = Instant::now();
+                            if let Some((fmt, full)) = completed {
+                                if let Some(ref cb) = ctrl_clip {
+                                    cb.write(fmt, &full);
+                                }
+                            }
+                        }
+                    }
                     CtrlOp::Disconnect => {
                         if body.len() >= 16 && body[0..16] == nonce {
                             linux_log("[linux-host] Viewer disconnected gracefully");
@@ -775,6 +972,7 @@ fn run_session(
         let mut bgra_buf: Vec<u8> = Vec::new();
 
         while alive.load(Ordering::Acquire) {
+            crate::linux_rescue::pulse_worker_heartbeat();
             let t_start = Instant::now();
 
             let want_mon = requested_monitor.load(Ordering::Relaxed);
@@ -895,4 +1093,173 @@ fn run_session(
         unsafe { cm_linux_encoder_destroy(enc_ptr) };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" {
+        fn cm_linux_dib_to_bmp(dib: *const u8, dib_len: usize, out_len: *mut usize) -> *mut u8;
+        fn cm_linux_bmp_to_dib(bmp: *const u8, bmp_len: usize, out_len: *mut usize) -> *mut u8;
+        fn cm_linux_dib_to_png(dib: *const u8, dib_len: usize, out_len: *mut usize) -> *mut u8;
+        fn cm_linux_png_to_dib(png: *const u8, png_len: usize, out_len: *mut usize) -> *mut u8;
+    }
+
+    fn make_sample_dib_2x2() -> Vec<u8> {
+        let w: i32 = 2;
+        let h: i32 = 2; // bottom-up DIB
+        let mut dib = vec![0u8; 40 + (w as usize) * (h as usize) * 4];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&w.to_le_bytes());
+        dib[8..12].copy_from_slice(&h.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[20..24].copy_from_slice(&16u32.to_le_bytes());
+        // Bottom row (y=1 in top-down): (B,G,R,A) = Red (0,0,255,0) and Green (0,255,0,0)
+        // Top row (y=0 in top-down): Blue (255,0,0,0) and White (255,255,255,0)
+        let px: [u8; 16] = [
+            0, 0, 255, 0, 0, 255, 0, 0, // bottom row
+            255, 0, 0, 0, 255, 255, 255, 0, // top row
+        ];
+        dib[40..].copy_from_slice(&px);
+        dib
+    }
+
+    #[test]
+    fn dib_bmp_roundtrip_preserves_bytes() {
+        let dib = make_sample_dib_2x2();
+        let mut bmp_len = 0usize;
+        let bmp_ptr = unsafe { cm_linux_dib_to_bmp(dib.as_ptr(), dib.len(), &mut bmp_len) };
+        assert!(!bmp_ptr.is_null());
+        let bmp = unsafe { std::slice::from_raw_parts(bmp_ptr, bmp_len).to_vec() };
+        unsafe { cm_linux_free(bmp_ptr.cast()) };
+        assert_eq!(&bmp[0..2], b"BM");
+        assert_eq!(bmp.len(), dib.len() + 14);
+
+        let mut back_len = 0usize;
+        let back_ptr = unsafe { cm_linux_bmp_to_dib(bmp.as_ptr(), bmp.len(), &mut back_len) };
+        assert!(!back_ptr.is_null());
+        let back = unsafe { std::slice::from_raw_parts(back_ptr, back_len).to_vec() };
+        unsafe { cm_linux_free(back_ptr.cast()) };
+        assert_eq!(back, dib);
+    }
+
+    #[test]
+    fn dib_png_dib_roundtrip_preserves_rgb_pixels() {
+        let dib = make_sample_dib_2x2();
+        let mut png_len = 0usize;
+        let png_ptr = unsafe { cm_linux_dib_to_png(dib.as_ptr(), dib.len(), &mut png_len) };
+        assert!(!png_ptr.is_null());
+        let png = unsafe { std::slice::from_raw_parts(png_ptr, png_len).to_vec() };
+        unsafe { cm_linux_free(png_ptr.cast()) };
+        assert!(png.len() > 8);
+        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+
+        let mut back_len = 0usize;
+        let back_ptr = unsafe { cm_linux_png_to_dib(png.as_ptr(), png.len(), &mut back_len) };
+        assert!(!back_ptr.is_null());
+        let back = unsafe { std::slice::from_raw_parts(back_ptr, back_len).to_vec() };
+        unsafe { cm_linux_free(back_ptr.cast()) };
+        assert_eq!(back.len(), dib.len());
+        // Compare RGB channels of all 4 pixels (alpha becomes 255 from opaque RGB24 PNG).
+        for p in 0..4 {
+            let off = 40 + p * 4;
+            assert_eq!(&back[off..off + 3], &dib[off..off + 3], "pixel {p} RGB mismatch");
+        }
+    }
+
+    #[test]
+    fn dib_edge_cases_bitfields_topdown_odd24bpp_and_malformed() {
+        // 1) Top-down 3x2 24-bpp DIB (row stride = 12 bytes with 3-byte padding per row)
+        let mut dib24 = vec![0u8; 40 + 12 * 2];
+        dib24[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib24[4..8].copy_from_slice(&3i32.to_le_bytes());
+        dib24[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // top-down
+        dib24[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib24[14..16].copy_from_slice(&24u16.to_le_bytes());
+        // Row 0 (top): BGR = (10,20,30), (40,50,60), (70,80,90)
+        dib24[40..49].copy_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90]);
+        // Row 1 (bottom): BGR = (100,110,120), (130,140,150), (160,170,180)
+        dib24[52..61].copy_from_slice(&[100, 110, 120, 130, 140, 150, 160, 170, 180]);
+
+        let mut png_len = 0usize;
+        let png_ptr = unsafe { cm_linux_dib_to_png(dib24.as_ptr(), dib24.len(), &mut png_len) };
+        assert!(!png_ptr.is_null());
+        let png = unsafe { std::slice::from_raw_parts(png_ptr, png_len).to_vec() };
+        unsafe { cm_linux_free(png_ptr.cast()) };
+
+        let mut back_len = 0usize;
+        let back_ptr = unsafe { cm_linux_png_to_dib(png.as_ptr(), png.len(), &mut back_len) };
+        assert!(!back_ptr.is_null());
+        let back = unsafe { std::slice::from_raw_parts(back_ptr, back_len).to_vec() };
+        unsafe { cm_linux_free(back_ptr.cast()) };
+        // Output DIB is bottom-up 32bpp, so row 0 in back is bottom row (100,110,120)...
+        assert_eq!(&back[40..43], &[100, 110, 120]);
+        assert_eq!(&back[40 + 12..40 + 15], &[10, 20, 30]);
+
+        // 2) BI_BITFIELDS 32-bpp RGBA (R=0x000000FF, G=0x0000FF00, B=0x00FF0000) — swapped vs BGRA
+        let mut dib_bf = vec![0u8; 40 + 12 + 4];
+        dib_bf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib_bf[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib_bf[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib_bf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib_bf[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_bf[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dib_bf[40..44].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // R
+        dib_bf[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+        dib_bf[48..52].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // B
+        // Single pixel: R=0xAA, G=0xBB, B=0xCC, A=0xFF in RGBA layout
+        dib_bf[52..56].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF]);
+
+        let mut bf_png_len = 0usize;
+        let bf_png_ptr =
+            unsafe { cm_linux_dib_to_png(dib_bf.as_ptr(), dib_bf.len(), &mut bf_png_len) };
+        assert!(!bf_png_ptr.is_null());
+        let bf_png = unsafe { std::slice::from_raw_parts(bf_png_ptr, bf_png_len).to_vec() };
+        unsafe { cm_linux_free(bf_png_ptr.cast()) };
+        let mut bf_back_len = 0usize;
+        let bf_back_ptr =
+            unsafe { cm_linux_png_to_dib(bf_png.as_ptr(), bf_png.len(), &mut bf_back_len) };
+        assert!(!bf_back_ptr.is_null());
+        let bf_back = unsafe { std::slice::from_raw_parts(bf_back_ptr, bf_back_len).to_vec() };
+        unsafe { cm_linux_free(bf_back_ptr.cast()) };
+        // Canonical BGRA DIB must have B=0xCC, G=0xBB, R=0xAA
+        assert_eq!(&bf_back[40..43], &[0xCC, 0xBB, 0xAA]);
+
+        // 3) Malformed inputs: i32::MIN height, truncated header/pixels must return NULL safely
+        let mut bad_h = make_sample_dib_2x2();
+        bad_h[8..12].copy_from_slice(&i32::MIN.to_le_bytes());
+        let mut dummy = 0usize;
+        assert!(unsafe { cm_linux_dib_to_png(bad_h.as_ptr(), bad_h.len(), &mut dummy) }.is_null());
+        assert!(unsafe { cm_linux_dib_to_bmp(bad_h.as_ptr(), 12, &mut dummy) }.is_null());
+        assert!(unsafe { cm_linux_bmp_to_dib(b"BMshort".as_ptr(), 7, &mut dummy) }.is_null());
+
+        // 4) Large 1920x1080 screenshot PNG (>4 MiB at 32bpp) auto-scales to 24bpp <= 4 MiB DIB
+        let w = 1920i32;
+        let h = 1080i32;
+        // Build a valid 1920x1080 PNG by encoding a 1920x1080 24bpp DIB? (24bpp 1080p is 6.2 MiB > 4 MiB).
+        // Instead verify 1280x960 (3.68 MiB at 24bpp, 4.91 MiB at 32bpp) triggers 24-bpp fallback!
+        let _ = (w, h);
+        let mut dib_big = vec![0u8; 40 + 1280 * 960 * 3];
+        dib_big[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib_big[4..8].copy_from_slice(&1280i32.to_le_bytes());
+        dib_big[8..12].copy_from_slice(&960i32.to_le_bytes());
+        dib_big[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib_big[14..16].copy_from_slice(&24u16.to_le_bytes());
+        let mut big_png_len = 0usize;
+        let big_png_ptr =
+            unsafe { cm_linux_dib_to_png(dib_big.as_ptr(), dib_big.len(), &mut big_png_len) };
+        assert!(!big_png_ptr.is_null());
+        let big_png = unsafe { std::slice::from_raw_parts(big_png_ptr, big_png_len).to_vec() };
+        unsafe { cm_linux_free(big_png_ptr.cast()) };
+        let mut big_back_len = 0usize;
+        let big_back_ptr =
+            unsafe { cm_linux_png_to_dib(big_png.as_ptr(), big_png.len(), &mut big_back_len) };
+        assert!(!big_back_ptr.is_null(), "1280x960 PNG must fit via 24-bpp fallback");
+        let big_back = unsafe { std::slice::from_raw_parts(big_back_ptr, big_back_len).to_vec() };
+        unsafe { cm_linux_free(big_back_ptr.cast()) };
+        assert!(big_back.len() <= CLIPBOARD_MAX_BYTES);
+        assert_eq!(u16::from_le_bytes([big_back[14], big_back[15]]), 24);
+    }
 }

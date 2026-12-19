@@ -8,11 +8,17 @@
     Optional explicit path to ComputerMirrorHost.exe.
 .PARAMETER FirewallProfile
     Windows Firewall profile(s) to open (default: 'Private,Domain' — excludes Public Wi-Fi).
+.PARAMETER AllowRemoteReboot
+    Opt-in switch to enable `allow_remote_reboot = true` in C:\ProgramData\ComputerMirror\computer-mirror.toml.
+.PARAMETER AllowedPeers
+    Optional comma-separated trusted IPv4 list (e.g. "100.64.0.10,100.64.0.20") to write into `allowed_peers` if currently empty.
 #>
 param(
     [string]$SourceExe = "",
     [ValidateSet('Private', 'Domain', 'Private,Domain', 'Any')]
-    [string]$FirewallProfile = "Private,Domain"
+    [string]$FirewallProfile = "Private,Domain",
+    [switch]$AllowRemoteReboot,
+    [string]$AllowedPeers = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,6 +81,41 @@ $dstToml = Join-Path $InstallDir 'computer-mirror.toml'
 if ((Test-Path $srcToml) -and ($srcToml -ne $dstToml) -and -not (Test-Path $dstToml)) {
     Copy-Item -Path $srcToml -Destination $dstToml -Force
 }
+if ($AllowRemoteReboot) {
+    if (-not (Test-Path $dstToml)) {
+        $exampleToml = Join-Path $repoRoot 'packaging\computer-mirror.example.toml'
+        if (Test-Path $exampleToml) {
+            Copy-Item -Path $exampleToml -Destination $dstToml -Force
+        } else {
+            Set-Content -Path $dstToml -Value "[host]`r`nallow_remote_rescue = true`r`nallow_remote_reboot = true`r`n" -Encoding UTF8
+        }
+    }
+    $rawToml = Get-Content $dstToml -Raw -ErrorAction SilentlyContinue
+    if ($rawToml -match '(?m)^allow_remote_reboot\s*=') {
+        $rawToml = [regex]::Replace($rawToml, '(?m)^allow_remote_reboot\s*=\s*\S+', 'allow_remote_reboot = true')
+    } elseif ($rawToml -match '(?m)^\[host\]') {
+        $rawToml = [regex]::Replace($rawToml, '(?m)^\[host\]\s*\r?\n', "[host]`r`nallow_remote_reboot = true`r`n", 1)
+    } else {
+        $rawToml = "[host]`r`nallow_remote_reboot = true`r`n" + $rawToml
+    }
+    Set-Content -Path $dstToml -Value $rawToml -Encoding UTF8 -NoNewline
+    Write-Host "  Enabled allow_remote_reboot = true in $dstToml"
+}
+if ($AllowedPeers -and (Test-Path $dstToml)) {
+    $rawToml = Get-Content $dstToml -Raw -ErrorAction SilentlyContinue
+    if ($rawToml -notmatch '(?m)^allowed_peers\s*=\s*\[\s*"[^"]+"') {
+        $peerList = ($AllowedPeers -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' } | ForEach-Object { "`"$_`"" }) -join ', '
+        if ($peerList) {
+            if ($rawToml -match '(?m)^allowed_peers\s*=\s*\[[^\]]*\]') {
+                $rawToml = [regex]::Replace($rawToml, '(?m)^allowed_peers\s*=\s*\[[^\]]*\]', "allowed_peers = [$peerList]", 1)
+            } elseif ($rawToml -match '(?m)^\[host\]') {
+                $rawToml = [regex]::Replace($rawToml, '(?m)^\[host\]\s*\r?\n', "[host]`r`nallowed_peers = [$peerList]`r`n", 1)
+            }
+            Set-Content -Path $dstToml -Value $rawToml -Encoding UTF8 -NoNewline
+            Write-Host "  Set trusted allowed_peers = [$peerList] in $dstToml"
+        }
+    }
+}
 
 # Restrict directory ACL so non-admin users cannot alter binaries or inject DLLs.
 & icacls.exe $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
@@ -110,20 +151,20 @@ if ($null -eq $curSas) {
     Write-Host "  Kept existing SoftwareSASGeneration = $curSas"
 }
 
-Write-Host "[4/6] Configuring Windows Firewall rules (UDP 48760/48761 + TCP 48762, Profile=$FirewallProfile)..."
+Write-Host "[4/6] Configuring Windows Firewall rules (UDP 48760/48761/48763 + TCP 48762, Profile=$FirewallProfile)..."
 $fwProfiles = $FirewallProfile -split ','
 $fwName = 'Computer Mirror v2 Host UDP'
 if (Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue) {
     Remove-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue
 }
-New-NetFirewallRule -DisplayName $fwName -Direction Inbound -Protocol UDP -LocalPort 48760,48761 -Program $InstalledExe -Action Allow -Profile $fwProfiles | Out-Null
+New-NetFirewallRule -DisplayName $fwName -Direction Inbound -Protocol UDP -LocalPort 48760,48761,48763 -Program $InstalledExe -Action Allow -Profile $fwProfiles | Out-Null
 
 $fwTcpName = 'Computer Mirror v2 Host TCP File'
 if (Get-NetFirewallRule -DisplayName $fwTcpName -ErrorAction SilentlyContinue) {
     Remove-NetFirewallRule -DisplayName $fwTcpName -ErrorAction SilentlyContinue
 }
 New-NetFirewallRule -DisplayName $fwTcpName -Direction Inbound -Protocol TCP -LocalPort 48762 -Program $InstalledExe -Action Allow -Profile $fwProfiles | Out-Null
-Write-Host "  Registered inbound firewall rules (UDP 48760/48761, TCP 48762 -> $InstalledExe, Profile=$FirewallProfile)"
+Write-Host "  Registered inbound firewall rules (UDP 48760/48761/48763, TCP 48762 -> $InstalledExe, Profile=$FirewallProfile)"
 
 Write-Host "[5/6] Registering and starting Windows SYSTEM service..."
 $binPath = "`"$InstalledExe`" --service"
@@ -153,7 +194,7 @@ Write-Host "[6/6] Verifying service and worker status..."
 Get-Service -Name $ServiceName | Select-Object Name, Status, StartType | Format-Table -AutoSize
 Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" | Select-Object Name, State, StartMode, StartName, PathName | Format-List
 Get-Process -Name 'ComputerMirrorHost' -ErrorAction SilentlyContinue | Select-Object ProcessName, Id, SessionId, StartTime | Format-Table -AutoSize
-Get-NetUDPEndpoint -LocalPort 48760,48761 -ErrorAction SilentlyContinue | Select-Object LocalAddress, LocalPort, OwningProcess | Format-Table -AutoSize
+Get-NetUDPEndpoint -LocalPort 48760,48761,48763 -ErrorAction SilentlyContinue | Select-Object LocalAddress, LocalPort, OwningProcess | Format-Table -AutoSize
 Get-NetTCPConnection -LocalPort 48762 -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress, LocalPort, State, OwningProcess | Format-Table -AutoSize
 
 $logFile = Join-Path $InstallDir 'host.log'

@@ -32,9 +32,12 @@ rm -rf "$out_dir"
 mkdir -p "$out_dir"
 cp target/release/mirror-host "$out_dir/ComputerMirrorHost"
 cp target/release/mirror-viewer "$out_dir/ComputerMirror"
+cp packaging/install-ubuntu-rescue.sh "$out_dir/"
+cp packaging/uninstall-ubuntu-rescue.sh "$out_dir/"
 cp packaging/computer-mirror.example.toml "$out_dir/"
 cp packaging/QUICKSTART.txt "$out_dir/"
 cp LICENSE-MIT LICENSE-APACHE "$out_dir/"
-chmod +x "$out_dir/ComputerMirrorHost" "$out_dir/ComputerMirror"
+chmod +x "$out_dir/ComputerMirrorHost" "$out_dir/ComputerMirror" \
+    "$out_dir/install-ubuntu-rescue.sh" "$out_dir/uninstall-ubuntu-rescue.sh"
 
 echo "Built Ubuntu/Linux package ($arch_label): $out_dir"

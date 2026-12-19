@@ -29,7 +29,7 @@ if (-not $Version) {
     if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
         $Version = "v$($Matches[1])"
     } else {
-        $Version = 'v2.1.5'
+        $Version = 'v2.2.0'
     }
 }
 
@@ -57,7 +57,7 @@ if ($Component -eq 'all' -or $Component -eq 'host') {
     $cargoArgs += @('--bin', 'mirror-host')
 }
 if ($Component -eq 'all' -or $Component -eq 'viewer') {
-    $cargoArgs += @('--bin', 'mirror-viewer')
+    $cargoArgs += @('--bin', 'mirror-viewer', '--bin', 'mirror-ai')
 }
 
 Write-Host "Building Computer Mirror $Version ($archLabel, component=$Component)..."
@@ -77,6 +77,7 @@ if ($Component -eq 'all' -or $Component -eq 'host') {
 }
 if ($Component -eq 'all' -or $Component -eq 'viewer') {
     Copy-Item (Join-Path $binDir 'mirror-viewer.exe') (Join-Path $dest 'ComputerMirror.exe') -Force
+    Copy-Item (Join-Path $binDir 'mirror-ai.exe') (Join-Path $dest 'ComputerMirrorAI.exe') -Force
 }
 
 # Copy committed sample config directly (cross-compile safe — never executes target binary).

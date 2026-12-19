@@ -91,6 +91,7 @@ fn main() {
                 "CoreMedia",
                 "CoreVideo",
                 "CoreGraphics",
+                "CoreImage",
                 "CoreFoundation",
                 "Foundation",
                 "AppKit",

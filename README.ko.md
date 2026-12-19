@@ -1,14 +1,25 @@
-# Computer Mirror v2.0
+# Computer Mirror v2.4
 
 [English](README.md) | **한국어**
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](#라이선스)
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
-[![Platforms](https://img.shields.io/badge/platforms-Win%20x64%20%7C%20Win%20ARM64%20%7C%20macOS%20%7C%20Ubuntu-informational.svg)](#4x4-전-플랫폼-호환-매트릭스)
+[![Platforms](https://img.shields.io/badge/platforms-Win%20x64%20%7C%20Win%20ARM64%20%7C%20macOS%20%7C%20Ubuntu%20%7C%20iOS-informational.svg)](#4x4-전-플랫폼-호환-매트릭스)
 
-**순수 Rust 기반 초저지연 네이티브 원격 데스크톱 — Windows x64, Windows ARM64, macOS(Apple Silicon & Intel), Ubuntu Linux(x64 & ARM64, Wayland & X11) 간 4×4 전 조합(16가지 경우의 수) 완벽 호환!**
+**순수 Rust 기반 초저지연 네이티브 원격 데스크톱 & 제로클라우드 로컬 AI Computer-Use — Windows x64/ARM64, macOS, Ubuntu Linux(Wayland/X11) 4×4 전 조합 호환 + iOS·데스크탑 로컬 음성 원격 제어!**
 
 `ffmpeg`/`mpv` 외부 프로세스 실행이나 가상 오디오/디스플레이 드라이버 없이 각 OS의 네이티브 GPU·미디어 파이프라인(**Windows DXGI+D3D11+Media Foundation**, **macOS ScreenCaptureKit+VideoToolbox+AudioToolbox+IOSurface**, **Ubuntu X11/Wayland Portal+PipeWire+인프로세스 `libavcodec` NVENC/VA-API+PulseAudio+SDL2**)을 직접 구동합니다.
+
+---
+
+## v2.4 신규 기능 — 제로클라우드 로컬 AI Computer-Use (`mirror-ai` · `mirror-mobile` · iOS/macOS)
+
+- **상주 UIA 고속 경로 + 온디맨드 비전 하이브리드:** 영속 UTF-8 Windows UIA 워커(`UiaWorker`)와 네이티브 OS 도구(`search_files`, `open_path`, `open_app`, `clipboard`)를 우선 실행하고, 화면 해석이 필요할 때만 실시간 프레임 비전을 호출합니다.
+- **전송 버튼 없는 로컬 연속 음성 제어:** 로컬 WebSocket ASR(`Qwen3-ASR` 등) 연동 + `GainNode(0)` 무에코 격리 VAD 파이프라인으로 60fps 실시간 화면을 보며 말로 바로 PC를 조작합니다.
+- **로컬 3-프로필 LLM 라우팅:** `smart` / `fast` / `accurate` 로컬 OpenAI 호환 서버를 CLI 옵션 또는 환경 변수(`CM_LLM_SMART_URL`, `CM_LLM_FAST_URL`, `CM_LLM_ACCURATE_URL`, `CM_LLM_API_KEY_FILE`, `CM_GATEWAY_URL`, `CM_ASR_ENDPOINT`)로 자유롭게 연결합니다.
+- **유령 우클릭 없는 상태 추적형 `STOP` 킬스위치:** AI가 실제로 누르고 있던 마우스 버튼 비트마스크와 키만 선별 해제해 `STOP` 시 `WM_CONTEXTMENU` 팝업이 뜨지 않습니다.
+- **사설 VPN 소유자 기반 무PIN 자동 인증:** 사설 VPN HTTPS 리버스 프록시가 주입한 인증 사용자 헤더와 로컬 소유자 계정을 대조해 PIN 없이 바로 연결하며, 비인가 직접 접속은 HTTP 401(Fail-Closed)로 차단합니다.
+- **네이티브 모바일·데스크탑 앱 포함:** `mirror-ai`(Windows/macOS), `mobile/macos/ComputerMirrorAI`(SwiftUI macOS), `mobile/ios/ComputerMirrorMobile`(SwiftUI + Metal + Rust C-ABI `cm-ios-core` iOS).
 
 ---
 

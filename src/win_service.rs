@@ -13,12 +13,21 @@
 //! - Normal (non-service) user mode continues to work unchanged, and `sync_thread_to_input_desktop()`
 //!   safely becomes a quiet no-op whenever the caller lacks permission to open `Winlogon`.
 
+use crate::auth::unix_timestamp_secs;
+use crate::config::AppConfig;
+use crate::rescue::{
+    run_rescue_server_blocking, spawn_rescue_server, RescueBackend, RescueConfigOverrides,
+    RescueOsKind, RescueServerHandle, WorkerHealthSnapshot,
+};
 use crate::win_host_ui::host_log;
 use std::ffi::c_void;
 use std::io;
-use std::path::PathBuf;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, FreeLibrary, GetLastError, ERROR_CALL_NOT_IMPLEMENTED, ERROR_NO_TOKEN,
@@ -61,9 +70,19 @@ use windows_sys::Win32::System::Threading::{
 
 pub const SERVICE_NAME: &str = "ComputerMirrorService";
 const WORKER_STOP_EVENT_NAME: &str = "Global\\ComputerMirrorV2WorkerStop";
+const WORKER_HEARTBEAT_EVENT_NAME: &str = "Global\\ComputerMirrorV2WorkerHeartbeat";
 const DESKTOP_ACCESS_FALLBACK: u32 = 0x0001 | 0x0002 | 0x0040 | 0x0080 | 0x0100; // READ|CREATE|WRITE|ENUM|SWITCH
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const EVENT_SYNCHRONIZE: u32 = 0x0010_0000;
+const EVENT_MODIFY_STATE: u32 = 0x0002;
+const WORKER_STARTUP_GRACE: Duration = Duration::from_secs(25);
+const WORKER_HEARTBEAT_STALE: Duration = Duration::from_secs(18);
+const WORKER_WATCHDOG_HANG: Duration = Duration::from_secs(35);
+const WORKER_WATCHDOG_COOLDOWN: Duration = Duration::from_secs(90);
+
+const SHTDN_REASON_MAJOR_APPLICATION: u32 = 0x0004_0000;
+const SHTDN_REASON_MINOR_MAINTENANCE: u32 = 0x0000_0001;
+const SHTDN_REASON_FLAG_PLANNED: u32 = 0x8000_0000;
 
 static SERVICE_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -74,6 +93,18 @@ static SERVICE_CHECKPOINT: AtomicU32 = AtomicU32::new(1);
 #[link(name = "user32")]
 extern "system" {
     fn LockWorkStation() -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn InitiateSystemShutdownExW(
+        lp_machine_name: *const u16,
+        lp_message: *const u16,
+        dw_timeout: u32,
+        b_force_apps_closed: i32,
+        b_reboot_after_shutdown: i32,
+        dw_reason: u32,
+    ) -> i32;
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -88,13 +119,14 @@ pub fn set_service_mode(active: bool) {
     }
 }
 
-/// Explicitly enables `LocalSystem` token privileges needed for session spawning and
-/// `WTSQueryUserToken` / `CreateProcessAsUserW` fallback locking.
+/// Explicitly enables `LocalSystem` token privileges needed for session spawning,
+/// `WTSQueryUserToken` / `CreateProcessAsUserW` fallback locking, and remote OS reboot.
 pub fn enable_service_privileges() {
-    const PRIVS: [&str; 3] = [
+    const PRIVS: [&str; 4] = [
         "SeTcbPrivilege",
         "SeAssignPrimaryTokenPrivilege",
         "SeIncreaseQuotaPrivilege",
+        "SeShutdownPrivilege",
     ];
     unsafe {
         let mut token: HANDLE = null_mut();
@@ -340,11 +372,66 @@ pub fn send_sas_if_available() -> bool {
     }
 }
 
-/// Monitors service stop requests and parent service liveness inside `--session-worker`.
+/// Enables `SeShutdownPrivilege` on the current process token (works for both SYSTEM and
+/// interactive users who hold local shutdown rights) and initiates a Windows OS reboot.
+pub fn reboot_windows_os(force: bool) -> Result<String, String> {
+    enable_service_privileges();
+    let msg = wide(if force {
+        "Computer Mirror Out-of-Band Rescue: Emergency forced reboot requested."
+    } else {
+        "Computer Mirror Out-of-Band Rescue: Remote reboot requested."
+    });
+    let reason = SHTDN_REASON_MAJOR_APPLICATION
+        | SHTDN_REASON_MINOR_MAINTENANCE
+        | SHTDN_REASON_FLAG_PLANNED;
+    let ok = unsafe {
+        InitiateSystemShutdownExW(
+            null(),
+            msg.as_ptr(),
+            0,
+            if force { 1 } else { 0 },
+            1,
+            reason,
+        )
+    };
+    if ok != 0 {
+        return Ok(format!(
+            "InitiateSystemShutdownExW dispatched (force={force})"
+        ));
+    }
+    let api_err = unsafe { GetLastError() };
+    host_log(&format!(
+        "[rescue] InitiateSystemShutdownExW(force={force}) failed (err={api_err}); falling back to shutdown.exe"
+    ));
+
+    let mut args = vec!["/r", "/t", "0"];
+    if force {
+        args.push("/f");
+    }
+    let out = Command::new(r"C:\Windows\System32\shutdown.exe")
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("shutdown.exe failed after Win32 err={api_err}: {e}"))?;
+    if out.status.success() {
+        Ok(format!("shutdown.exe /r dispatched (force={force})"))
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(format!(
+            "Windows reboot failed (Win32 err={api_err}, shutdown.exe exit={:?}: {stderr})",
+            out.status.code()
+        ))
+    }
+}
+
+/// Monitors service stop requests, parent service liveness, and publishes liveness heartbeats
+/// from inside `--session-worker` back to Session 0 `ComputerMirrorService`.
 pub struct WorkerStopMonitor {
     stop_event: HANDLE,
+    heartbeat_event: HANDLE,
     parent_proc: HANDLE,
     orphaned: bool,
+    last_pulse_secs: AtomicU64,
 }
 
 unsafe impl Send for WorkerStopMonitor {}
@@ -355,6 +442,8 @@ impl WorkerStopMonitor {
         unsafe {
             let name = wide(WORKER_STOP_EVENT_NAME);
             let stop_event = OpenEventW(EVENT_SYNCHRONIZE, 0, name.as_ptr());
+            let hb_name = wide(WORKER_HEARTBEAT_EVENT_NAME);
+            let heartbeat_event = OpenEventW(EVENT_MODIFY_STATE, 0, hb_name.as_ptr());
             let parent_proc = parent_pid
                 .map(|pid| OpenProcess(PROCESS_SYNCHRONIZE, 0, pid))
                 .unwrap_or(null_mut());
@@ -364,11 +453,32 @@ impl WorkerStopMonitor {
             if orphaned {
                 host_log("[service] Worker could not attach to parent service/stop event; marking orphaned");
             }
-            Self {
+            let mon = Self {
                 stop_event,
+                heartbeat_event,
                 parent_proc,
                 orphaned,
-            }
+                last_pulse_secs: AtomicU64::new(0),
+            };
+            mon.pulse_heartbeat();
+            mon
+        }
+    }
+
+    /// Signals the Session 0 watchdog that the worker event/capture loop is making progress
+    /// (rate-limited to at most once per second for negligible overhead).
+    pub fn pulse_heartbeat(&self) {
+        if self.heartbeat_event.is_null() {
+            return;
+        }
+        let now = unix_timestamp_secs();
+        let prev = self.last_pulse_secs.load(Ordering::Relaxed);
+        if now == prev && prev != 0 {
+            return;
+        }
+        self.last_pulse_secs.store(now, Ordering::Relaxed);
+        unsafe {
+            let _ = SetEvent(self.heartbeat_event);
         }
     }
 
@@ -396,6 +506,9 @@ impl Drop for WorkerStopMonitor {
         unsafe {
             if !self.stop_event.is_null() {
                 let _ = CloseHandle(self.stop_event);
+            }
+            if !self.heartbeat_event.is_null() {
+                let _ = CloseHandle(self.heartbeat_event);
             }
             if !self.parent_proc.is_null() {
                 let _ = CloseHandle(self.parent_proc);
@@ -479,10 +592,215 @@ unsafe fn create_worker_job_object() -> HANDLE {
     job
 }
 
+fn strip_wait_pid_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--wait-pid" {
+            i += 2;
+            continue;
+        }
+        if args[i].starts_with("--wait-pid=") {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Waits up to 6s for a previous host PID to exit when `--wait-pid <pid>` is passed
+/// (eliminates SingleInstanceGuard and UDP port bind races during user-mode fallback restarts).
+pub fn wait_for_pid_exit_if_requested(args: &[String]) {
+    let Some(pid) = service_arg_value(args, "--wait-pid").and_then(|s| s.parse::<u32>().ok())
+    else {
+        return;
+    };
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !h.is_null() {
+            let _ = WaitForSingleObject(h, 6000);
+            let _ = CloseHandle(h);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(120));
+}
+
+struct WinServiceRescueState {
+    worker_alive: AtomicBool,
+    worker_healthy: AtomicBool,
+    restart_requested: AtomicBool,
+}
+
+struct WinServiceRescueBackend {
+    state: Arc<WinServiceRescueState>,
+    is_supervisor: bool,
+    privileged: bool,
+}
+
+impl RescueBackend for WinServiceRescueBackend {
+    fn os_kind(&self) -> RescueOsKind {
+        RescueOsKind::Windows
+    }
+
+    fn health_snapshot(&self) -> WorkerHealthSnapshot {
+        WorkerHealthSnapshot {
+            worker_alive: self.state.worker_alive.load(Ordering::Acquire),
+            worker_healthy: self.state.worker_healthy.load(Ordering::Acquire),
+            privileged: self.privileged,
+            is_supervisor: self.is_supervisor,
+        }
+    }
+
+    fn can_reboot(&self) -> bool {
+        // SYSTEM services and standard interactive Windows desktop sessions both allow
+        // local shutdown/reboot via SeShutdownPrivilege / shutdown.exe.
+        true
+    }
+
+    fn restart_host(&self, _cfg: &AppConfig) -> Result<String, String> {
+        if self.is_supervisor {
+            self.state.restart_requested.store(true, Ordering::Release);
+            Ok("Session 0 supervisor queued immediate worker restart".into())
+        } else {
+            let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+            let orig_args: Vec<String> = std::env::args().skip(1).collect();
+            let mut new_args = strip_wait_pid_args(&orig_args);
+            new_args.push("--wait-pid".into());
+            new_args.push(std::process::id().to_string());
+            Command::new(&exe)
+                .args(&new_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed to respawn ComputerMirrorHost.exe: {e}"))?;
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(120));
+                std::process::exit(0);
+            });
+            Ok("Respawned user-mode Windows host with --wait-pid handoff".into())
+        }
+    }
+
+    fn reboot_os(&self, force: bool, _cfg: &AppConfig) -> Result<String, String> {
+        reboot_windows_os(force)
+    }
+
+    fn log(&self, msg: &str) {
+        host_log(msg);
+    }
+}
+
+fn service_arg_value(args: &[String], flag: &str) -> Option<String> {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_owned());
+        }
+    }
+    None
+}
+
+fn resolve_service_config_path(args: &[String]) -> Option<PathBuf> {
+    if let Some(p) = service_arg_value(args, "--config") {
+        return Some(PathBuf::from(p));
+    }
+    let pd = program_data_dir().join("computer-mirror.toml");
+    if pd.exists() {
+        return Some(pd);
+    }
+    None
+}
+
+/// Optional in-process Rescue fallback when `ComputerMirrorHost.exe` runs in user-tray mode
+/// without the Windows `SYSTEM` service. Yields cleanly if Session 0 already owns the Rescue port.
+pub fn spawn_windows_user_rescue_fallback(
+    cfg: &AppConfig,
+    cfg_path: Option<&Path>,
+    cli_bind_ip: Option<Ipv4Addr>,
+    cli_psk: Option<String>,
+    loopback: bool,
+) -> Option<RescueServerHandle> {
+    let state = Arc::new(WinServiceRescueState {
+        worker_alive: AtomicBool::new(true),
+        worker_healthy: AtomicBool::new(true),
+        restart_requested: AtomicBool::new(false),
+    });
+    let backend = Arc::new(WinServiceRescueBackend {
+        state,
+        is_supervisor: false,
+        privileged: is_service_or_system_context(),
+    });
+    let overrides = RescueConfigOverrides {
+        config_path: cfg_path.map(PathBuf::from),
+        bind_ip: cli_bind_ip,
+        auth_psk: cli_psk,
+        loopback_only: loopback,
+        ..Default::default()
+    };
+    match spawn_rescue_server(cfg.clone(), overrides, backend, None) {
+        Ok(h) => Some(h),
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+            host_log(&format!(
+                "[rescue] UDP {} already owned by ComputerMirrorService; user fallback yielding.",
+                cfg.rescue_port
+            ));
+            None
+        }
+        Err(e) => {
+            host_log(&format!(
+                "[rescue] Warning: failed to bind user Rescue UDP {}: {e}",
+                cfg.rescue_port
+            ));
+            None
+        }
+    }
+}
+
+/// Standalone foreground Rescue daemon mode on Windows (`ComputerMirrorHost.exe --rescue-daemon`).
+pub fn run_windows_rescue_daemon(args: &[String]) -> io::Result<()> {
+    let cfg_path = resolve_service_config_path(args);
+    let cfg = AppConfig::load(cfg_path.as_deref());
+    let overrides = RescueConfigOverrides {
+        config_path: cfg_path,
+        bind_ip: service_arg_value(args, "--bind").and_then(|s| s.parse::<Ipv4Addr>().ok()),
+        rescue_port: service_arg_value(args, "--rescue-port").and_then(|s| s.parse::<u16>().ok()),
+        auth_psk: service_arg_value(args, "--psk"),
+        rescue_psk: service_arg_value(args, "--rescue-psk"),
+        allow_remote_rescue: None,
+        allow_remote_reboot: if args.iter().any(|a| a == "--allow-reboot") {
+            Some(true)
+        } else {
+            None
+        },
+        loopback_only: args.iter().any(|a| a == "--loopback-test"),
+    };
+    let state = Arc::new(WinServiceRescueState {
+        worker_alive: AtomicBool::new(false),
+        worker_healthy: AtomicBool::new(false),
+        restart_requested: AtomicBool::new(false),
+    });
+    let backend = Arc::new(WinServiceRescueBackend {
+        state,
+        is_supervisor: true,
+        privileged: is_service_or_system_context(),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    run_rescue_server_blocking(cfg, overrides, backend, stop)
+}
+
 struct SpawnedWorker {
     session_id: u32,
     pid: u32,
     process: HANDLE,
+    spawned_at: Instant,
 }
 
 impl SpawnedWorker {
@@ -614,6 +932,7 @@ fn spawn_system_worker_in_session(session_id: u32, job: HANDLE) -> io::Result<Sp
             session_id,
             pid: pi.dwProcessId,
             process: pi.hProcess,
+            spawned_at: Instant::now(),
         })
     }
 }
@@ -643,18 +962,86 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
 
     let stop_event_name = wide(WORKER_STOP_EVENT_NAME);
     let stop_event = CreateEventW(null(), 1, 0, stop_event_name.as_ptr());
+    let hb_event_name = wide(WORKER_HEARTBEAT_EVENT_NAME);
+    let heartbeat_event = CreateEventW(null(), 0, 0, hb_event_name.as_ptr());
     let worker_job = create_worker_job_object();
 
+    // Start the Session 0 Out-of-Band Rescue UDP server BEFORE spawning the console worker so
+    // remote StatusPing, RestartHost, and Reboot remain reachable even if DXGI/GPU hangs!
+    let svc_args: Vec<String> = std::env::args().collect();
+    let cfg_path = resolve_service_config_path(&svc_args);
+    let svc_cfg = AppConfig::load(cfg_path.as_deref());
+    let rescue_state = Arc::new(WinServiceRescueState {
+        worker_alive: AtomicBool::new(false),
+        worker_healthy: AtomicBool::new(false),
+        restart_requested: AtomicBool::new(false),
+    });
+    let rescue_backend = Arc::new(WinServiceRescueBackend {
+        state: rescue_state.clone(),
+        is_supervisor: true,
+        privileged: true,
+    });
+    let rescue_overrides = RescueConfigOverrides {
+        config_path: cfg_path,
+        bind_ip: service_arg_value(&svc_args, "--bind").and_then(|s| s.parse::<Ipv4Addr>().ok()),
+        rescue_port: service_arg_value(&svc_args, "--rescue-port")
+            .and_then(|s| s.parse::<u16>().ok()),
+        auth_psk: service_arg_value(&svc_args, "--psk"),
+        rescue_psk: service_arg_value(&svc_args, "--rescue-psk"),
+        ..Default::default()
+    };
+    let rescue_stop = Arc::new(AtomicBool::new(false));
+    let mut rescue_server = match spawn_rescue_server(
+        svc_cfg,
+        rescue_overrides,
+        rescue_backend,
+        Some(rescue_stop.clone()),
+    ) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            host_log(&format!(
+                "[rescue] Warning: Session 0 Rescue UDP server failed to start: {e}"
+            ));
+            None
+        }
+    };
+
     report_service_status(SERVICE_RUNNING, NO_ERROR, 0);
-    host_log("[service] ComputerMirrorService running in Session 0 (SYSTEM)");
+    host_log("[service] ComputerMirrorService running in Session 0 (SYSTEM + Out-of-Band Rescue)");
 
     let mut worker: Option<SpawnedWorker> = None;
     let mut last_spawn_attempt: Option<Instant> = None;
+    let mut last_worker_hb: Option<Instant> = None;
+    let mut last_watchdog_restart: Option<Instant> = None;
+    let mut prev_tick = Instant::now();
 
     while !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+        // Detect system sleep/hibernate resume (large jump between 250ms ticks) so the watchdog
+        // does not falsely kill a healthy worker immediately upon wake!
+        if prev_tick.elapsed() >= Duration::from_secs(5) {
+            if worker.is_some() {
+                last_worker_hb = Some(Instant::now());
+            }
+        }
+        prev_tick = Instant::now();
+
         let active_sid = WTSGetActiveConsoleSessionId();
         let valid_console_sid = active_sid != 0 && active_sid != u32::MAX;
         let session_changed = SESSION_CHANGE_SIGNALED.swap(false, Ordering::AcqRel);
+
+        if !heartbeat_event.is_null() && WaitForSingleObject(heartbeat_event, 0) == WAIT_OBJECT_0 {
+            last_worker_hb = Some(Instant::now());
+        }
+
+        let manual_restart = rescue_state.restart_requested.swap(false, Ordering::AcqRel);
+        if manual_restart {
+            host_log("[service] Remote Rescue requested immediate worker restart");
+            if let Some(old) = worker.take() {
+                old.stop_and_close(stop_event);
+            }
+            last_worker_hb = None;
+            last_spawn_attempt = None;
+        }
 
         if let Some(ref w) = worker {
             if !w.is_alive() {
@@ -664,6 +1051,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                 ));
                 let dead = worker.take().unwrap();
                 let _ = CloseHandle(dead.process);
+                last_worker_hb = None;
             } else if valid_console_sid && active_sid != w.session_id {
                 host_log(&format!(
                     "[service] Active console session changed ({} -> {}); restarting worker",
@@ -671,9 +1059,42 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                 ));
                 let old = worker.take().unwrap();
                 old.stop_and_close(stop_event);
-            } else if session_changed {
-                // Same session (lock/unlock/connect) -> worker automatically follows desktops!
+                last_worker_hb = None;
+            } else {
+                // Watchdog hang check: after startup grace, require periodic worker heartbeats.
+                let hb_elapsed = last_worker_hb
+                    .map(|t| t.elapsed())
+                    .unwrap_or_else(|| w.spawned_at.elapsed());
+                let past_grace = w.spawned_at.elapsed() >= WORKER_STARTUP_GRACE;
+                let healthy = !past_grace || hb_elapsed < WORKER_HEARTBEAT_STALE;
+                rescue_state.worker_alive.store(true, Ordering::Release);
+                rescue_state.worker_healthy.store(healthy, Ordering::Release);
+
+                if past_grace && hb_elapsed >= WORKER_WATCHDOG_HANG {
+                    let cooldown_ok = last_watchdog_restart
+                        .map(|t| t.elapsed() >= WORKER_WATCHDOG_COOLDOWN)
+                        .unwrap_or(true);
+                    if cooldown_ok {
+                        last_watchdog_restart = Some(Instant::now());
+                        host_log(&format!(
+                            "[watchdog] Worker PID {} heartbeat stalled for {}s; force-restarting worker...",
+                            w.pid,
+                            hb_elapsed.as_secs()
+                        ));
+                        let hung = worker.take().unwrap();
+                        hung.stop_and_close(stop_event);
+                        last_worker_hb = None;
+                        last_spawn_attempt = None;
+                    }
+                } else if session_changed {
+                    // Same session (lock/unlock/connect) -> worker automatically follows desktops!
+                }
             }
+        }
+
+        if worker.is_none() {
+            rescue_state.worker_alive.store(false, Ordering::Release);
+            rescue_state.worker_healthy.store(false, Ordering::Release);
         }
 
         let spawn_ready = last_spawn_attempt
@@ -684,12 +1105,18 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
             if !stop_event.is_null() {
                 let _ = ResetEvent(stop_event);
             }
+            if !heartbeat_event.is_null() {
+                let _ = ResetEvent(heartbeat_event);
+            }
             match spawn_system_worker_in_session(active_sid, worker_job) {
                 Ok(w) => {
                     host_log(&format!(
                         "[service] Spawned SYSTEM session worker PID {} in console session {}",
                         w.pid, w.session_id
                     ));
+                    last_worker_hb = Some(Instant::now());
+                    rescue_state.worker_alive.store(true, Ordering::Release);
+                    rescue_state.worker_healthy.store(true, Ordering::Release);
                     worker = Some(w);
                 }
                 Err(e) => {
@@ -703,12 +1130,19 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         std::thread::sleep(Duration::from_millis(250));
     }
 
+    rescue_stop.store(true, Ordering::Release);
+    if let Some(mut srv) = rescue_server.take() {
+        srv.stop();
+    }
     if let Some(w) = worker.take() {
         host_log(&format!("[service] Stopping worker PID {}", w.pid));
         w.stop_and_close(stop_event);
     }
     if !worker_job.is_null() {
         let _ = CloseHandle(worker_job);
+    }
+    if !heartbeat_event.is_null() {
+        let _ = CloseHandle(heartbeat_event);
     }
     if !stop_event.is_null() {
         let _ = CloseHandle(stop_event);

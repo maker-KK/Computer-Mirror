@@ -5,8 +5,13 @@
 mod launcher;
 
 use computer_mirror::config::{AppConfig, CodecChoice};
+use computer_mirror::rescue::{
+    format_status_report, rescue_port_for_video_port, send_rescue_request,
+    send_rescue_with_fallback, RescueOp, RescueStatus,
+};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     for i in 0..args.len() {
@@ -27,10 +32,10 @@ fn parse_explicit_port(args: &[String]) -> Result<Option<u16>, String> {
     let port = raw
         .trim()
         .parse::<u16>()
-        .map_err(|_| format!("Invalid port for --port: '{raw}' (expected 1024..=65533)"))?;
-    if !(1024..=65533).contains(&port) {
+        .map_err(|_| format!("Invalid port for --port: '{raw}' (expected 1024..=65532)"))?;
+    if !(1024..=65532).contains(&port) {
         return Err(format!(
-            "Port {port} out of range (expected 1024..=65533; control uses port+1, file transfer uses port+2)"
+            "Port {port} out of range (expected 1024..=65532; control uses port+1, file uses port+2, rescue uses port+3)"
         ));
     }
     Ok(Some(port))
@@ -59,6 +64,110 @@ fn write_sample_config_cli(force: bool) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+fn run_rescue_cli(args: &[String]) -> i32 {
+    let Some(raw_op) = arg_value(args, "--rescue") else {
+        return 2;
+    };
+    let Some(op) = RescueOp::parse_cli(&raw_op) else {
+        eprintln!(
+            "Unknown --rescue action '{raw_op}'. Expected one of: status, restart, reboot, force-reboot"
+        );
+        return 2;
+    };
+
+    let cfg_path = arg_value(args, "--config").map(PathBuf::from);
+    let cfg = AppConfig::load(cfg_path.as_deref());
+    let cli_psk = arg_value(args, "--psk");
+    let cli_port = match parse_explicit_port(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let explicit_rescue_port = arg_value(args, "--rescue-port")
+        .and_then(|s| s.trim().parse::<u16>().ok());
+    let explicit_host = match parse_explicit_host(args) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let cli_target = arg_value(args, "--target");
+
+    let (host_name, ip, lan_ip, video_port, psk) = if let Some(ip) = explicit_host {
+        let matched = cfg
+            .targets
+            .iter()
+            .find(|t| t.ip == ip || t.lan_ip == Some(ip));
+        let name = matched
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| ip.to_string());
+        let vp = cli_port
+            .or_else(|| matched.map(|t| t.port))
+            .unwrap_or(cfg.video_port);
+        let psk = cli_psk
+            .or_else(|| {
+                matched.map(|t| t.effective_psk(cfg.effective_rescue_psk()).to_owned())
+            })
+            .unwrap_or_else(|| cfg.effective_rescue_psk().to_owned());
+        (name, ip, None, vp, psk)
+    } else if let Some(wanted) = cli_target {
+        let Some(t) = cfg
+            .targets
+            .iter()
+            .find(|t| t.id.eq_ignore_ascii_case(&wanted) || t.name.eq_ignore_ascii_case(&wanted))
+        else {
+            eprintln!("Target '{wanted}' not found in computer-mirror.toml");
+            return 1;
+        };
+        let vp = cli_port.unwrap_or(t.port);
+        let psk = cli_psk
+            .unwrap_or_else(|| t.effective_psk(cfg.effective_rescue_psk()).to_owned());
+        (t.name.clone(), t.ip, t.lan_ip, vp, psk)
+    } else {
+        eprintln!(
+            "Usage: ComputerMirror --rescue <status|restart|reboot|force-reboot> (--target <id> | --host <ip>) [--port <video_port>] [--rescue-port <port>] [--psk <secret>]"
+        );
+        return 2;
+    };
+
+    let timeout = Duration::from_millis(2500);
+    let res = if let Some(rport) = explicit_rescue_port {
+        send_rescue_request(ip, rport, op, &psk, timeout).map(|(r, rtt)| (r, rtt, ip))
+    } else {
+        send_rescue_with_fallback(ip, lan_ip, video_port, op, &psk, timeout)
+    };
+
+    match res {
+        Ok((resp, rtt_ms, used_ip)) => {
+            if op == RescueOp::StatusPing {
+                println!("{}", format_status_report(&host_name, used_ip, rtt_ms, &resp));
+            } else {
+                let rport = explicit_rescue_port
+                    .unwrap_or_else(|| rescue_port_for_video_port(video_port));
+                println!(
+                    "[rescue] {} -> {host_name} ({used_ip}:{rport}, {rtt_ms} ms): {:?} ({}) — {}",
+                    op.label_ko(),
+                    resp.status,
+                    resp.status.label_ko(),
+                    resp.message
+                );
+            }
+            if resp.status == RescueStatus::Ok {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("[rescue] {host_name} ({ip}) {} 실패: {e}", op.label_ko());
+            1
+        }
+    }
+}
+
 #[cfg(windows)]
 fn main() {
     use computer_mirror::win_audio::probe_default_audio_endpoint;
@@ -70,6 +179,12 @@ fn main() {
     use computer_mirror::win_viewer::{run_viewer, ViewerLaunchOptions};
 
     let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--rescue" || a.starts_with("--rescue=")) {
+        attach_parent_console_if_needed();
+        let code = run_rescue_cli(&args);
+        std::process::exit(code);
+    }
 
     if args.iter().any(|a| a == "--probe-hw") {
         attach_parent_console_if_needed();
@@ -318,6 +433,11 @@ fn main() {
     use computer_mirror::viewer_core::{CoreViewerOptions, ViewerExit, ViewerWindowState};
 
     let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--rescue" || a.starts_with("--rescue=")) {
+        let code = run_rescue_cli(&args);
+        std::process::exit(code);
+    }
 
     if args.iter().any(|a| a == "--probe-hw") {
         #[cfg(target_os = "macos")]

@@ -13,6 +13,9 @@
 
 #[cfg(windows)]
 mod win_host {
+    use computer_mirror::agent_ipc::{
+        spawn_agent_ipc_server, unicode_text_to_events, AgentInputCommand, HostAgentBridge,
+    };
     use computer_mirror::auth::ReplayGuard;
     use computer_mirror::config::{AppConfig, AudioCodecChoice, CodecChoice};
     use computer_mirror::fec_transport::{packetize_frame, BitrateController};
@@ -32,7 +35,9 @@ mod win_host {
     };
     use computer_mirror::win_input::{CursorTracker, NativeInput};
     use computer_mirror::win_service::{
-        run_windows_service, set_service_mode, sync_thread_to_input_desktop, WorkerStopMonitor,
+        run_windows_rescue_daemon, run_windows_service, set_service_mode,
+        spawn_windows_user_rescue_fallback, sync_thread_to_input_desktop,
+        wait_for_pid_exit_if_requested, WorkerStopMonitor,
     };
     use socket2::SockRef;
     use std::io;
@@ -93,6 +98,10 @@ mod win_host {
         if args.iter().any(|a| a == "--service") {
             return run_windows_service();
         }
+        if args.iter().any(|a| a == "--rescue-daemon") {
+            return run_windows_rescue_daemon(&args);
+        }
+        wait_for_pid_exit_if_requested(&args);
         let service_worker = args.iter().any(|a| a == "--session-worker");
         if service_worker {
             set_service_mode(true);
@@ -167,6 +176,26 @@ mod win_host {
         let cfg_path = arg_value(&args, "--config").map(PathBuf::from);
         let mut cfg = AppConfig::load(cfg_path.as_deref());
 
+        if let Some(p) = arg_value(&args, "--port").and_then(|s| s.parse::<u16>().ok()) {
+            if p >= 1024 {
+                cfg.video_port = p;
+                cfg.control_port = p.saturating_add(1);
+                cfg.file_port = p.saturating_add(2);
+                cfg.rescue_port = p.saturating_add(3);
+            }
+        }
+        if let Some(ap) = arg_value(&args, "--agent-port").and_then(|s| s.parse::<u16>().ok()) {
+            if ap >= 1024 {
+                cfg.agent_port = ap;
+                cfg.enable_agent_ipc = true;
+            }
+        }
+        if let Some(at) = arg_value(&args, "--agent-token") {
+            if !at.trim().is_empty() {
+                cfg.agent_token = at.trim().to_owned();
+                cfg.enable_agent_ipc = true;
+            }
+        }
         if let Some(c) = arg_value(&args, "--codec") {
             cfg.codec = CodecChoice::parse(&c);
         }
@@ -179,7 +208,8 @@ mod win_host {
         if let Some(m) = arg_value(&args, "--monitor").and_then(|s| s.parse::<u8>().ok()) {
             cfg.monitor_index = m;
         }
-        if let Some(bind) = arg_value(&args, "--bind").and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+        let cli_bind = arg_value(&args, "--bind").and_then(|s| s.parse::<Ipv4Addr>().ok());
+        if let Some(bind) = cli_bind {
             cfg.bind_ip = bind;
         }
         let force_no_audio = args.iter().any(|a| a == "--no-audio");
@@ -192,8 +222,9 @@ mod win_host {
         if let Some(g) = arg_value(&args, "--lock-grace-secs").and_then(|s| s.parse::<u16>().ok()) {
             cfg.disconnect_lock_grace_secs = g.min(600);
         }
-        if let Some(psk) = arg_value(&args, "--psk") {
-            cfg.auth_psk = psk;
+        let cli_psk = arg_value(&args, "--psk");
+        if let Some(ref psk) = cli_psk {
+            cfg.auth_psk = psk.clone();
         }
 
         let bind_ip = if loopback {
@@ -224,8 +255,9 @@ mod win_host {
         ctrl_sock.set_read_timeout(Some(Duration::from_millis(8)))?;
 
         host_log(&format!(
-            "Computer Mirror v2.0 Host listening on {bind_ip} (video UDP {video_port}, ctrl UDP {ctrl_port}, file TCP {}, mode={}, loopback={loopback}, psk={}, privacy={}, lock_on_disc={}, grace={}s, audio={} [{}])",
+            "Computer Mirror v2.0 Host listening on {bind_ip} (video UDP {video_port}, ctrl UDP {ctrl_port}, file TCP {}, rescue UDP {}, mode={}, loopback={loopback}, psk={}, privacy={}, lock_on_disc={}, grace={}s, audio={} [{}])",
             cfg.file_port,
+            cfg.rescue_port,
             if service_worker { "SYSTEM-service" } else { "user-tray" },
             if cfg.auth_psk.is_empty() { "off" } else { "hmac-sha256" },
             cfg.privacy_curtain,
@@ -234,6 +266,12 @@ mod win_host {
             cfg.audio_enabled,
             cfg.audio_codec.as_str()
         ));
+
+        let _user_rescue_fallback = if !service_worker {
+            spawn_windows_user_rescue_fallback(&cfg, cfg_path.as_deref(), cli_bind, cli_psk, loopback)
+        } else {
+            None
+        };
 
         let file_server_stop = Arc::new(AtomicBool::new(false));
         let file_server = match spawn_file_server(
@@ -277,14 +315,52 @@ mod win_host {
             spawn_clipboard_watcher()
         });
 
+        let agent_ipc_stop = Arc::new(AtomicBool::new(false));
+        let (agent_bridge, _agent_ipc_handle) = if cfg.enable_agent_ipc {
+            let tok = if !cfg.agent_token.trim().is_empty() {
+                cfg.agent_token.trim().to_owned()
+            } else {
+                let mut raw = [0u8; 24];
+                let _ = getrandom::fill(&mut raw);
+                raw.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            };
+            let bridge = Arc::new(HostAgentBridge::new());
+            match spawn_agent_ipc_server(
+                cfg.agent_port,
+                tok,
+                bridge.clone(),
+                agent_ipc_stop.clone(),
+            ) {
+                Ok(h) => {
+                    host_log(&format!(
+                        "[agent-ipc] Native AI IPC listening on 127.0.0.1:{} (Bearer auth enabled)",
+                        cfg.agent_port
+                    ));
+                    (Some(bridge), Some(h))
+                }
+                Err(e) => {
+                    host_log(&format!(
+                        "[agent-ipc] Warning: failed to bind 127.0.0.1:{}: {e}",
+                        cfg.agent_port
+                    ));
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         let replay_guard = Mutex::new(ReplayGuard::new());
         let mut last_auth_reject = Instant::now() - Duration::from_secs(10);
         let mut pending_lock_deadline: Option<Instant> = None;
         let mut buf = [0u8; 2048];
         loop {
-            if stop_monitor.as_ref().is_some_and(|m| m.should_stop()) {
-                host_log("Computer Mirror v2.0 Host worker stopping on service request.");
-                break;
+            if let Some(m) = stop_monitor.as_ref() {
+                m.pulse_heartbeat();
+                if m.should_stop() {
+                    host_log("Computer Mirror v2.0 Host worker stopping on service request.");
+                    break;
+                }
             }
             if ui
                 .as_ref()
@@ -394,6 +470,7 @@ mod win_host {
                         ui.as_ref(),
                         stop_monitor.as_ref(),
                         file_server.as_ref(),
+                        agent_bridge.as_ref(),
                     ) {
                         Ok(SessionOutcome::GraceLock(grace)) => {
                             if saved_deadline.is_some() {
@@ -431,6 +508,7 @@ mod win_host {
                 _ => {}
             }
         }
+        agent_ipc_stop.store(true, Ordering::Release);
         if let Some(ref fs) = file_server {
             fs.stop();
         }
@@ -458,6 +536,7 @@ mod win_host {
         ui: Option<&Arc<HostUiController>>,
         stop_monitor: Option<&Arc<WorkerStopMonitor>>,
         file_server: Option<&FileServerControl>,
+        agent_bridge: Option<&Arc<HostAgentBridge>>,
     ) -> io::Result<SessionOutcome> {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|_| io::Error::other("CSPRNG failed"))?;
@@ -688,10 +767,16 @@ mod win_host {
             let ack_copy = ack_bytes.clone();
             let ctrl_ui = ui.cloned();
             let ctrl_stop = stop_monitor.cloned();
+            let ctrl_agent = agent_bridge.cloned();
 
             let ctrl_handle = scope.spawn(move || {
                 let (ml, mt, mw, mh) = *ctrl_rect.lock().unwrap();
                 let mut input = NativeInput::new(loopback, ml, mt, mw, mh);
+                let agent_rx = ctrl_agent.as_ref().map(|ab| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<AgentInputCommand>(64);
+                    ab.attach_input_channel(tx);
+                    rx
+                });
                 let mut cursor = CursorTracker::new();
                 let mut br_ctrl = BitrateController::new(init_mbps, cfg.max_bitrate_mbps);
                 let mut last_mouse_seq = 0u32;
@@ -761,6 +846,101 @@ mod win_host {
                             extra.extend_from_slice(chunk);
                             let pkt = encode_simple_ctrl(CtrlOp::ClipboardChunk, &nonce, &extra);
                             let _ = ctrl_sock_ref.send_to(&pkt, peer_ctrl);
+                        }
+                    }
+
+                    if let Some(ref rx) = agent_rx {
+                        let mut agent_mouse_seq = 0x8000_0000u32;
+                        while let Ok(cmd) = rx.try_recv() {
+                            match cmd {
+                                AgentInputCommand::ReleaseAll => {
+                                    input.release_all();
+                                }
+                                AgentInputCommand::MouseMove { x_norm, y_norm } => {
+                                    agent_mouse_seq = agent_mouse_seq.wrapping_add(1);
+                                    let pkt = MousePacket {
+                                        seq: agent_mouse_seq,
+                                        x_norm,
+                                        y_norm,
+                                        dx: 0,
+                                        dy: 0,
+                                        buttons: 0,
+                                        wheel_v: 0,
+                                        wheel_h: 0,
+                                        flags: MOUSE_FLAG_ABS,
+                                    };
+                                    let _ = input.apply_mouse(&pkt);
+                                }
+                                AgentInputCommand::MouseClick {
+                                    x_norm,
+                                    y_norm,
+                                    button,
+                                    count,
+                                } => {
+                                    for _ in 0..count.max(1).min(3) {
+                                        agent_mouse_seq = agent_mouse_seq.wrapping_add(1);
+                                        let down = MousePacket {
+                                            seq: agent_mouse_seq,
+                                            x_norm,
+                                            y_norm,
+                                            dx: 0,
+                                            dy: 0,
+                                            buttons: button,
+                                            wheel_v: 0,
+                                            wheel_h: 0,
+                                            flags: MOUSE_FLAG_ABS | MOUSE_FLAG_EDGE,
+                                        };
+                                        let _ = input.apply_mouse(&down);
+                                        std::thread::sleep(Duration::from_millis(25));
+                                        agent_mouse_seq = agent_mouse_seq.wrapping_add(1);
+                                        let up = MousePacket {
+                                            seq: agent_mouse_seq,
+                                            x_norm,
+                                            y_norm,
+                                            dx: 0,
+                                            dy: 0,
+                                            buttons: 0,
+                                            wheel_v: 0,
+                                            wheel_h: 0,
+                                            flags: MOUSE_FLAG_ABS | MOUSE_FLAG_EDGE,
+                                        };
+                                        let _ = input.apply_mouse(&up);
+                                        if count > 1 {
+                                            std::thread::sleep(Duration::from_millis(45));
+                                        }
+                                    }
+                                }
+                                AgentInputCommand::Scroll {
+                                    x_norm,
+                                    y_norm,
+                                    wheel_v,
+                                } => {
+                                    agent_mouse_seq = agent_mouse_seq.wrapping_add(1);
+                                    let pkt = MousePacket {
+                                        seq: agent_mouse_seq,
+                                        x_norm,
+                                        y_norm,
+                                        dx: 0,
+                                        dy: 0,
+                                        buttons: 0,
+                                        wheel_v,
+                                        wheel_h: 0,
+                                        flags: MOUSE_FLAG_ABS | MOUSE_FLAG_EDGE,
+                                    };
+                                    let _ = input.apply_mouse(&pkt);
+                                }
+                                AgentInputCommand::KeyChord { keys } => {
+                                    for ev in keys {
+                                        let _ = input.apply_key(ev);
+                                        std::thread::sleep(Duration::from_millis(8));
+                                    }
+                                }
+                                AgentInputCommand::TypeUnicode { text } => {
+                                    for ev in unicode_text_to_events(&text) {
+                                        let _ = input.apply_key(ev);
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -999,6 +1179,9 @@ mod win_host {
                     }
                 }
                 input.release_all();
+                if let Some(ref ab) = ctrl_agent {
+                    ab.detach_input_channel();
+                }
             });
 
             // Thread B (Current): Zero-Copy D3D11 Capture -> Hardware MFT Encode -> FEC UDP Send!
@@ -1065,9 +1248,12 @@ mod win_host {
             };
 
             while alive.load(Ordering::Relaxed) {
-                if stop_monitor.is_some_and(|m| m.should_stop()) {
-                    alive.store(false, Ordering::Relaxed);
-                    break;
+                if let Some(m) = stop_monitor {
+                    m.pulse_heartbeat();
+                    if m.should_stop() {
+                        alive.store(false, Ordering::Relaxed);
+                        break;
+                    }
                 }
                 if ui
                     .as_ref()
@@ -1205,6 +1391,16 @@ mod win_host {
                                 let vpeer = client.lock().unwrap().video_addr;
                                 for pkt in &pkts {
                                     let _ = video_sock.send_to(pkt, vpeer);
+                                }
+                                if let Some(ab) = agent_bridge {
+                                    ab.update_frame(
+                                        frame_id as u64,
+                                        enc.width,
+                                        enc.height,
+                                        enc.codec as u8,
+                                        encoded.is_keyframe,
+                                        &encoded.data,
+                                    );
                                 }
                                 last_send = Instant::now();
                             }

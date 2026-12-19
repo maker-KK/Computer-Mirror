@@ -8,9 +8,19 @@
 //! - Dedicated Video & Control UDP sockets + RS FEC + instant PLI + auto-reconnect.
 //! - Live translucent Moonlight-style telemetry HUD (`Ctrl+Shift+O`).
 
+use crate::agent_ipc::{key_name_to_events, norm_f64_to_u16, unicode_text_to_events};
 use crate::config::{AppConfig, CodecChoice, HostTarget};
+use crate::desktop_ai::{
+    launch_or_focus_desktop_ai, local_win::encode_bgra_to_jpeg, ViewerAiBridge,
+    ViewerBridgeHandler,
+};
 use crate::fec_transport::{AssembledFrame, FrameReassembler};
+use crate::mobile_ai::ParsedAiAction;
+use crate::mobile_ws::json_escape;
 use crate::protocol::*;
+use crate::rescue::{
+    format_status_report, send_rescue_with_fallback, RescueOp, RescueStatus,
+};
 use crate::viewer_core::{resolve_host_switch, HostSwitchAction, KeyWindow, ViewerExit};
 use crate::win_audio::{run_wasapi_player, ViewerAudioTelemetry};
 use crate::win_clipboard::{read_clipboard, spawn_clipboard_watcher, write_clipboard, ClipboardPayload};
@@ -29,7 +39,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND as WinHWND, RECT as WinRECT};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
@@ -105,6 +118,7 @@ const BTN_SETTINGS: u8 = 8;
 const BTN_AUDIO: u8 = 9;
 const BTN_FILES: u8 = 10;
 const BTN_HOST_SWITCH: u8 = 11;
+const BTN_AI: u8 = 12;
 
 // Popup size menu command IDs
 const CMD_FIT_SMART: u32 = 1001;
@@ -121,6 +135,12 @@ const CMD_SWITCH_HOST_BASE: u32 = 2000;
 const CMD_SWITCH_HOST_MAX: u32 = 2064;
 const CMD_SWITCH_HOST_TOGGLE: u32 = 2098;
 const CMD_OPEN_LAUNCHER: u32 = 2099;
+
+// Popup Out-of-Band Rescue command IDs
+const CMD_RESCUE_STATUS: u32 = 2101;
+const CMD_RESCUE_RESTART: u32 = 2102;
+const CMD_RESCUE_REBOOT: u32 = 2103;
+const CMD_RESCUE_FORCE_REBOOT: u32 = 2104;
 
 // Settings modal control IDs
 const DLG_CHK_PRIVACY: i32 = 3001;
@@ -255,6 +275,14 @@ impl Default for VideoViewRect {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RescueEndpoint {
+    ip: Ipv4Addr,
+    lan_ip: Option<Ipv4Addr>,
+    video_port: u16,
+    psk: String,
+}
+
 struct ViewerShared {
     epoch: Instant,
     running: Arc<AtomicBool>,
@@ -281,6 +309,7 @@ struct ViewerShared {
     view: VideoViewRect,
     telemetry: SharedTelemetry,
     host_name: Mutex<String>,
+    rescue_endpoint: Mutex<RescueEndpoint>,
     targets: Mutex<Vec<HostTarget>>,
     current_target_idx: Mutex<Option<usize>>,
     previous_target_idx: Mutex<Option<usize>>,
@@ -322,6 +351,8 @@ struct ViewerShared {
     file_ui: Arc<FileTransferController>,
     cfg_path: Option<PathBuf>,
     fatal_error: Mutex<Option<String>>,
+    ai_snapshot_pending: AtomicBool,
+    ai_snapshot_req: Mutex<Option<mpsc::SyncSender<Result<Vec<u8>, String>>>>,
 }
 
 impl ViewerShared {
@@ -907,6 +938,12 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
         view: VideoViewRect::default(),
         telemetry: SharedTelemetry::default(),
         host_name: Mutex::new(opts.host_name.clone()),
+        rescue_endpoint: Mutex::new(RescueEndpoint {
+            ip: opts.host_ip,
+            lan_ip: opts.lan_ip,
+            video_port: opts.video_port,
+            psk: opts.auth_psk.clone(),
+        }),
         targets: Mutex::new(opts.targets.clone()),
         current_target_idx: Mutex::new(opts.initial_target_idx),
         previous_target_idx: Mutex::new(None),
@@ -954,6 +991,8 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
         ),
         cfg_path: opts.cfg_path.clone(),
         fatal_error: Mutex::new(None),
+        ai_snapshot_pending: AtomicBool::new(false),
+        ai_snapshot_req: Mutex::new(None),
     });
     *shared.telemetry.status_line.lock().unwrap() = format!("연결 중 ({target_ip})...");
 
@@ -975,6 +1014,16 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
     if !headless && !hwnd.is_null() {
         unsafe { layout_viewer_children(hwnd, &shared) };
     }
+
+    // Live Viewer AI Bridge (loopback-only, token-authenticated) so Computer Mirror AI can control
+    // this active 60fps remote viewer session without stealing its UDP connection.
+    let _ai_bridge = if !headless {
+        ViewerAiBridge::start(Arc::new(WinViewerAiHandler {
+            shared: shared.clone(),
+        }))
+    } else {
+        None
+    };
 
     // Channel from Video Receiver -> Hardware Decode & D3D11 Render thread.
     // Capacity 16 prevents cold-start HEVC D3D11VA init (~60-80ms) from dropping reference P-frames,
@@ -1128,6 +1177,12 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
                 .cli_psk
                 .clone()
                 .unwrap_or_else(|| target.effective_psk(&sup_opts.global_psk).to_owned());
+            *sup_shared.rescue_endpoint.lock().unwrap() = RescueEndpoint {
+                ip: target.ip,
+                lan_ip: target.lan_ip,
+                video_port: next_port,
+                psk: next_psk.clone(),
+            };
 
             match spawn_host_connection(
                 &sup_shared,
@@ -1339,7 +1394,7 @@ fn control_loop(
 
     // Pipelined clipboard state (outgoing & incoming).
     let mut clip_tx_id = 0u32;
-    let mut incoming_clip: Option<(ClipboardMeta, Vec<Option<Vec<u8>>>, usize)> = None;
+    let mut incoming_clip = ClipboardReassembler::new();
 
     let mut buf = [0u8; 2048];
     while shared.running.load(Ordering::Relaxed) && conn_running.load(Ordering::Acquire) {
@@ -1662,44 +1717,18 @@ fn control_loop(
             }
             CtrlOp::ClipboardMeta => {
                 if let Some(nonce) = current_nonce {
-                    if let Some(meta) = ClipboardMeta::decode(body, &nonce) {
-                        if (meta.total_len as usize) <= CLIPBOARD_MAX_BYTES && meta.total_len > 0 {
-                            let chunks = ((meta.total_len as usize) + CLIPBOARD_CHUNK_SIZE - 1)
-                                / CLIPBOARD_CHUNK_SIZE;
-                            incoming_clip = Some((meta, vec![None; chunks], 0));
-                        }
+                    if incoming_clip.on_meta(body, &nonce) {
                         last_host_activity = Instant::now();
                     }
                 }
             }
             CtrlOp::ClipboardChunk => {
                 if let Some(nonce) = current_nonce {
-                    if body.len() > 24 && body[0..16] == nonce {
-                        let tid = u32::from_be_bytes(body[16..20].try_into().unwrap());
-                        let idx = u32::from_be_bytes(body[20..24].try_into().unwrap()) as usize;
-                        let chunk_data = &body[24..];
-                        if let Some((meta, ref mut slots, ref mut filled)) = incoming_clip {
-                            if meta.transfer_id == tid
-                                && idx < slots.len()
-                                && slots[idx].is_none()
-                            {
-                                slots[idx] = Some(chunk_data.to_vec());
-                                *filled += 1;
-                                if *filled == slots.len() {
-                                    let mut full = Vec::with_capacity(meta.total_len as usize);
-                                    for s in slots.iter() {
-                                        if let Some(b) = s {
-                                            full.extend_from_slice(b);
-                                        }
-                                    }
-                                    full.truncate(meta.total_len as usize);
-                                    if fnv1a_64(&full) == meta.hash64
-                                        && shared.control_enabled.load(Ordering::Relaxed)
-                                    {
-                                        write_clipboard(meta.format, &full);
-                                    }
-                                    incoming_clip = None;
-                                }
+                    let (valid_nonce, completed) = incoming_clip.on_chunk(body, &nonce);
+                    if valid_nonce {
+                        if let Some((format, full)) = completed {
+                            if shared.control_enabled.load(Ordering::Relaxed) {
+                                write_clipboard(format, &full);
                             }
                         }
                         last_host_activity = Instant::now();
@@ -2169,6 +2198,12 @@ fn decode_and_render_loop(
                     Some(src_rect),
                     Some(dst_rect),
                 )?;
+            }
+            if shared.ai_snapshot_pending.swap(false, Ordering::AcqRel) {
+                if let Some(tx) = shared.ai_snapshot_req.lock().unwrap().take() {
+                    let snap = capture_d3d11_backbuffer_jpeg(&d3d, &backbuffer, sc_w, sc_h, dst_rect);
+                    let _ = tx.send(snap);
+                }
             }
             let present_flags = if tearing_supported {
                 DXGI_PRESENT_ALLOW_TEARING
@@ -2880,6 +2915,7 @@ fn compute_bar_buttons(w: i32, h: i32, dpi: i32, shared: &ViewerShared) -> Vec<B
             if files_busy { "전송중" } else { "📁 파일" },
         ),
         (BTN_HUD, s(54), hud_on, None, "HUD"),
+        (BTN_AI, s(62), false, Some(0x00F5_C438), "✨ AI"),
         (
             BTN_AUDIO,
             s(82),
@@ -2922,6 +2958,170 @@ fn compute_bar_buttons(w: i32, h: i32, dpi: i32, shared: &ViewerShared) -> Vec<B
     }
 
     out
+}
+
+unsafe fn append_rescue_submenu(menu: HMENU, host_name: &str) {
+    let sub = CreatePopupMenu();
+    if sub.is_null() {
+        return;
+    }
+    let sub_items: &[(u32, Option<&str>)] = &[
+        (CMD_RESCUE_STATUS, Some("🔍 호스트 상태 진단 (Rescue Ping)")),
+        (0, None),
+        (
+            CMD_RESCUE_RESTART,
+            Some("🔄 호스트 재시작 (빠른 복구 · 작업 유지)"),
+        ),
+        (0, None),
+        (CMD_RESCUE_REBOOT, Some("⏻ 원격 OS 재부팅 (안전)")),
+        (
+            CMD_RESCUE_FORCE_REBOOT,
+            Some("⚡ 원격 OS 강제 재부팅 (먹통/프리징 시)"),
+        ),
+    ];
+    for &(id, label) in sub_items {
+        if let Some(text) = label {
+            let w = wide(text);
+            AppendMenuW(sub, MF_STRING, id as usize, w.as_ptr());
+        } else {
+            AppendMenuW(sub, MF_SEPARATOR, 0, null());
+        }
+    }
+    let w_title = wide(&format!("⚡ 원격 복구 / 재부팅 ({host_name})"));
+    if AppendMenuW(menu, MF_POPUP, sub as usize, w_title.as_ptr()) == 0 {
+        DestroyMenu(sub);
+    }
+}
+
+unsafe fn rescue_op_from_cmd(cmd: u32) -> Option<RescueOp> {
+    match cmd {
+        CMD_RESCUE_STATUS => Some(RescueOp::StatusPing),
+        CMD_RESCUE_RESTART => Some(RescueOp::RestartHost),
+        CMD_RESCUE_REBOOT => Some(RescueOp::RebootGraceful),
+        CMD_RESCUE_FORCE_REBOOT => Some(RescueOp::RebootForce),
+        _ => None,
+    }
+}
+
+unsafe fn execute_viewer_rescue(main_hwnd: HWND, shared: &ViewerShared, op: RescueOp) {
+    shared.release_all_remote();
+    let host_name = shared.current_host_name();
+    let ep = shared.rescue_endpoint.lock().unwrap().clone();
+
+    if op.is_mutating() {
+        let (title, prompt, icon) = match op {
+            RescueOp::RestartHost => (
+                "호스트 재시작 확인",
+                format!(
+                    "'{}' ({})의 ComputerMirrorHost를 원격 재시작할까요?\n\n열려 있는 OS 프로그램은 유지되며 2~5초 뒤 자동으로 다시 연결됩니다.",
+                    host_name, ep.ip
+                ),
+                MB_ICONQUESTION,
+            ),
+            RescueOp::RebootGraceful => (
+                "원격 OS 재부팅 확인",
+                format!(
+                    "'{}' ({}) PC를 원격으로 재부팅할까요?\n\n저장하지 않은 작업은 손실될 수 있으며, 부팅이 완료되면 자동으로 다시 연결됩니다.",
+                    host_name, ep.ip
+                ),
+                MB_ICONWARNING,
+            ),
+            RescueOp::RebootForce => (
+                "원격 OS 강제 재부팅 경고",
+                format!(
+                    "'{}' ({}) PC를 지금 즉시 강제 재부팅할까요?\n\n[주의] 응답 없는 앱/CUDA 작업을 기다리지 않고 즉시 재부팅합니다.\n저장되지 않은 모든 작업이 손실됩니다. 계속하시겠습니까?",
+                    host_name, ep.ip
+                ),
+                MB_ICONWARNING,
+            ),
+            RescueOp::StatusPing => unreachable!(),
+        };
+        let ans = MessageBoxW(
+            main_hwnd,
+            wide(&prompt).as_ptr(),
+            wide(title).as_ptr(),
+            MB_YESNO | icon | MB_DEFBUTTON2,
+        );
+        if ans != IDYES {
+            return;
+        }
+    }
+
+    // Prefer dedicated `rescue_psk` from config if set; otherwise use current session/target PSK.
+    let loaded_cfg = AppConfig::load(shared.cfg_path.as_deref());
+    let effective_psk = if !loaded_cfg.rescue_psk.is_empty() {
+        loaded_cfg.rescue_psk
+    } else if !ep.psk.is_empty() {
+        ep.psk.clone()
+    } else {
+        loaded_cfg.auth_psk
+    };
+
+    match send_rescue_with_fallback(
+        ep.ip,
+        ep.lan_ip,
+        ep.video_port,
+        op,
+        &effective_psk,
+        Duration::from_millis(2200),
+    ) {
+        Ok((resp, rtt_ms, used_ip)) => {
+            if op == RescueOp::StatusPing {
+                let body = format_status_report(&host_name, used_ip, rtt_ms, &resp);
+                let icon = if resp.status == RescueStatus::Ok {
+                    MB_ICONINFORMATION
+                } else {
+                    MB_ICONWARNING
+                };
+                MessageBoxW(
+                    main_hwnd,
+                    wide(&body).as_ptr(),
+                    wide("호스트 상태 진단 (Out-of-Band Rescue)").as_ptr(),
+                    MB_OK | icon,
+                );
+            } else if resp.status == RescueStatus::Ok {
+                let banner = match op {
+                    RescueOp::RestartHost => format!(
+                        "🔄 {host_name} 호스트 재시작 명령 전달됨 — 자동 재연결 대기 중..."
+                    ),
+                    RescueOp::RebootGraceful => format!(
+                        "⏻ {host_name} 원격 재부팅 명령 전달됨 — 부팅 후 자동 재연결 대기 중..."
+                    ),
+                    RescueOp::RebootForce => format!(
+                        "⚡ {host_name} 강제 재부팅 명령 전달됨 — 부팅 후 자동 재연결 대기 중..."
+                    ),
+                    RescueOp::StatusPing => String::new(),
+                };
+                shared.set_switch_banner(banner, Duration::from_secs(12));
+                PostMessageW(main_hwnd, WM_APP_HUD, 0, 0);
+            } else {
+                let body = format!(
+                    "'{}' ({})에서 {} 요청이 거부되었습니다.\n\n상태: {:?} ({})\n사유: {}",
+                    host_name,
+                    used_ip,
+                    op.label_ko(),
+                    resp.status,
+                    resp.status.label_ko(),
+                    resp.message
+                );
+                MessageBoxW(
+                    main_hwnd,
+                    wide(&body).as_ptr(),
+                    wide("원격 복구 거부됨").as_ptr(),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
+        Err(e) => {
+            let body = format!("'{}' ({}) {} 실패:\n\n{e}", host_name, ep.ip, op.label_ko());
+            MessageBoxW(
+                main_hwnd,
+                wide(&body).as_ptr(),
+                wide("원격 복구 실패").as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
 }
 
 unsafe fn show_host_switch_popup_menu(
@@ -2974,6 +3174,9 @@ unsafe fn show_host_switch_popup_menu(
         }
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    let cur_name_for_rescue = shared.current_host_name();
+    append_rescue_submenu(menu, &cur_name_for_rescue);
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
     let w_launch = wide("호스트 목록 / 런처 열기...");
     AppendMenuW(menu, MF_STRING, CMD_OPEN_LAUNCHER as usize, w_launch.as_ptr());
 
@@ -3019,6 +3222,9 @@ unsafe fn show_host_switch_popup_menu(
         shared.open_launcher_requested.store(true, Ordering::Release);
         DestroyWindow(main_hwnd);
         return;
+    } else if let Some(op) = rescue_op_from_cmd(cmd) {
+        set_fullscreen_bar_revealed(main_hwnd, shared, false);
+        execute_viewer_rescue(main_hwnd, shared, op);
     } else if shared.is_fullscreen.load(Ordering::Relaxed) {
         set_fullscreen_bar_revealed(main_hwnd, shared, false);
     }
@@ -3053,6 +3259,9 @@ unsafe fn show_size_popup_menu(bar_hwnd: HWND, main_hwnd: HWND, shared: &ViewerS
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
         }
     }
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    let cur_name_for_rescue = shared.current_host_name();
+    append_rescue_submenu(menu, &cur_name_for_rescue);
 
     let mut pt = POINT {
         x: btn_rect.left,
@@ -3100,6 +3309,11 @@ unsafe fn show_size_popup_menu(bar_hwnd: HWND, main_hwnd: HWND, shared: &ViewerS
             keep_child_focus = true;
         }
         CMD_OPEN_SETTINGS => show_settings_modal(main_hwnd, shared),
+        c if rescue_op_from_cmd(c).is_some() => {
+            if let Some(op) = rescue_op_from_cmd(c) {
+                execute_viewer_rescue(main_hwnd, shared, op);
+            }
+        }
         _ => {}
     }
     if !keep_child_focus && IsWindow(main_hwnd) != 0 {
@@ -3820,6 +4034,12 @@ unsafe extern "system" fn bar_wndproc(
                         shared.hud_visible.store(next, Ordering::Relaxed);
                         reposition_hud(main_hwnd, shared);
                         InvalidateRect(hwnd, null(), 0);
+                    }
+                    BTN_AI => {
+                        set_fullscreen_bar_revealed(main_hwnd, shared, false);
+                        shared.release_all_remote();
+                        launch_or_focus_desktop_ai(true);
+                        return 0;
                     }
                     BTN_AUDIO => {
                         let next = !shared.audio_enabled.load(Ordering::Relaxed);
@@ -4788,6 +5008,7 @@ enum LocalViewerAction {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    OpenAiAssistant,
 }
 
 impl LocalViewerAction {
@@ -4812,6 +5033,7 @@ impl LocalViewerAction {
             Self::ZoomIn => 17,
             Self::ZoomOut => 18,
             Self::ZoomReset => 19,
+            Self::OpenAiAssistant => 20,
             Self::SwitchHost(HostSwitchAction::Index(i)) => 100 + (i & 0xFF),
         }
     }
@@ -4837,6 +5059,7 @@ impl LocalViewerAction {
             17 => Some(Self::ZoomIn),
             18 => Some(Self::ZoomOut),
             19 => Some(Self::ZoomReset),
+            20 => Some(Self::OpenAiAssistant),
             100..=199 => Some(Self::SwitchHost(HostSwitchAction::Index(wp - 100))),
             _ => None,
         }
@@ -4896,6 +5119,9 @@ fn match_local_viewer_hotkey(
     }
     if ctrl && shift && !alt && vk == b'T' as u16 {
         return Some(LocalViewerAction::OpenFileTransfer);
+    }
+    if ctrl && shift && !alt && vk == b'I' as u16 {
+        return Some(LocalViewerAction::OpenAiAssistant);
     }
     if ctrl && shift && !alt && vk == b'M' as u16 {
         return Some(LocalViewerAction::CycleMonitor);
@@ -5006,6 +5232,12 @@ unsafe fn execute_local_viewer_action(
             if !is_repeat {
                 shared.release_all_remote();
                 shared.file_ui.open_or_focus_window(hwnd);
+            }
+        }
+        LocalViewerAction::OpenAiAssistant => {
+            if !is_repeat {
+                shared.release_all_remote();
+                launch_or_focus_desktop_ai(true);
             }
         }
         LocalViewerAction::CycleMonitor => {
@@ -5804,12 +6036,256 @@ unsafe fn sync_shift_modifiers(shared: &ViewerShared, use_async_state: bool) {
     }
 }
 
+/// Reads back the cropped active video area from the D3D11 backbuffer into a resized JPEG.
+/// Only invoked on-demand when Computer Mirror AI requests a snapshot (0 overhead during normal 60fps).
+fn capture_d3d11_backbuffer_jpeg(
+    d3d: &D3dContext,
+    backbuffer: &ID3D11Texture2D,
+    sc_w: u32,
+    sc_h: u32,
+    dst_rect: WinRECT,
+) -> Result<Vec<u8>, String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: sc_w,
+        Height: sc_h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging: Option<ID3D11Texture2D> = None;
+    unsafe {
+        d3d.device
+            .CreateTexture2D(&desc, None, Some(&mut staging))
+            .map_err(|e| format!("CreateTexture2D(staging) failed: {e}"))?;
+        let staging = staging.ok_or_else(|| "staging texture null".to_owned())?;
+        d3d.context.CopyResource(&staging, backbuffer);
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        d3d.context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|e| format!("D3D11 Map(staging) failed: {e}"))?;
+
+        let x0 = dst_rect.left.clamp(0, sc_w as i32) as usize;
+        let y0 = dst_rect.top.clamp(0, sc_h as i32) as usize;
+        let x1 = dst_rect.right.clamp(x0 as i32, sc_w as i32) as usize;
+        let y1 = dst_rect.bottom.clamp(y0 as i32, sc_h as i32) as usize;
+        let (cx, cy, cw, ch) = if x1 > x0 + 8 && y1 > y0 + 8 {
+            (x0, y0, x1 - x0, y1 - y0)
+        } else {
+            (0, 0, sc_w as usize, sc_h as usize)
+        };
+
+        let row_pitch = mapped.RowPitch as usize;
+        let dst_stride = cw * 4;
+        let mut tight = vec![0u8; dst_stride * ch];
+        let base_ptr = mapped.pData as *const u8;
+        if !base_ptr.is_null() && row_pitch >= (cx + cw) * 4 {
+            for row in 0..ch {
+                let src = std::slice::from_raw_parts(
+                    base_ptr.add((cy + row) * row_pitch + cx * 4),
+                    dst_stride,
+                );
+                tight[row * dst_stride..(row + 1) * dst_stride].copy_from_slice(src);
+            }
+        }
+        d3d.context.Unmap(&staging, 0);
+        encode_bgra_to_jpeg(&tight, cw as u32, ch as u32, dst_stride as u32, 1280, 74)
+    }
+}
+
+struct WinViewerAiHandler {
+    shared: Arc<ViewerShared>,
+}
+
+impl ViewerBridgeHandler for WinViewerAiHandler {
+    fn info_json(&self) -> String {
+        let host_name = self.shared.current_host_name();
+        let host_os = {
+            let idx = *self.shared.current_target_idx.lock().unwrap();
+            let targets = self.shared.targets.lock().unwrap();
+            idx.and_then(|i| targets.get(i))
+                .map(|t| t.os.clone())
+                .unwrap_or_else(|| {
+                    if host_name.to_ascii_lowercase().contains("mac") {
+                        "macOS".into()
+                    } else if host_name.to_ascii_lowercase().contains("zgx")
+                        || host_name.to_ascii_lowercase().contains("ubuntu")
+                    {
+                        "Ubuntu Linux".into()
+                    } else {
+                        "Windows".into()
+                    }
+                })
+        };
+        let connected = self.shared.active_session_sock().is_some();
+        let control = self.shared.control_enabled.load(Ordering::Relaxed);
+        format!(
+            "{{\"ok\":true,\"host_name\":\"{}\",\"host_os\":\"{}\",\"connected\":{connected},\"control_enabled\":{control}}}",
+            json_escape(&host_name),
+            json_escape(&host_os),
+        )
+    }
+
+    fn capture_snapshot_jpeg(&self) -> Result<Vec<u8>, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        *self.shared.ai_snapshot_req.lock().unwrap() = Some(tx);
+        self.shared.ai_snapshot_pending.store(true, Ordering::Release);
+        // Request immediate keyframe so even a static remote screen yields a frame within ~15ms.
+        if let Some((nonce, sock)) = self.shared.active_session_sock() {
+            let pkt = encode_simple_ctrl(CtrlOp::PliIdr, &nonce, &0u32.to_be_bytes());
+            let _ = sock.send(&pkt);
+        }
+        match rx.recv_timeout(Duration::from_millis(2500)) {
+            Ok(res) => res,
+            Err(_) => {
+                self.shared.ai_snapshot_pending.store(false, Ordering::Release);
+                let _ = self.shared.ai_snapshot_req.lock().unwrap().take();
+                Err("뷰어 프레임 스냅샷 대기 시간 초과 (원격 연결 확인)".into())
+            }
+        }
+    }
+
+    fn execute_action(&self, act: &ParsedAiAction) -> Result<String, String> {
+        if !self.shared.control_enabled.load(Ordering::Relaxed) {
+            return Err(
+                "Computer Mirror 뷰어가 '보기 전용' 모드입니다. F8을 눌러 '조작 중'으로 전환해 주세요."
+                    .into(),
+            );
+        }
+        let x_u16 = norm_f64_to_u16(act.x);
+        let y_u16 = norm_f64_to_u16(act.y);
+        let send_m = |buttons: u8, wheel_v: i16, edge: bool| {
+            self.shared.send_mouse_packet(MousePacket {
+                seq: 0,
+                flags: if edge { MOUSE_FLAG_EDGE } else { 0 },
+                buttons,
+                x_norm: x_u16,
+                y_norm: y_u16,
+                dx: 0,
+                dy: 0,
+                wheel_v,
+                wheel_h: 0,
+            });
+        };
+
+        match act.action.as_str() {
+            "move" => {
+                send_m(0, 0, false);
+                Ok(format!("이동 ({:.2}, {:.2})", act.x, act.y))
+            }
+            "click" => {
+                send_m(0, 0, false);
+                std::thread::sleep(Duration::from_millis(20));
+                send_m(1, 0, true);
+                std::thread::sleep(Duration::from_millis(25));
+                send_m(0, 0, true);
+                Ok(format!("클릭 ({:.2}, {:.2})", act.x, act.y))
+            }
+            "double_click" => {
+                send_m(0, 0, false);
+                for _ in 0..2 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    send_m(1, 0, true);
+                    std::thread::sleep(Duration::from_millis(20));
+                    send_m(0, 0, true);
+                }
+                Ok(format!("더블클릭 ({:.2}, {:.2})", act.x, act.y))
+            }
+            "right_click" => {
+                send_m(0, 0, false);
+                std::thread::sleep(Duration::from_millis(20));
+                send_m(2, 0, true);
+                std::thread::sleep(Duration::from_millis(25));
+                send_m(0, 0, true);
+                Ok(format!("우클릭 ({:.2}, {:.2})", act.x, act.y))
+            }
+            "scroll" => {
+                let d = if act.delta == 0 { -240 } else { act.delta };
+                send_m(0, d, true);
+                Ok(format!("스크롤 ({d})"))
+            }
+            "type" => {
+                for ev in unicode_text_to_events(&act.text) {
+                    self.shared.send_key(ev);
+                    std::thread::sleep(Duration::from_millis(6));
+                }
+                Ok(format!("입력: {}", act.text.replace('\n', "↵")))
+            }
+            "key" | "hotkey" | "press" => {
+                if let Some(evs) = key_name_to_events(&act.key) {
+                    for ev in evs {
+                        self.shared.send_key(ev);
+                        std::thread::sleep(Duration::from_millis(12));
+                    }
+                }
+                Ok(format!("단축키: {}", act.key))
+            }
+            "key_sequence" => {
+                for k in &act.keys {
+                    if let Some(evs) = key_name_to_events(k) {
+                        for ev in evs {
+                            self.shared.send_key(ev);
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(55));
+                }
+                Ok(format!("연속 키: {}", act.keys.join(" → ")))
+            }
+            "wait" => {
+                std::thread::sleep(Duration::from_millis(500));
+                Ok("대기".into())
+            }
+            _ => Ok(act.message.clone()),
+        }
+    }
+
+    fn release_all(&self) {
+        self.shared.release_all_remote();
+    }
+
+    fn set_overlay_banner(&self, text: &str) {
+        if text.trim().is_empty() {
+            *self.shared.switch_banner.lock().unwrap() = None;
+        } else {
+            self.shared
+                .set_switch_banner(text.to_owned(), Duration::from_secs(4));
+        }
+        let hwnd = self.shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_APP_HUD, 0, 0);
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 fn _keep_imports(_: HashMap<u32, u32>, _: AppConfig, _: SocketAddr) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_shift_i_triggers_open_ai_assistant() {
+        assert_eq!(
+            match_local_viewer_hotkey(b'I' as u16, 0x17, false, true, false, true, false, true, true),
+            Some(LocalViewerAction::OpenAiAssistant)
+        );
+        assert_eq!(
+            LocalViewerAction::from_wparam(LocalViewerAction::OpenAiAssistant.to_wparam()),
+            Some(LocalViewerAction::OpenAiAssistant)
+        );
+    }
 
     #[test]
     fn smart_fit_accounts_for_toolbar_and_work_area_without_letterbox() {

@@ -5,7 +5,8 @@ Any supported platform can act as EITHER a Host OR a Viewer (full 4x4 compatibil
 [1. Host Setup (Remote PC)]
 - Windows (x64 & ARM64):
   * Run `ComputerMirrorHost.exe` (sits quietly in the system tray).
-  * For lock-screen (Winlogon) login & UAC control, run `install-windows-service.ps1`
+  * For lock-screen (Winlogon) login, UAC control, and Out-of-Band Rescue/Watchdog, run
+    `install-windows-service.ps1` (add `-AllowRemoteReboot` to opt into remote OS reboot)
     in an elevated Administrator PowerShell.
   * Emergency privacy curtain dismiss hotkey on host: Ctrl+Alt+Shift+P
 - macOS (Apple Silicon & Intel, macOS 13+):
@@ -13,6 +14,8 @@ Any supported platform can act as EITHER a Host OR a Viewer (full 4x4 compatibil
     in System Settings -> Privacy & Security.
 - Ubuntu Linux (x64 & ARM64, Wayland & X11):
   * Run `./ComputerMirrorHost` (supports Wayland RemoteDesktop/PipeWire portal and X11 XShm+XTest).
+  * For Out-of-Band Rescue & remote reboot (survives CUDA/OOM/Xorg freezes via root systemd daemon),
+    run `sudo ./install-ubuntu-rescue.sh --psk "<shared-secret>"` (or `--allowed-peers "<ip1,ip2>"`).
   * Runtime libraries: libavcodec60 libavutil58 libswscale7 libx11-6 libxext6 libxtst6 libxrandr2
     libxfixes3 libpulse0 libsdl2-2.0-0 libpipewire-0.3-0 libdbus-1-3 (optional: zenity).
 
@@ -33,9 +36,18 @@ Any supported platform can act as EITHER a Host OR a Viewer (full 4x4 compatibil
 - Ctrl+Shift+O        : Toggle live telemetry HUD (Enc / Net / Dec / E2E ms, FPS, FEC)
 - Ctrl+Shift+M        : Cycle remote monitors
 
-[4. Network & Security]
-- Ports: UDP 48760 (video + audio), UDP 48761 (control), TCP 48762 (authenticated file transfer).
+[4. Out-of-Band Rescue & Remote Reboot]
+- Click the `⚡` button next to any host card in the Windows Launcher, or use the top toolbar
+  `⚡ 원격 복구 / 재부팅` submenu during a live session (and `Remote Rescue` in the Ubuntu launcher).
+- CLI (Windows / macOS / Ubuntu):
+    ComputerMirror --rescue status|restart|reboot|force-reboot --target <id> (or --host <ip>)
+- Remote OS reboot is opt-in (`allow_remote_reboot = true`) and fails closed unless `auth_psk` /
+  `rescue_psk` OR explicit `allowed_peers` is configured on the host.
+
+[5. Network & Security]
+- Ports: UDP 48760 (video + audio), UDP 48761 (control), TCP 48762 (authenticated file transfer),
+  UDP 48763 (Out-of-Band Rescue: StatusPing, Host Restart, Remote OS Reboot).
 - Default policy allows ONLY private LAN (RFC 1918), Tailscale/CGNAT (100.64.0.0/10), and localhost.
 - On shared networks, set `auth_psk = "your-strong-passphrase"` in `computer-mirror.toml` (HMAC-SHA256)
   or pass via `COMPUTER_MIRROR_PSK` environment variable (prefer env/config over `--psk` CLI on shared PCs).
-- Never expose ports 48760-48762 directly to the public internet without a WireGuard/Tailscale VPN.
+- Never expose ports 48760-48763 directly to the public internet without a WireGuard/Tailscale VPN.

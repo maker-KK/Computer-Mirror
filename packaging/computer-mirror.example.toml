@@ -7,8 +7,14 @@ bind_ip = "0.0.0.0"               # 0.0.0.0 listens on LAN + Tailscale/WireGuard
 video_port = 48760
 control_port = 48761
 file_port = 48762
+rescue_port = 48763               # Out-of-Band Rescue UDP port (host restart & remote reboot)
 allowed_peers = []                # Empty = private LAN (RFC 1918) + Tailscale (100.64.0.0/10) + localhost only
 auth_psk = ""                     # Optional shared password (HMAC-SHA256 replay-protected handshake)
+allow_remote_rescue = true        # Allow authenticated StatusPing & remote Host worker restart
+allow_remote_reboot = false       # Opt-in: set true (with auth_psk or explicit allowed_peers) to allow remote OS reboot
+# rescue_psk = ""                 # Optional separate PSK for Rescue commands (defaults to auth_psk)
+# rescue_host_user = ""           # Linux rescue daemon: target desktop username (auto-detected if empty)
+# rescue_host_service = "computer-mirror-host.service" # Linux rescue daemon: systemd --user unit to restart
 codec = "auto"                    # auto (HEVC -> H.264), hevc, h264, av1
 fps = 60                          # 60 or 120
 bitrate_mbps = 20

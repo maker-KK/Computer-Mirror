@@ -1,5 +1,11 @@
-/target/
+**/target/
 /dist/
+mobile/ios/build/
+**/DerivedData/
+**/xcuserdata/
+*.xcarchive
+*.ipa
+*.xcframework
 computer-mirror.toml
 *.log
 *.bundle

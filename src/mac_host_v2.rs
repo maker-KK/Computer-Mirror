@@ -14,12 +14,17 @@ use crate::config::{AppConfig, AudioCodecChoice, CodecChoice};
 use crate::fec_transport::{packetize_frame, BitrateController};
 use crate::file_transfer::{spawn_file_server, FileServerControl};
 use crate::protocol::*;
+use crate::rescue::{
+    run_rescue_server_blocking, spawn_rescue_server, RescueBackend, RescueConfigOverrides,
+    RescueOsKind, RescueServerHandle, WorkerHealthSnapshot,
+};
 use socket2::SockRef;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -776,9 +781,329 @@ fn set_mac_status(text: &str) {
     }
 }
 
+extern "C" {
+    fn geteuid() -> u32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn mac_is_root() -> bool {
+    unsafe { geteuid() == 0 }
+}
+
+fn strip_wait_pid_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--wait-pid" {
+            i += 2;
+            continue;
+        }
+        if args[i].starts_with("--wait-pid=") {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn wait_for_pid_exit_if_requested(args: &[String]) {
+    let Some(pid) = arg_value(args, "--wait-pid").and_then(|s| s.parse::<i32>().ok()) else {
+        return;
+    };
+    if pid <= 1 || pid == std::process::id() as i32 {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if unsafe { kill(pid, 0) } != 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    std::thread::sleep(Duration::from_millis(120));
+}
+
+/// Finds running macOS `ComputerMirrorHost` / `mirror-host` streaming worker PIDs,
+/// strictly excluding our own PID and any `--rescue-daemon` process.
+fn find_mac_worker_pids() -> Vec<i32> {
+    let self_pid = std::process::id() as i32;
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-ax", "-o", "pid=,args="])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pids = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some((pid_str, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.trim().parse::<i32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        let cmdline = rest.trim();
+        let first_tok = cmdline.split_whitespace().next().unwrap_or("");
+        let base = Path::new(first_tok)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if (base == "ComputerMirrorHost" || base == "mirror-host")
+            && !cmdline.contains("--rescue-daemon")
+            && !cmdline.contains("--probe-hw")
+        {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+fn mac_console_user() -> Option<String> {
+    let out = Command::new("/usr/bin/stat")
+        .args(["-f", "%Su", "/dev/console"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let user = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if user.is_empty() || user == "root" || user == "loginwindow" {
+        None
+    } else {
+        Some(user)
+    }
+}
+
+fn mac_cmd_ok(prog: &str, args: &[&str]) -> bool {
+    Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn find_mac_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    if app_dir.extension()?.to_str()?.eq_ignore_ascii_case("app") {
+        Some(app_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+struct MacRescueBackend {
+    is_supervisor: bool,
+}
+
+impl RescueBackend for MacRescueBackend {
+    fn os_kind(&self) -> RescueOsKind {
+        RescueOsKind::MacOs
+    }
+
+    fn health_snapshot(&self) -> WorkerHealthSnapshot {
+        let alive = if self.is_supervisor {
+            !find_mac_worker_pids().is_empty()
+        } else {
+            true
+        };
+        WorkerHealthSnapshot {
+            worker_alive: alive,
+            worker_healthy: alive,
+            privileged: mac_is_root(),
+            is_supervisor: self.is_supervisor,
+        }
+    }
+
+    fn can_reboot(&self) -> bool {
+        true
+    }
+
+    fn restart_host(&self, _cfg: &AppConfig) -> Result<String, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        if self.is_supervisor {
+            for pid in find_mac_worker_pids() {
+                unsafe {
+                    let _ = kill(pid, 15);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(800));
+            for pid in find_mac_worker_pids() {
+                unsafe {
+                    let _ = kill(pid, 9);
+                }
+            }
+            if let Some(bundle) = find_mac_app_bundle(&exe) {
+                let mut cmd = if mac_is_root() {
+                    if let Some(user) = mac_console_user() {
+                        let mut c = Command::new("/usr/bin/sudo");
+                        c.args(["-u", &user, "/usr/bin/open"]);
+                        c.arg(&bundle);
+                        c
+                    } else {
+                        let mut c = Command::new("/usr/bin/open");
+                        c.arg(&bundle);
+                        c
+                    }
+                } else {
+                    let mut c = Command::new("/usr/bin/open");
+                    c.arg(&bundle);
+                    c
+                };
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Failed to relaunch {}: {e}", bundle.display()))?;
+                return Ok(format!("Relaunched {}", bundle.display()));
+            }
+            return Err("Stopped worker; relaunch Computer Mirror.app via LaunchAgent".into());
+        }
+
+        let orig_args: Vec<String> = std::env::args().skip(1).collect();
+        let mut new_args = strip_wait_pid_args(&orig_args);
+        new_args.push("--wait-pid".into());
+        new_args.push(std::process::id().to_string());
+        if let Some(bundle) = find_mac_app_bundle(&exe) {
+            Command::new("/usr/bin/open")
+                .arg("-n")
+                .arg(&bundle)
+                .arg("--args")
+                .args(&new_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed to relaunch app bundle: {e}"))?;
+        } else {
+            Command::new(&exe)
+                .args(&new_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed to respawn host: {e}"))?;
+        }
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(120));
+            unsafe { cm_mac_stop_app_loop() };
+            std::thread::sleep(Duration::from_millis(120));
+            std::process::exit(0);
+        });
+        Ok("Relaunched macOS Computer Mirror Host with --wait-pid handoff".into())
+    }
+
+    fn reboot_os(&self, force: bool, _cfg: &AppConfig) -> Result<String, String> {
+        if mac_is_root() {
+            if force && mac_cmd_ok("/sbin/reboot", &[]) {
+                return Ok("Dispatched forced macOS reboot (/sbin/reboot)".into());
+            }
+            if mac_cmd_ok("/sbin/shutdown", &["-r", "now"]) {
+                return Ok("Dispatched macOS reboot (/sbin/shutdown -r now)".into());
+            }
+            return Err("root macOS reboot command failed".into());
+        }
+        if force && mac_cmd_ok("/usr/bin/sudo", &["-n", "/sbin/reboot"]) {
+            return Ok("Dispatched forced macOS reboot via sudo".into());
+        }
+        if mac_cmd_ok("/usr/bin/sudo", &["-n", "/sbin/shutdown", "-r", "now"]) {
+            return Ok("Dispatched macOS reboot via sudo".into());
+        }
+        if mac_cmd_ok(
+            "/usr/bin/osascript",
+            &["-e", "tell application \"System Events\" to restart"],
+        ) {
+            return Ok("Dispatched macOS restart via System Events".into());
+        }
+        Err("macOS reboot requires root LaunchDaemon, NOPASSWD sudoers rule, or Automation permission".into())
+    }
+
+    fn log(&self, msg: &str) {
+        mac_log(msg);
+    }
+}
+
+fn run_mac_rescue_daemon(args: &[String]) -> io::Result<()> {
+    let cfg_path = arg_value(args, "--config").map(PathBuf::from);
+    let cfg = AppConfig::load(cfg_path.as_deref());
+    let overrides = RescueConfigOverrides {
+        config_path: cfg_path,
+        bind_ip: arg_value(args, "--bind").and_then(|s| s.parse::<Ipv4Addr>().ok()),
+        rescue_port: arg_value(args, "--rescue-port").and_then(|s| s.parse::<u16>().ok()),
+        auth_psk: arg_value(args, "--psk"),
+        rescue_psk: arg_value(args, "--rescue-psk"),
+        allow_remote_rescue: None,
+        allow_remote_reboot: if args.iter().any(|a| a == "--allow-reboot") {
+            Some(true)
+        } else {
+            None
+        },
+        loopback_only: args.iter().any(|a| a == "--loopback-test"),
+    };
+    let backend = Arc::new(MacRescueBackend {
+        is_supervisor: true,
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    run_rescue_server_blocking(cfg, overrides, backend, stop)
+}
+
+fn spawn_mac_rescue_fallback(
+    cfg: &AppConfig,
+    cfg_path: Option<&Path>,
+    cli_bind_ip: Option<Ipv4Addr>,
+    cli_psk: Option<String>,
+    loopback: bool,
+) -> Option<RescueServerHandle> {
+    let overrides = RescueConfigOverrides {
+        config_path: cfg_path.map(PathBuf::from),
+        bind_ip: cli_bind_ip,
+        auth_psk: cli_psk,
+        loopback_only: loopback,
+        ..Default::default()
+    };
+    let backend = Arc::new(MacRescueBackend {
+        is_supervisor: false,
+    });
+    match spawn_rescue_server(cfg.clone(), overrides, backend, None) {
+        Ok(h) => Some(h),
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+            mac_log(&format!(
+                "[rescue] UDP {} already served by standalone macOS rescue daemon; yielding.",
+                cfg.rescue_port
+            ));
+            None
+        }
+        Err(e) => {
+            mac_log(&format!(
+                "[rescue] Warning: failed to bind fallback Rescue UDP {}: {e}",
+                cfg.rescue_port
+            ));
+            None
+        }
+    }
+}
+
 pub fn run() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
+    if args.iter().any(|a| a == "--rescue-daemon") {
+        return run_mac_rescue_daemon(&args);
+    }
     if args.iter().any(|a| a == "--probe-hw") {
         run_probe_hw();
         return Ok(());
@@ -786,6 +1111,7 @@ pub fn run() -> io::Result<()> {
     if args.iter().any(|a| a == "--bench-encode") {
         return run_bench_encode(&args);
     }
+    wait_for_pid_exit_if_requested(&args);
 
     let cfg_path = arg_value(&args, "--config").map(PathBuf::from);
     let mut cfg = AppConfig::load(cfg_path.as_deref());
@@ -804,7 +1130,8 @@ pub fn run() -> io::Result<()> {
     if let Some(m) = arg_value(&args, "--monitor").and_then(|s| s.parse::<u8>().ok()) {
         cfg.monitor_index = m;
     }
-    if let Some(bind) = arg_value(&args, "--bind").and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+    let cli_bind = arg_value(&args, "--bind").and_then(|s| s.parse::<Ipv4Addr>().ok());
+    if let Some(bind) = cli_bind {
         cfg.bind_ip = bind;
     }
     let force_no_audio = args.iter().any(|a| a == "--no-audio");
@@ -814,8 +1141,9 @@ pub fn run() -> io::Result<()> {
     if let Some(ac) = arg_value(&args, "--audio-codec") {
         cfg.audio_codec = AudioCodecChoice::parse(&ac);
     }
-    if let Some(psk) = arg_value(&args, "--psk") {
-        cfg.auth_psk = psk;
+    let cli_psk = arg_value(&args, "--psk");
+    if let Some(ref psk) = cli_psk {
+        cfg.auth_psk = psk.clone();
     }
 
     let screen_ok = unsafe { cm_mac_screen_allowed() != 0 };
@@ -854,14 +1182,17 @@ pub fn run() -> io::Result<()> {
     unsafe { cm_mac_gpu_name(gpu_buf.as_mut_ptr(), gpu_buf.len()) };
     let gpu = unsafe { CStr::from_ptr(gpu_buf.as_ptr()).to_string_lossy() };
     mac_log(&format!(
-        "Computer Mirror v{} macOS Native Host listening on {bind_ip} (video UDP {video_port}, ctrl UDP {ctrl_port}, file TCP {}, GPU={gpu}, loopback={loopback}, psk={}, screen_ok={screen_ok}, access_ok={access_ok}, lock_on_disc={}, audio={} [{}])",
+        "Computer Mirror v{} macOS Native Host listening on {bind_ip} (video UDP {video_port}, ctrl UDP {ctrl_port}, file TCP {}, rescue UDP {}, GPU={gpu}, loopback={loopback}, psk={}, screen_ok={screen_ok}, access_ok={access_ok}, lock_on_disc={}, audio={} [{}])",
         env!("CARGO_PKG_VERSION"),
         cfg.file_port,
+        cfg.rescue_port,
         if cfg.auth_psk.is_empty() { "off" } else { "hmac-sha256" },
         cfg.lock_on_disconnect,
         cfg.audio_enabled,
         cfg.audio_codec.as_str()
     ));
+
+    let _mac_rescue = spawn_mac_rescue_fallback(&cfg, cfg_path.as_deref(), cli_bind, cli_psk, loopback);
 
     let file_stop = Arc::new(AtomicBool::new(false));
     let file_server = match spawn_file_server(

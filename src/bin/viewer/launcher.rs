@@ -1,4 +1,7 @@
 use computer_mirror::config::{AppConfig, CodecChoice, HostTarget};
+use computer_mirror::rescue::{
+    format_status_report, probe_rescue_status, send_rescue_with_fallback, RescueOp, RescueStatus,
+};
 use computer_mirror::win_viewer::probe_host_rtt;
 use std::cell::RefCell;
 use std::net::Ipv4Addr;
@@ -26,10 +29,16 @@ const WM_APP_PING_DONE: u32 = WM_APP + 10;
 const WM_APP_ACTION: u32 = WM_APP + 11;
 
 const BASE_BTN_ID: u32 = 200;
+const RESCUE_BTN_BASE: u32 = 300;
 const EDIT_BTN_BASE: u32 = 400;
 const DEL_BTN_BASE: u32 = 600;
 const BTN_ADD_HOST: u32 = 900;
 const MAX_VISIBLE_TARGETS: usize = 8;
+
+const CMD_LAUNCHER_RESCUE_STATUS: u32 = 1501;
+const CMD_LAUNCHER_RESCUE_RESTART: u32 = 1502;
+const CMD_LAUNCHER_RESCUE_REBOOT: u32 = 1503;
+const CMD_LAUNCHER_RESCUE_FORCE_REBOOT: u32 = 1504;
 
 // Host editor modal control IDs
 const ED_NAME: i32 = 1101;
@@ -55,12 +64,20 @@ enum PendingUiAction {
     Add,
     Edit(usize),
     Delete(usize),
+    Rescue(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostBadge {
+    Offline,
+    Online(u32),
+    RescueOnly(u32),
 }
 
 struct LauncherState {
     targets: Vec<HostTarget>,
     total_target_count: usize,
-    pings: Mutex<Vec<Option<u32>>>,
+    pings: Mutex<Vec<HostBadge>>,
     choice: AtomicI32,
     pending_action: Mutex<Option<PendingUiAction>>,
     closed: AtomicBool,
@@ -246,17 +263,35 @@ unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT, state: &LauncherState) {
 
     if id == BTN_ADD_HOST {
         c.panel(
-            (0, 0, 452, 42),
+            (0, 0, 496, 42),
             if pressed { 0x1e4bb8 } else { 0x275acf },
             if focused { 0x123285 } else { 0x275acf },
             9,
         );
         c.label_aligned(
             "+ 호스트 추가 (Add Host)",
-            (0, 0, 452, 42),
+            (0, 0, 496, 42),
             14,
             700,
             0xffffff,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        return;
+    }
+
+    if id >= RESCUE_BTN_BASE && id < RESCUE_BTN_BASE + MAX_VISIBLE_TARGETS as u32 {
+        c.panel(
+            (0, 0, 38, 36),
+            if pressed { 0xfef3c7 } else { 0xffffff },
+            if focused { 0xb45309 } else { 0xe0b26b },
+            8,
+        );
+        c.label_aligned(
+            "⚡",
+            (0, 0, 38, 36),
+            15,
+            700,
+            0xb45309,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
         return;
@@ -302,7 +337,13 @@ unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT, state: &LauncherState) {
     let Some(target) = state.targets.get(idx) else {
         return;
     };
-    let ping = state.pings.lock().unwrap().get(idx).copied().flatten();
+    let badge = state
+        .pings
+        .lock()
+        .unwrap()
+        .get(idx)
+        .copied()
+        .unwrap_or(HostBadge::Offline);
     let os_lower = target.os.to_ascii_lowercase();
     let (accent, tint) = if os_lower.contains("win") {
         (0x275acf, 0xe5eeff)
@@ -344,8 +385,8 @@ unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT, state: &LauncherState) {
     );
     c.label(&sub, (72, 39, 266, 20), 11, 400, 0x51647a);
 
-    match ping {
-        Some(ms) => {
+    match badge {
+        HostBadge::Online(ms) => {
             c.panel((256, 12, 80, 22), 0xe6f7ed, 0xa8e0be, 11);
             c.label_aligned(
                 &format!("● {ms} ms"),
@@ -356,7 +397,18 @@ unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT, state: &LauncherState) {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
-        None => {
+        HostBadge::RescueOnly(_ms) => {
+            c.panel((252, 12, 86, 22), 0xfff4e0, 0xe8b566, 11);
+            c.label_aligned(
+                "⚡ 복구가능",
+                (252, 12, 86, 22),
+                11,
+                700,
+                0x9a4d08,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        HostBadge::Offline => {
             c.panel((256, 12, 80, 22), 0xf1f3f5, 0xd8dee4, 11);
             c.label_aligned(
                 "대기 중",
@@ -410,7 +462,7 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
             };
             c.label_aligned(
                 &count_text,
-                (356, 46, 120, 26),
+                (400, 46, 120, 26),
                 13,
                 400,
                 0x51647a,
@@ -418,10 +470,10 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
             );
 
             let add_btn_y = if visible_count == 0 {
-                c.panel((24, 92, 452, 114), 0xffffff, 0xd3dce6, 12);
+                c.panel((24, 92, 496, 114), 0xffffff, 0xd3dce6, 12);
                 c.label_aligned(
                     "등록된 원격 호스트가 없습니다",
-                    (40, 112, 420, 28),
+                    (40, 112, 464, 28),
                     16,
                     700,
                     0x172c45,
@@ -429,7 +481,7 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 );
                 c.label_aligned(
                     "호스트 PC에서 ComputerMirrorHost를 실행한 뒤\n아래 [+ 호스트 추가] 버튼으로 IP를 등록해 주세요.",
-                    (40, 144, 420, 44),
+                    (40, 144, 464, 44),
                     12,
                     400,
                     0x51647a,
@@ -442,8 +494,8 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
 
             let foot_y = add_btn_y + 52;
             c.label(
-                "↑ ↓ 선택 · Enter 연결 · ✎ 편집 · ✕ 삭제 · Ctrl+Shift+O HUD",
-                (24, foot_y, 452, 22),
+                "↑ ↓ 선택 · Enter 연결 · ⚡ 복구/재부팅 · ✎ 편집 · ✕ 삭제",
+                (24, foot_y, 496, 22),
                 11,
                 400,
                 0x51647a,
@@ -479,6 +531,12 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             if id == BTN_ADD_HOST {
                 *(*ptr).pending_action.lock().unwrap() = Some(PendingUiAction::Add);
+                PostMessageW(w, WM_APP_ACTION, 0, 0);
+                return 0;
+            }
+            if id >= RESCUE_BTN_BASE && id < RESCUE_BTN_BASE + visible {
+                let idx = (id - RESCUE_BTN_BASE) as usize;
+                *(*ptr).pending_action.lock().unwrap() = Some(PendingUiAction::Rescue(idx));
                 PostMessageW(w, WM_APP_ACTION, 0, 0);
                 return 0;
             }
@@ -593,9 +651,9 @@ unsafe fn editor_try_build_target(
 
     let port_text = get_ctrl_text_trimmed(dlg, ED_PORT);
     let port = match port_text.parse::<u16>() {
-        Ok(p) if (1024..=65533).contains(&p) => p,
+        Ok(p) if (1024..=65532).contains(&p) => p,
         _ => {
-            error_owned(dlg, "포트는 1024~65533 범위의 숫자로 입력해 주세요.");
+            error_owned(dlg, "포트는 1024~65532 범위의 숫자로 입력해 주세요.");
             if IsWindow(dlg) != 0 {
                 SetFocus(GetDlgItem(dlg, ED_PORT));
             }
@@ -1055,6 +1113,192 @@ fn persist_targets_cleanly(targets: &[HostTarget], cfg_path: Option<&Path>) -> s
     Ok(())
 }
 
+unsafe fn show_launcher_rescue_menu(
+    hwnd: HWND,
+    row_idx: usize,
+    target: &HostTarget,
+    global_rescue_psk: &str,
+) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let items: &[(u32, Option<&str>)] = &[
+        (
+            CMD_LAUNCHER_RESCUE_STATUS,
+            Some("🔍 호스트 상태 진단 (Rescue Ping)"),
+        ),
+        (0, None),
+        (
+            CMD_LAUNCHER_RESCUE_RESTART,
+            Some("🔄 호스트 재시작 (빠른 복구 · 작업 유지)"),
+        ),
+        (0, None),
+        (
+            CMD_LAUNCHER_RESCUE_REBOOT,
+            Some("⏻ 원격 OS 재부팅 (안전 재부팅)"),
+        ),
+        (
+            CMD_LAUNCHER_RESCUE_FORCE_REBOOT,
+            Some("⚡ 원격 OS 강제 재부팅 (먹통/프리징 시)"),
+        ),
+    ];
+    for &(id, label) in items {
+        if let Some(text) = label {
+            let w = wide(text);
+            AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
+        } else {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
+    }
+
+    let btn = GetDlgItem(hwnd, (RESCUE_BTN_BASE + row_idx as u32) as i32);
+    let mut rc = RECT::default();
+    let (px, py) = if !btn.is_null() && GetWindowRect(btn, &mut rc) != 0 {
+        (rc.left, rc.bottom + 2)
+    } else {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt);
+        (pt.x, pt.y)
+    };
+
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
+        px,
+        py,
+        0,
+        hwnd,
+        null(),
+    ) as u32;
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    let op = match cmd {
+        CMD_LAUNCHER_RESCUE_STATUS => RescueOp::StatusPing,
+        CMD_LAUNCHER_RESCUE_RESTART => RescueOp::RestartHost,
+        CMD_LAUNCHER_RESCUE_REBOOT => RescueOp::RebootGraceful,
+        CMD_LAUNCHER_RESCUE_FORCE_REBOOT => RescueOp::RebootForce,
+        _ => return,
+    };
+
+    if op.is_mutating() {
+        let (title, prompt, icon) = match op {
+            RescueOp::RestartHost => (
+                "호스트 재시작 확인",
+                format!(
+                    "'{}' ({})의 ComputerMirrorHost 워커를 원격 재시작할까요?\n\n열려 있는 OS 프로그램은 유지되며 2~5초 뒤 다시 연결할 수 있습니다.",
+                    target.name, target.ip
+                ),
+                MB_ICONQUESTION,
+            ),
+            RescueOp::RebootGraceful => (
+                "원격 OS 재부팅 확인",
+                format!(
+                    "'{}' ({}) PC를 원격으로 재부팅할까요?\n\n저장하지 않은 작업은 손실될 수 있으며, 부팅 완료(약 30~90초) 후 다시 접속할 수 있습니다.",
+                    target.name, target.ip
+                ),
+                MB_ICONWARNING,
+            ),
+            RescueOp::RebootForce => (
+                "원격 OS 강제 재부팅 경고",
+                format!(
+                    "'{}' ({}) PC를 지금 즉시 강제 재부팅할까요?\n\n[주의] 응답 없는 앱/CUDA 작업을 기다리지 않고 즉시 재부팅합니다.\n저장되지 않은 모든 작업이 손실됩니다. 계속하시겠습니까?",
+                    target.name, target.ip
+                ),
+                MB_ICONWARNING,
+            ),
+            RescueOp::StatusPing => unreachable!(),
+        };
+        let ans = MessageBoxW(
+            hwnd,
+            wide(&prompt).as_ptr(),
+            wide(title).as_ptr(),
+            MB_YESNO | icon | MB_DEFBUTTON2,
+        );
+        if ans != IDYES {
+            return;
+        }
+    }
+
+    let psk = target.effective_psk(global_rescue_psk);
+    let res = send_rescue_with_fallback(
+        target.ip,
+        target.lan_ip,
+        target.port,
+        op,
+        psk,
+        Duration::from_millis(2200),
+    );
+    match res {
+        Ok((resp, rtt_ms, used_ip)) => {
+            if op == RescueOp::StatusPing {
+                let body = format_status_report(&target.name, used_ip, rtt_ms, &resp);
+                let icon = if resp.status == RescueStatus::Ok {
+                    MB_ICONINFORMATION
+                } else {
+                    MB_ICONWARNING
+                };
+                MessageBoxW(
+                    hwnd,
+                    wide(&body).as_ptr(),
+                    wide("호스트 상태 진단 (Out-of-Band Rescue)").as_ptr(),
+                    MB_OK | icon,
+                );
+            } else if resp.status == RescueStatus::Ok {
+                let extra = match op {
+                    RescueOp::RestartHost => "\n\n2~5초 뒤 호스트 카드가 온라인으로 바뀌면 다시 연결해 주세요.",
+                    RescueOp::RebootGraceful | RescueOp::RebootForce => {
+                        "\n\n부팅이 완료되면(약 30~90초) 호스트 카드가 자동으로 온라인 표시됩니다."
+                    }
+                    RescueOp::StatusPing => "",
+                };
+                let body = format!(
+                    "{} 명령이 '{}' ({})에 정상 전달되었습니다. (RTT {rtt_ms} ms)\n\n응답: {}{extra}",
+                    op.label_ko(),
+                    target.name,
+                    used_ip,
+                    resp.message
+                );
+                MessageBoxW(
+                    hwnd,
+                    wide(&body).as_ptr(),
+                    wide("원격 복구 명령 전달 완료").as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            } else {
+                let body = format!(
+                    "'{}' ({})에서 {} 요청이 거부되었습니다.\n\n상태: {:?} ({})\n사유: {}",
+                    target.name,
+                    used_ip,
+                    op.label_ko(),
+                    resp.status,
+                    resp.status.label_ko(),
+                    resp.message
+                );
+                MessageBoxW(
+                    hwnd,
+                    wide(&body).as_ptr(),
+                    wide("원격 복구 거부됨").as_ptr(),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
+        Err(e) => {
+            error_owned(
+                hwnd,
+                &format!(
+                    "'{}' ({}) {} 실패:\n\n{e}",
+                    target.name,
+                    target.ip,
+                    op.label_ko()
+                ),
+            );
+        }
+    }
+}
+
 fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherExit {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1090,7 +1334,7 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
         let state = Arc::new(LauncherState {
             targets: visible_targets.clone(),
             total_target_count: remote_indices.len(),
-            pings: Mutex::new(vec![None; visible_count]),
+            pings: Mutex::new(vec![HostBadge::Offline; visible_count]),
             choice: AtomicI32::new(-1),
             pending_action: Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -1108,7 +1352,7 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
         let mut bounds = RECT {
             left: 0,
             top: 0,
-            right: scale(500, dpi),
+            right: scale(544, dpi),
             bottom: scale(client_h, dpi),
         };
         AdjustWindowRectEx(&mut bounds, style, 0, 0);
@@ -1156,9 +1400,23 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
             CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("편집").as_ptr(),
+                wide("복구").as_ptr(),
                 WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
                 scale(396, dpi),
+                scale(y_pos + 18, dpi),
+                scale(38, dpi),
+                scale(36, dpi),
+                hwnd,
+                (RESCUE_BTN_BASE + i as u32) as _,
+                instance,
+                null(),
+            );
+            CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide("편집").as_ptr(),
+                WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+                scale(440, dpi),
                 scale(y_pos + 18, dpi),
                 scale(38, dpi),
                 scale(36, dpi),
@@ -1172,7 +1430,7 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                 wide("BUTTON").as_ptr(),
                 wide("삭제").as_ptr(),
                 WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
-                scale(438, dpi),
+                scale(484, dpi),
                 scale(y_pos + 18, dpi),
                 scale(38, dpi),
                 scale(36, dpi),
@@ -1190,7 +1448,7 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
             WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
             scale(24, dpi),
             scale(add_btn_y, dpi),
-            scale(452, dpi),
+            scale(496, dpi),
             scale(42, dpi),
             hwnd,
             BTN_ADD_HOST as _,
@@ -1205,18 +1463,37 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
             SetFocus(GetDlgItem(hwnd, BTN_ADD_HOST as i32));
         }
 
-        // Background non-blocking parallel probe for online/RTT badges.
+        // Background non-blocking parallel probe for online/RTT & Rescue-only badges.
+        let global_rescue_psk_for_probe = cfg.effective_rescue_psk().to_owned();
         for (i, target) in visible_targets.iter().cloned().enumerate() {
             let probe_state = state.clone();
+            let rescue_psk_owned = target
+                .effective_psk(&global_rescue_psk_for_probe)
+                .to_owned();
             std::thread::spawn(move || {
-                let probe_once = |t: &HostTarget| -> Option<u32> {
-                    t.lan_ip
+                let probe_once = |t: &HostTarget| -> HostBadge {
+                    if let Some(ms) = t
+                        .lan_ip
                         .and_then(|lan| probe_host_rtt(lan, t.port, Duration::from_millis(120)))
                         .or_else(|| probe_host_rtt(t.ip, t.port, Duration::from_millis(350)))
+                    {
+                        return HostBadge::Online(ms);
+                    }
+                    // Host worker did not answer UDP 48761 -> probe Out-of-Band Rescue (UDP 48763)!
+                    if let Some((_, rtt, _)) = probe_rescue_status(
+                        t.ip,
+                        t.lan_ip,
+                        t.port,
+                        &rescue_psk_owned,
+                        Duration::from_millis(450),
+                    ) {
+                        return HostBadge::RescueOnly(rtt);
+                    }
+                    HostBadge::Offline
                 };
-                let publish = |rtt: Option<u32>| {
+                let publish = |badge: HostBadge| {
                     if let Some(slot) = probe_state.pings.lock().unwrap().get_mut(i) {
-                        *slot = rtt;
+                        *slot = badge;
                     }
                     let guard = probe_state.hwnd.lock().unwrap();
                     if let Some(raw_hwnd) = *guard {
@@ -1226,7 +1503,7 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
 
                 let mut best = probe_once(&target);
                 publish(best);
-                if best.is_some() {
+                if let HostBadge::Online(mut best_ms) = best {
                     for _ in 0..2 {
                         for _ in 0..2 {
                             if probe_state.closed.load(Ordering::Acquire) {
@@ -1234,8 +1511,9 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                             }
                             std::thread::sleep(Duration::from_millis(60));
                         }
-                        if let Some(ms) = probe_once(&target) {
-                            best = Some(best.map_or(ms, |prev| prev.min(ms)));
+                        if let HostBadge::Online(ms) = probe_once(&target) {
+                            best_ms = best_ms.min(ms);
+                            best = HostBadge::Online(best_ms);
                             publish(best);
                         }
                     }
@@ -1248,8 +1526,8 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
-                    let rtt = probe_once(&target);
-                    publish(rtt);
+                    let badge = probe_once(&target);
+                    publish(badge);
                 }
             });
         }
@@ -1333,6 +1611,18 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                             }
                         }
                     }
+                    Some(PendingUiAction::Rescue(row_idx)) => {
+                        if let Some(&idx) = visible_indices.get(row_idx) {
+                            if let Some(target) = cfg.targets.get(idx) {
+                                show_launcher_rescue_menu(
+                                    hwnd,
+                                    row_idx,
+                                    target,
+                                    cfg.effective_rescue_psk(),
+                                );
+                            }
+                        }
+                    }
                     None => {}
                 }
                 continue;
@@ -1367,6 +1657,7 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                     }
                     VK_RETURN
                         if (id >= BASE_BTN_ID && id < BASE_BTN_ID + count)
+                            || (id >= RESCUE_BTN_BASE && id < RESCUE_BTN_BASE + count)
                             || (id >= EDIT_BTN_BASE && id < EDIT_BTN_BASE + count)
                             || (id >= DEL_BTN_BASE && id < DEL_BTN_BASE + count)
                             || id == BTN_ADD_HOST =>

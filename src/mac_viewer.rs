@@ -9,7 +9,10 @@
 
 use crate::audio::{AudioJitterBuffer, AUDIO_FRAME_I16_COUNT};
 use crate::config::{AppConfig, CodecChoice, HostTarget};
+use crate::desktop_ai::{launch_or_focus_desktop_ai, ViewerAiBridge, ViewerBridgeHandler};
 use crate::file_transfer::{default_local_download_dir, format_bytes, TransferProgress};
+use crate::mobile_ai::{execute_action_via_viewer, ParsedAiAction};
+use crate::mobile_ws::json_escape;
 use crate::protocol::{fnv1a_64, ClipboardFormat, KeyEvent, VideoCodec};
 use crate::viewer_core::{
     probe_host_rtt, resolve_host_switch, CoreViewerOptions, HostSwitchAction, ViewerCoreSession,
@@ -20,7 +23,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CM_MAC_ACT_TOGGLE_CONTROL: u32 = 1;
@@ -30,6 +33,7 @@ const CM_MAC_ACT_SWITCH_MONITOR: u32 = 4;
 const CM_MAC_ACT_UPLOAD_FILES: u32 = 5;
 const CM_MAC_ACT_DOWNLOAD_FILES: u32 = 6;
 const CM_MAC_ACT_TOGGLE_FULLSCR: u32 = 7;
+const CM_MAC_ACT_TOGGLE_AI: u32 = 8;
 const CM_MAC_ACT_SWITCH_HOST_TOGGLE: u32 = 100;
 const CM_MAC_ACT_SWITCH_HOST_PREV: u32 = 101;
 const CM_MAC_ACT_SWITCH_HOST_NEXT: u32 = 102;
@@ -63,6 +67,13 @@ extern "C" {
         out_h: *mut u32,
     ) -> *mut c_void;
     fn cm_mac_pixel_buffer_release(pb: *mut c_void);
+    fn cm_mac_pixel_buffer_to_jpeg(
+        pb: *mut c_void,
+        max_w: u32,
+        quality: f32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> u8;
 
     fn cm_mac_audio_player_create() -> *mut c_void;
     fn cm_mac_audio_player_push(p: *mut c_void, samples: *const i16, count: usize);
@@ -149,6 +160,72 @@ struct MacUiCtx {
     current_target_idx: Option<usize>,
     previous_target_idx: Option<usize>,
     switch_target: Mutex<Option<usize>>,
+    ai_snapshot_pending: AtomicBool,
+    ai_snapshot_req: Mutex<Option<mpsc::SyncSender<Result<Vec<u8>, String>>>>,
+}
+
+struct MacViewerAiHandler {
+    ctx: Arc<MacUiCtx>,
+    host_name: String,
+}
+
+impl ViewerBridgeHandler for MacViewerAiHandler {
+    fn info_json(&self) -> String {
+        let host_os = self
+            .ctx
+            .current_target_idx
+            .and_then(|i| self.ctx.targets.get(i))
+            .map(|t| t.os.clone())
+            .unwrap_or_else(|| {
+                if self.ctx.state.is_macos_host() {
+                    "macOS".into()
+                } else {
+                    "Windows".into()
+                }
+            });
+        let connected = self.ctx.state.telemetry.connected.load(Ordering::Relaxed);
+        let control = self.ctx.state.control_enabled.load(Ordering::Relaxed);
+        format!(
+            "{{\"ok\":true,\"host_name\":\"{}\",\"host_os\":\"{}\",\"connected\":{connected},\"control_enabled\":{control}}}",
+            json_escape(&self.host_name),
+            json_escape(&host_os),
+        )
+    }
+
+    fn capture_snapshot_jpeg(&self) -> Result<Vec<u8>, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        *self.ctx.ai_snapshot_req.lock().unwrap() = Some(tx);
+        self.ctx.ai_snapshot_pending.store(true, Ordering::Release);
+        self.ctx.state.request_idr();
+        match rx.recv_timeout(Duration::from_millis(2500)) {
+            Ok(res) => res,
+            Err(_) => {
+                self.ctx.ai_snapshot_pending.store(false, Ordering::Release);
+                let _ = self.ctx.ai_snapshot_req.lock().unwrap().take();
+                Err("macOS 뷰어 스냅샷 대기 시간 초과".into())
+            }
+        }
+    }
+
+    fn execute_action(&self, act: &ParsedAiAction) -> Result<String, String> {
+        if !self.ctx.state.control_enabled.load(Ordering::Relaxed) {
+            return Err("뷰어가 '보기 전용' 모드입니다. F8을 눌러 조작 모드로 전환해 주세요.".into());
+        }
+        execute_action_via_viewer(&self.ctx.state, act);
+        Ok(act.action.clone())
+    }
+
+    fn release_all(&self) {
+        self.ctx.state.release_all();
+    }
+
+    fn set_overlay_banner(&self, text: &str) {
+        if text.trim().is_empty() {
+            *self.ctx.file_status.lock().unwrap() = None;
+        } else {
+            self.ctx.set_file_banner(text.to_owned());
+        }
+    }
 }
 
 impl MacUiCtx {
@@ -378,6 +455,10 @@ extern "C" fn cb_action(raw: *mut c_void, action_id: u32) {
         CM_MAC_ACT_DOWNLOAD_FILES => {
             ctx.start_download_picker();
         }
+        CM_MAC_ACT_TOGGLE_AI => {
+            ctx.state.release_all();
+            launch_or_focus_desktop_ai(true);
+        }
         CM_MAC_ACT_SWITCH_HOST_TOGGLE
         | CM_MAC_ACT_SWITCH_HOST_PREV
         | CM_MAC_ACT_SWITCH_HOST_NEXT
@@ -604,7 +685,18 @@ pub fn run_mac_viewer(opts: CoreViewerOptions) -> io::Result<ViewerExit> {
         current_target_idx: opts.current_target_idx,
         previous_target_idx: opts.previous_target_idx,
         switch_target: Mutex::new(None),
+        ai_snapshot_pending: AtomicBool::new(false),
+        ai_snapshot_req: Mutex::new(None),
     });
+
+    let _ai_bridge = if !headless {
+        ViewerAiBridge::start(Arc::new(MacViewerAiHandler {
+            ctx: ui_ctx.clone(),
+            host_name: opts.host_name.clone(),
+        }))
+    } else {
+        None
+    };
 
     // Pin a boxed Arc clone for Objective-C callbacks (freed after window is destroyed).
     let raw_ctx: *mut Arc<MacUiCtx> = Box::into_raw(Box::new(ui_ctx.clone()));
@@ -811,6 +903,24 @@ pub fn run_mac_viewer(opts: CoreViewerOptions) -> io::Result<ViewerExit> {
                 }
 
                 if !latest_pb.is_null() {
+                    if dec_ctx.ai_snapshot_pending.swap(false, Ordering::AcqRel) {
+                        if let Some(tx) = dec_ctx.ai_snapshot_req.lock().unwrap().take() {
+                            let mut jptr: *mut u8 = std::ptr::null_mut();
+                            let mut jlen: usize = 0;
+                            let ok = unsafe {
+                                cm_mac_pixel_buffer_to_jpeg(
+                                    latest_pb, 1280, 0.74, &mut jptr, &mut jlen,
+                                )
+                            };
+                            if ok != 0 && !jptr.is_null() && jlen > 0 {
+                                let jpg = unsafe { std::slice::from_raw_parts(jptr, jlen).to_vec() };
+                                unsafe { cm_mac_free(jptr.cast()) };
+                                let _ = tx.send(Ok(jpg));
+                            } else {
+                                let _ = tx.send(Err("CoreImage JPEG 인코딩 실패".into()));
+                            }
+                        }
+                    }
                     if let Some(ref w) = *dec_ctx.win.lock().unwrap() {
                         unsafe { cm_mac_viewer_present(w.0, latest_pb) };
                     } else {

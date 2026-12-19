@@ -10,6 +10,7 @@
 
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/QuartzCore.h>
@@ -408,6 +409,44 @@ void cm_mac_pixel_buffer_release(void *pb) {
     }
 }
 
+uint8_t cm_mac_pixel_buffer_to_jpeg(
+    void *pb,
+    uint32_t max_w,
+    float quality,
+    uint8_t **out_ptr,
+    size_t *out_len
+) {
+    if (!pb || !out_ptr || !out_len) return 0;
+    *out_ptr = NULL;
+    *out_len = 0;
+    @autoreleasepool {
+        CIImage *img = [CIImage imageWithCVPixelBuffer:(CVPixelBufferRef)pb];
+        if (!img) return 0;
+        CGRect ext = img.extent;
+        if (max_w > 0 && ext.size.width > (CGFloat)max_w) {
+            CGFloat scale = (CGFloat)max_w / ext.size.width;
+            img = [img imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+        }
+        static CIContext *s_ci_ctx = nil;
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+            s_ci_ctx = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer: @NO}];
+        });
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) return 0;
+        NSDictionary *opts = @{(id)kCGImageDestinationLossyCompressionQuality: @(quality)};
+        NSData *jpg = [s_ci_ctx JPEGRepresentationOfImage:img colorSpace:cs options:opts];
+        CGColorSpaceRelease(cs);
+        if (!jpg || jpg.length == 0) return 0;
+        uint8_t *buf = (uint8_t *)malloc(jpg.length);
+        if (!buf) return 0;
+        memcpy(buf, jpg.bytes, jpg.length);
+        *out_ptr = buf;
+        *out_len = jpg.length;
+        return 1;
+    }
+}
+
 // ============================================================================
 // 2. Native macOS 48 kHz Stereo AudioQueue Playback (Zero Virtual Drivers)
 // ============================================================================
@@ -661,6 +700,7 @@ typedef struct CmMacViewerCallbacks {
 #define CM_MAC_ACT_UPLOAD_FILES        5
 #define CM_MAC_ACT_DOWNLOAD_FILES      6
 #define CM_MAC_ACT_TOGGLE_FULLSCR      7
+#define CM_MAC_ACT_TOGGLE_AI           8
 #define CM_MAC_ACT_SWITCH_HOST_TOGGLE  100
 #define CM_MAC_ACT_SWITCH_HOST_PREV    101
 #define CM_MAC_ACT_SWITCH_HOST_NEXT    102
@@ -869,6 +909,10 @@ typedef struct CmMacViewerCallbacks {
         }
         if (kc == 17) { // T -> File Upload
             if (!ev.isARepeat && self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_UPLOAD_FILES);
+            return YES;
+        }
+        if (kc == 34) { // I -> AI Assistant
+            if (!ev.isARepeat && self.cbs.on_action) self.cbs.on_action(self.cbs.ctx, CM_MAC_ACT_TOGGLE_AI);
             return YES;
         }
     }
@@ -1088,6 +1132,7 @@ CmMacViewerWindow *cm_mac_viewer_create(
             {"Control/View",   CM_MAC_ACT_TOGGLE_CONTROL, 102},
             {"Monitor",        CM_MAC_ACT_SWITCH_MONITOR,  74},
             {"HUD",            CM_MAC_ACT_TOGGLE_HUD,      56},
+            {"✨ AI",          CM_MAC_ACT_TOGGLE_AI,       62},
             {"Fullscreen",     CM_MAC_ACT_TOGGLE_FULLSCR,  86},
         };
         for (size_t i = 0; i < sizeof(btns) / sizeof(btns[0]); i++) {

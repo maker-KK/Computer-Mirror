@@ -7,13 +7,18 @@
 //!
 //! Licensed under either of Apache License, Version 2.0 or MIT license at your option.
 
+pub mod agent_ipc;
 pub mod audio;
 pub mod auth;
 pub mod config;
+pub mod desktop_ai;
 pub mod fec;
 pub mod fec_transport;
 pub mod file_transfer;
+pub mod mobile_ai;
+pub mod mobile_ws;
 pub mod protocol;
+pub mod rescue;
 pub mod viewer_core;
 
 // Native v2 macOS Host & Viewer (ScreenCaptureKit + VideoToolbox + AudioToolbox + AppKit).
@@ -25,6 +30,8 @@ pub mod mac_viewer;
 // Native v2 Ubuntu/Linux Host & Viewer (X11/Wayland + libavcodec HW + PulseAudio + SDL2).
 #[cfg(target_os = "linux")]
 pub mod linux_host;
+#[cfg(target_os = "linux")]
+pub mod linux_rescue;
 #[cfg(target_os = "linux")]
 pub mod linux_viewer;
 

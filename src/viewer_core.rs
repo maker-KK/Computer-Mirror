@@ -666,7 +666,7 @@ fn run_control_loop(
     let mut jitter_us = 1_000.0f64;
     let mut last_cursor_seq = 0u32;
     let mut last_established_session_id: Option<u64> = None;
-    let mut incoming_clip: Option<(ClipboardMeta, Vec<Option<Vec<u8>>>, usize)> = None;
+    let mut incoming_clip = ClipboardReassembler::new();
     let mut buf = [0u8; 2048];
 
     while state.running.load(Ordering::Acquire) {
@@ -848,44 +848,18 @@ fn run_control_loop(
             }
             CtrlOp::ClipboardMeta => {
                 if let Some(nonce) = current_nonce {
-                    if let Some(meta) = ClipboardMeta::decode(body, &nonce) {
-                        if (meta.total_len as usize) <= CLIPBOARD_MAX_BYTES && meta.total_len > 0 {
-                            let chunks = ((meta.total_len as usize) + CLIPBOARD_CHUNK_SIZE - 1)
-                                / CLIPBOARD_CHUNK_SIZE;
-                            incoming_clip = Some((meta, vec![None; chunks], 0));
-                        }
+                    if incoming_clip.on_meta(body, &nonce) {
                         last_host_activity = Instant::now();
                     }
                 }
             }
             CtrlOp::ClipboardChunk => {
                 if let Some(nonce) = current_nonce {
-                    if body.len() > 24 && body[0..16] == nonce {
-                        let tid = u32::from_be_bytes(body[16..20].try_into().unwrap());
-                        let idx = u32::from_be_bytes(body[20..24].try_into().unwrap()) as usize;
-                        if let Some((meta, ref mut slots, ref mut filled)) = incoming_clip {
-                            if meta.transfer_id == tid
-                                && idx < slots.len()
-                                && slots[idx].is_none()
-                            {
-                                slots[idx] = Some(body[24..].to_vec());
-                                *filled += 1;
-                                if *filled == slots.len() {
-                                    let mut full = Vec::with_capacity(meta.total_len as usize);
-                                    for s in slots.iter() {
-                                        if let Some(b) = s {
-                                            full.extend_from_slice(b);
-                                        }
-                                    }
-                                    full.truncate(meta.total_len as usize);
-                                    if fnv1a_64(&full) == meta.hash64
-                                        && state.control_enabled.load(Ordering::Relaxed)
-                                    {
-                                        *state.incoming_clipboard.lock().unwrap() =
-                                            Some((meta.format, full));
-                                    }
-                                    incoming_clip = None;
-                                }
+                    let (valid_nonce, completed) = incoming_clip.on_chunk(body, &nonce);
+                    if valid_nonce {
+                        if let Some((format, full)) = completed {
+                            if state.control_enabled.load(Ordering::Relaxed) {
+                                *state.incoming_clipboard.lock().unwrap() = Some((format, full));
                             }
                         }
                         last_host_activity = Instant::now();

@@ -11,6 +11,9 @@ use crate::audio::{AudioJitterBuffer, AUDIO_FRAME_I16_COUNT};
 use crate::config::{AppConfig, CodecChoice, HostTarget};
 use crate::file_transfer::{format_bytes, TransferProgress};
 use crate::protocol::{ClipboardFormat, KeyEvent, VideoCodec};
+use crate::rescue::{
+    format_status_report, probe_rescue_status, send_rescue_with_fallback, RescueOp, RescueStatus,
+};
 use crate::viewer_core::{
     probe_host_rtt, resolve_host_switch, CoreViewerOptions, HostSwitchAction, ViewerCoreSession,
     ViewerCoreState, ViewerExit, ViewerWindowState,
@@ -339,9 +342,19 @@ fn choose_host_zenity(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<us
                     .lan_ip
                     .and_then(|lan| probe_host_rtt(lan, t.port, Duration::from_millis(100)))
                     .or_else(|| probe_host_rtt(t.ip, t.port, Duration::from_millis(200)));
-                let status = rtt
-                    .map(|ms| format!("Online ({ms} ms)"))
-                    .unwrap_or_else(|| "Idle/Offline".into());
+                let status = if let Some(ms) = rtt {
+                    format!("Online ({ms} ms)")
+                } else if let Some((_, rms, _)) = probe_rescue_status(
+                    t.ip,
+                    t.lan_ip,
+                    t.port,
+                    t.effective_psk(cfg.effective_rescue_psk()),
+                    Duration::from_millis(300),
+                ) {
+                    format!("Rescue Online ({rms} ms)")
+                } else {
+                    "Idle/Offline".into()
+                };
                 cmd.args([
                     row.to_string(),
                     t.name.clone(),
@@ -350,6 +363,7 @@ fn choose_host_zenity(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<us
                     status,
                 ]);
             }
+            cmd.args(["RESCUE", "Remote Rescue / Reboot Host...", "-", "-", "-"]);
             cmd.args(["ADD", "+ Add New Host", "-", "-", "-"]);
             let Ok(out) = cmd.output() else {
                 return None;
@@ -358,6 +372,10 @@ fn choose_host_zenity(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<us
                 return None;
             }
             let sel = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if sel == "RESCUE" {
+                run_zenity_rescue_flow(cfg, &remote_indices);
+                continue;
+            }
             if sel != "ADD" {
                 if let Ok(row) = sel.parse::<usize>() {
                     if let Some(&real_idx) = remote_indices.get(row) {
@@ -428,6 +446,124 @@ fn choose_host_zenity(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> Option<us
         disk.targets = cfg.targets.clone();
         let _ = disk.save(cfg_path);
         return Some(cfg.targets.len() - 1);
+    }
+}
+
+fn run_zenity_rescue_flow(cfg: &AppConfig, remote_indices: &[usize]) {
+    let mut pick = Command::new("zenity");
+    pick.args([
+        "--list",
+        "--title=Remote Rescue · Computer Mirror v2.0",
+        "--text=Select target host for Out-of-Band Rescue / Reboot:",
+        "--column=ID",
+        "--column=Name",
+        "--column=IP",
+        "--width=520",
+        "--height=320",
+        "--",
+    ]);
+    for (row, &real_idx) in remote_indices.iter().enumerate() {
+        let t = &cfg.targets[real_idx];
+        pick.args([row.to_string(), t.name.clone(), t.ip.to_string()]);
+    }
+    let Ok(out) = pick.output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let Ok(row) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>() else {
+        return;
+    };
+    let Some(&real_idx) = remote_indices.get(row) else {
+        return;
+    };
+    let t = &cfg.targets[real_idx];
+
+    let Ok(act_out) = Command::new("zenity")
+        .args([
+            "--list",
+            "--title=Remote Rescue Action",
+            &format!("--text=Target: {} ({})", t.name, t.ip),
+            "--column=Action",
+            "--column=Description",
+            "--width=540",
+            "--height=280",
+            "--",
+            "status",
+            "Check Host & Rescue Daemon Status (Ping)",
+            "restart",
+            "Restart Host Worker (keeps OS apps open)",
+            "reboot",
+            "Remote OS Reboot (Graceful)",
+            "force-reboot",
+            "Emergency Forced OS Reboot (unresponsive host)",
+        ])
+        .output()
+    else {
+        return;
+    };
+    if !act_out.status.success() {
+        return;
+    }
+    let Some(op) = RescueOp::parse_cli(&String::from_utf8_lossy(&act_out.stdout)) else {
+        return;
+    };
+
+    if op.is_mutating() {
+        let confirmed = Command::new("zenity")
+            .args([
+                "--question",
+                "--title=Confirm Remote Rescue",
+                &format!(
+                    "--text=Execute '{}' on {} ({})?",
+                    op.label_ko(),
+                    t.name,
+                    t.ip
+                ),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !confirmed {
+            return;
+        }
+    }
+
+    let psk = t.effective_psk(cfg.effective_rescue_psk());
+    match send_rescue_with_fallback(
+        t.ip,
+        t.lan_ip,
+        t.port,
+        op,
+        psk,
+        Duration::from_millis(2200),
+    ) {
+        Ok((resp, rtt_ms, used_ip)) => {
+            let text = if op == RescueOp::StatusPing {
+                format_status_report(&t.name, used_ip, rtt_ms, &resp)
+            } else {
+                format!(
+                    "{} -> {} ({used_ip}, {rtt_ms} ms)\nStatus: {:?} ({})\n{}",
+                    op.label_ko(),
+                    t.name,
+                    resp.status,
+                    resp.status.label_ko(),
+                    resp.message
+                )
+            };
+            let flag = if resp.status == RescueStatus::Ok {
+                "--info"
+            } else {
+                "--warning"
+            };
+            let _ = Command::new("zenity")
+                .args([flag, "--title=Remote Rescue Result", &format!("--text={text}")])
+                .status();
+        }
+        Err(e) => {
+            show_error_linux(&format!("{} ({}) {} failed:\n{e}", t.name, t.ip, op.label_ko()));
+        }
     }
 }
 

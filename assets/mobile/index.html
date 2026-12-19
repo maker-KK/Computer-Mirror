@@ -1,0 +1,871 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Computer Mirror · Mobile Skydive</title>
+  <style>
+    :root {
+      --bg-light: #f4f6f9;
+      --bg-dark: #090b10;
+      --surface-light: #ffffff;
+      --surface-dark: #131720;
+      --surface-alt-light: #e9eef5;
+      --surface-alt-dark: #1d2331;
+      --text-light: #0f172a;
+      --text-dark: #f1f5f9;
+      --muted-light: #475569;
+      --muted-dark: #94a3b8;
+      --border-light: rgba(15, 23, 42, 0.14);
+      --border-dark: rgba(241, 245, 249, 0.14);
+      --accent-light: #0284c7;
+      --accent-dark: #38bdf8;
+      --danger: #ef4444;
+      --danger-press: #dc2626;
+      --warn: #f59e0b;
+      --ok: #10b981;
+
+      --bg: var(--bg-dark);
+      --surface: var(--surface-dark);
+      --surface-alt: var(--surface-alt-dark);
+      --text: var(--text-dark);
+      --muted: var(--muted-dark);
+      --border: var(--border-dark);
+      --accent: var(--accent-dark);
+      --target-size: 24px;
+      --scroll-pad-bottom: calc(9.5rem + env(safe-area-inset-bottom, 0px));
+      color-scheme: dark light;
+      scrollbar-color: var(--muted) var(--surface);
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: var(--bg-light);
+        --surface: var(--surface-light);
+        --surface-alt: var(--surface-alt-light);
+        --text: var(--text-light);
+        --muted: var(--muted-light);
+        --border: var(--border-light);
+        --accent: var(--accent-light);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+      }
+    }
+
+    @supports not (scrollbar-color: auto) {
+      .scroller { scrollbar-width: auto; }
+      .scroller::-webkit-scrollbar { width: 8px; height: 8px; }
+      .scroller::-webkit-scrollbar-thumb { background: var(--muted); border-radius: 99px; }
+      .scroller::-webkit-scrollbar-track { background: var(--surface); }
+    }
+
+    @media (pointer: coarse) {
+      :root { --target-size: 44px; }
+    }
+
+    * { box-sizing: border-box; }
+    html {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      scroll-padding-bottom: var(--scroll-pad-bottom);
+      -webkit-tap-highlight-color: transparent;
+    }
+    body {
+      margin: 0;
+      min-block-size: 100dvh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      color: var(--text);
+      overflow-wrap: break-word;
+    }
+    h1, h2, h3 { text-wrap: balance; margin: 0; }
+    p, li { text-wrap: pretty; margin: 0; }
+
+    :where(button, select, input, textarea) {
+      font: inherit;
+      color: inherit;
+      min-block-size: var(--target-size);
+      min-inline-size: var(--target-size);
+    }
+
+    .visually-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    /* PIN Lock Screen */
+    #login-screen {
+      flex: 1;
+      display: grid;
+      place-items: center;
+      padding: max(1.5rem, env(safe-area-inset-top, 0px)) max(1rem, env(safe-area-inset-right, 0px)) max(1.5rem, env(safe-area-inset-bottom, 0px)) max(1rem, env(safe-area-inset-left, 0px));
+    }
+    .login-card {
+      width: min(100%, 24rem);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 1rem;
+      padding: 1.5rem;
+      display: grid;
+      gap: 1rem;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    }
+    .login-card h1 { font-size: 1.25rem; font-weight: 700; }
+    .login-sub { font-size: 0.9rem; color: var(--muted); }
+    .pin-input {
+      width: 100%;
+      padding: 0.65rem 0.9rem;
+      border-radius: 0.75rem;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      font-size: 1.5rem;
+      letter-spacing: 0.35em;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+    }
+    .btn-primary {
+      border: 0;
+      border-radius: 0.75rem;
+      padding: 0.65rem 1rem;
+      background: var(--accent);
+      color: #06121d;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .err-text { font-size: 0.85rem; color: var(--danger); min-block-size: 1.2em; }
+
+    /* Main Workspace */
+    #app {
+      display: none;
+      flex: 1;
+      flex-direction: column;
+      min-block-size: 100dvh;
+      container: viewer / inline-size;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.45rem;
+      padding: max(0.45rem, env(safe-area-inset-top, 0px)) max(0.6rem, env(safe-area-inset-right, 0px)) 0.45rem max(0.6rem, env(safe-area-inset-left, 0px));
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      z-index: 10;
+    }
+    .topbar > :not(button, select, input, label) { min-inline-size: 0; }
+    .host-select {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 0.6rem;
+      padding: 0.35rem 0.55rem;
+      font-weight: 600;
+      font-size: 0.88rem;
+      flex: 1 1 8.5rem;
+      max-inline-size: 14rem;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.3rem 0.6rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      font-size: 0.78rem;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .dot {
+      width: 0.5rem;
+      height: 0.5rem;
+      border-radius: 999px;
+      background: var(--muted);
+    }
+    .dot.ok { background: var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--danger); }
+
+    .chip-btn {
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      border-radius: 0.6rem;
+      padding: 0.35rem 0.6rem;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .chip-btn[aria-pressed="true"] {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.2);
+    }
+
+    /* Live Viewport */
+    .stage {
+      position: relative;
+      flex: 1;
+      display: grid;
+      place-items: center;
+      background: #000;
+      min-block-size: 14rem;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #video-canvas, #video-img {
+      max-inline-size: 100%;
+      max-block-size: 100%;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+    #video-img { display: none; }
+    .crosshair {
+      position: absolute;
+      width: 28px;
+      height: 28px;
+      border: 2px solid var(--accent);
+      border-radius: 999px;
+      box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.25);
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.18s ease, left 0.15s ease, top 0.15s ease;
+    }
+    .crosshair.active { opacity: 1; }
+    .crosshair.live { border-color: var(--danger); box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.28); }
+    .stage-hint {
+      position: absolute;
+      inset-block-start: 0.6rem;
+      inset-inline-start: 0.6rem;
+      padding: 0.25rem 0.55rem;
+      border-radius: 0.45rem;
+      background: rgba(0, 0, 0, 0.65);
+      color: #f8fafc;
+      font-size: 0.72rem;
+      pointer-events: none;
+    }
+
+    /* Quick Remote Keys Drawer */
+    .keys-bar {
+      display: none;
+      flex-direction: column;
+      gap: 0.4rem;
+      padding: 0.45rem max(0.6rem, env(safe-area-inset-right, 0px)) 0.45rem max(0.6rem, env(safe-area-inset-left, 0px));
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+    }
+    .keys-bar.open { display: flex; }
+    .keys-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+    .text-type-form {
+      display: flex;
+      gap: 0.4rem;
+      align-items: center;
+    }
+    .text-input {
+      flex: 1;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      border-radius: 0.65rem;
+      padding: 0.45rem 0.7rem;
+      font-size: 0.95rem;
+    }
+
+    /* Bottom AI Dock */
+    .ai-dock {
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+      padding: 0.5rem max(0.6rem, env(safe-area-inset-right, 0px)) max(0.65rem, env(safe-area-inset-bottom, 0px)) max(0.6rem, env(safe-area-inset-left, 0px));
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      z-index: 10;
+    }
+    .ai-log {
+      font-size: 0.8rem;
+      color: var(--muted);
+      background: var(--surface-alt);
+      border-radius: 0.5rem;
+      padding: 0.35rem 0.55rem;
+      border: 1px solid var(--border);
+      max-block-size: 4.5rem;
+      overflow-y: auto;
+    }
+    .ai-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+      align-items: center;
+    }
+    .mode-badge {
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.3rem 0.65rem;
+      font-size: 0.78rem;
+      font-weight: 700;
+      cursor: pointer;
+      background: rgba(245, 158, 11, 0.16);
+      color: #fcd34d;
+    }
+    .mode-badge.live {
+      background: rgba(239, 68, 68, 0.22);
+      border-color: rgba(239, 68, 68, 0.65);
+      color: #fecaca;
+    }
+    .ai-form {
+      display: flex;
+      gap: 0.4rem;
+      align-items: center;
+    }
+    .btn-stop {
+      border: 0;
+      border-radius: 0.65rem;
+      padding: 0.5rem 0.85rem;
+      background: var(--danger);
+      color: #fff;
+      font-weight: 800;
+      letter-spacing: 0.03em;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-stop:active { background: var(--danger-press); }
+    .btn-send {
+      border: 0;
+      border-radius: 0.65rem;
+      padding: 0.5rem 0.85rem;
+      background: var(--accent);
+      color: #06121d;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    @container viewer (inline-size > 46rem) {
+      .ai-dock { padding-inline: 1rem; }
+      .topbar { padding-inline: 1rem; }
+    }
+  </style>
+</head>
+<body>
+  <section id="login-screen" aria-label="PIN 인증">
+    <form id="login-form" class="login-card">
+      <h1>Computer Mirror · Mobile Skydive</h1>
+      <p class="login-sub">Tailscale 전용 원격 화면 + 로컬 AI 제어입니다. 6자리 접속 PIN을 입력해 주세요.</p>
+      <label for="pin-field" class="visually-hidden">6자리 접속 PIN</label>
+      <input id="pin-field" class="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" maxlength="12" placeholder="••••••" required>
+      <button type="submit" class="btn-primary">잠금 해제</button>
+      <p id="login-error" class="err-text" role="alert"></p>
+    </form>
+  </section>
+
+  <main id="app">
+    <header class="topbar">
+      <label for="host-select" class="visually-hidden">원격 호스트 선택</label>
+      <select id="host-select" class="host-select"></select>
+      <span class="pill" id="status-pill"><span class="dot" id="status-dot"></span><span id="status-text">연결 대기</span></span>
+      <button type="button" class="chip-btn" id="btn-decoder" aria-pressed="false" title="디코더 전환">Auto</button>
+      <button type="button" class="chip-btn" id="btn-touch" aria-pressed="true" title="터치 제어 전환">터치 ON</button>
+      <button type="button" class="chip-btn" id="btn-keys" aria-pressed="false" aria-label="가상 키보드 열기">키보드</button>
+    </header>
+
+    <section class="stage" id="stage" aria-label="원격 화면">
+      <canvas id="video-canvas"></canvas>
+      <img id="video-img" alt="원격 데스크톱 실시간 화면">
+      <div class="crosshair" id="ai-crosshair" aria-hidden="true"></div>
+      <div class="stage-hint" id="stage-hint">탭: 클릭 · 2회: 더블 · 길게: 우클릭 · 드래그: 이동</div>
+    </section>
+
+    <section class="keys-bar" id="keys-bar" aria-label="원격 키 입력">
+      <div class="keys-row">
+        <button type="button" class="chip-btn" data-key="esc">Esc</button>
+        <button type="button" class="chip-btn" data-key="enter">Enter</button>
+        <button type="button" class="chip-btn" data-key="tab">Tab</button>
+        <button type="button" class="chip-btn" data-key="backspace">⌫</button>
+        <button type="button" class="chip-btn" data-key="win">Win</button>
+        <button type="button" class="chip-btn" data-key="hangul">한/영</button>
+        <button type="button" class="chip-btn" data-key="ctrl+c">Ctrl+C</button>
+        <button type="button" class="chip-btn" data-key="ctrl+v">Ctrl+V</button>
+        <button type="button" class="chip-btn" data-scroll="240">▲</button>
+        <button type="button" class="chip-btn" data-scroll="-240">▼</button>
+      </div>
+      <form id="type-form" class="text-type-form">
+        <label for="remote-text-input" class="visually-hidden">원격 PC 텍스트 전송</label>
+        <input id="remote-text-input" class="text-input" type="text" placeholder="원격 PC에 입력할 텍스트 (한글/영문)">
+        <button type="submit" class="btn-send">입력</button>
+      </form>
+    </section>
+
+    <footer class="ai-dock">
+      <div id="ai-log" class="ai-log scroller" aria-live="polite">AI 대기 중 · 자동 실행(Live)을 켜면 무승인으로 바로 조작하고 STOP으로 즉시 멈출 수 있습니다.</div>
+      <div class="ai-meta">
+        <button type="button" class="chip-btn" id="btn-engine" aria-pressed="false">엔진: CM-Native</button>
+        <button type="button" class="mode-badge" id="btn-mode" aria-pressed="false">Dry-Run</button>
+        <button type="button" class="chip-btn" id="btn-mic" aria-label="음성 입력" hidden>🎤</button>
+      </div>
+      <form id="ai-form" class="ai-form">
+        <label for="ai-prompt" class="visually-hidden">AI 지시 입력</label>
+        <input id="ai-prompt" class="text-input" type="text" placeholder="예: 현재 화면 설명해줘 / 메모장 열어줘">
+        <button type="submit" class="btn-send">실행</button>
+        <button type="button" class="btn-stop" id="btn-stop">STOP</button>
+      </form>
+    </footer>
+  </main>
+
+  <script>
+    (() => {
+      const loginScreen = document.getElementById('login-screen');
+      const loginForm = document.getElementById('login-form');
+      const pinField = document.getElementById('pin-field');
+      const loginError = document.getElementById('login-error');
+      const appEl = document.getElementById('app');
+      const hostSelect = document.getElementById('host-select');
+      const statusDot = document.getElementById('status-dot');
+      const statusText = document.getElementById('status-text');
+      const btnDecoder = document.getElementById('btn-decoder');
+      const btnTouch = document.getElementById('btn-touch');
+      const btnKeys = document.getElementById('btn-keys');
+      const keysBar = document.getElementById('keys-bar');
+      const stage = document.getElementById('stage');
+      const canvas = document.getElementById('video-canvas');
+      const ctx = canvas.getContext('2d');
+      const imgEl = document.getElementById('video-img');
+      const crosshair = document.getElementById('ai-crosshair');
+      const aiLog = document.getElementById('ai-log');
+      const btnEngine = document.getElementById('btn-engine');
+      const btnMode = document.getElementById('btn-mode');
+      const btnMic = document.getElementById('btn-mic');
+      const aiForm = document.getElementById('ai-form');
+      const aiPrompt = document.getElementById('ai-prompt');
+      const btnStop = document.getElementById('btn-stop');
+      const typeForm = document.getElementById('type-form');
+      const remoteTextInput = document.getElementById('remote-text-input');
+
+      let ws = null;
+      let sessionToken = '';
+      let touchEnabled = true;
+      let forceJpeg = false;
+      let engine = 'native';
+      let dryRun = true;
+      let decoder = null;
+      let decoderFailed = false;
+      let decoderConfigured = false;
+      let lastJpegUrl = null;
+      let frameTs = 0;
+
+      function logLine(msg) {
+        aiLog.textContent = msg;
+      }
+
+      function setStatus(kind, text) {
+        statusDot.className = 'dot ' + kind;
+        statusText.textContent = text;
+      }
+
+      function showCrosshair(x, y, live) {
+        crosshair.style.left = (Math.max(0, Math.min(1, x)) * 100) + '%';
+        crosshair.style.top = (Math.max(0, Math.min(1, y)) * 100) + '%';
+        crosshair.classList.toggle('live', !!live);
+        crosshair.classList.add('active');
+        clearTimeout(showCrosshair._t);
+        showCrosshair._t = setTimeout(() => crosshair.classList.remove('active'), 2500);
+      }
+
+      // IME-safe Enter handlers (Safari WebKit bug 165004 safe via isComposing || keyCode === 229)
+      function attachImeSafeEnter(inputEl, formEl) {
+        inputEl.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            if (event.isComposing || event.keyCode === 229) return;
+            formEl.requestSubmit();
+          }
+        });
+      }
+      attachImeSafeEnter(aiPrompt, aiForm);
+      attachImeSafeEnter(remoteTextInput, typeForm);
+
+      async function apiFetch(path, opts = {}) {
+        const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+        if (sessionToken) headers['Authorization'] = 'Bearer ' + sessionToken;
+        return fetch(path, Object.assign({}, opts, { headers, credentials: 'same-origin' }));
+      }
+
+      async function checkSession() {
+        try {
+          const res = await apiFetch('/api/status');
+          if (!res.ok) return false;
+          const data = await res.json();
+          populateHosts(data.targets || [], data.active_host || '');
+          loginScreen.style.display = 'none';
+          appEl.style.display = 'flex';
+          connectWs();
+          return true;
+        } catch {
+          return false;
+        }
+      }
+
+      function populateHosts(targets, active) {
+        hostSelect.innerHTML = '';
+        for (const t of targets) {
+          const opt = document.createElement('option');
+          opt.value = t.id;
+          opt.textContent = `${t.name} (${t.os})`;
+          if (t.id === active) opt.selected = true;
+          hostSelect.appendChild(opt);
+        }
+      }
+
+      loginForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        loginError.textContent = '';
+        try {
+          const res = await fetch('/api/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ pin: pinField.value.trim() }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok) {
+            loginError.textContent = data.error === 'locked_out'
+              ? '입력 실패가 많아 30초간 잠겼습니다.'
+              : 'PIN이 일치하지 않습니다.';
+            return;
+          }
+          sessionToken = data.token || '';
+          pinField.value = '';
+          await checkSession();
+        } catch {
+          loginError.textContent = '서버 연결에 실패했습니다.';
+        }
+      });
+
+      function canUseWebCodecs() {
+        return !forceJpeg && !decoderFailed && typeof window.VideoDecoder === 'function' && typeof window.EncodedVideoChunk === 'function';
+      }
+
+      function switchToJpegDisplay(show) {
+        imgEl.style.display = show ? 'block' : 'none';
+        canvas.style.display = show ? 'none' : 'block';
+      }
+
+      function ensureDecoder() {
+        if (decoder || !canUseWebCodecs()) return;
+        try {
+          decoder = new VideoDecoder({
+            output: (frame) => {
+              if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+                canvas.width = frame.displayWidth;
+                canvas.height = frame.displayHeight;
+              }
+              switchToJpegDisplay(false);
+              ctx.drawImage(frame, 0, 0);
+              frame.close();
+            },
+            error: () => {
+              decoderFailed = true;
+              decoder = null;
+              decoderConfigured = false;
+              switchToJpegDisplay(true);
+              sendWs({ type: 'video_mode', mode: 'jpeg' });
+              btnDecoder.textContent = 'JPEG';
+            },
+          });
+          decoder.configure({
+            codec: 'avc1.42E01F',
+            optimizeForLatency: true,
+          });
+          decoderConfigured = true;
+        } catch {
+          decoderFailed = true;
+          decoder = null;
+          switchToJpegDisplay(true);
+          btnDecoder.textContent = 'JPEG';
+        }
+      }
+
+      function handleBinaryFrame(buf) {
+        const view = new Uint8Array(buf);
+        if (view.length < 2) return;
+        const kind = view[0];
+        if (kind === 1) {
+          // H.264 Annex-B: [1, is_key, ...nal_bytes]
+          if (!canUseWebCodecs()) return;
+          const isKey = view[1] === 1;
+          ensureDecoder();
+          if (!decoder || !decoderConfigured) return;
+          try {
+            frameTs += 16667;
+            const chunk = new EncodedVideoChunk({
+              type: isKey ? 'key' : 'delta',
+              timestamp: frameTs,
+              data: view.subarray(2),
+            });
+            decoder.decode(chunk);
+          } catch {
+            decoderFailed = true;
+            try { decoder.close(); } catch {}
+            decoder = null;
+            switchToJpegDisplay(true);
+            sendWs({ type: 'video_mode', mode: 'jpeg' });
+            btnDecoder.textContent = 'JPEG';
+          }
+        } else if (kind === 2) {
+          // JPEG fallback: [2, ...jpeg_bytes]
+          switchToJpegDisplay(true);
+          const blob = new Blob([view.subarray(1)], { type: 'image/jpeg' });
+          const url = URL.createObjectURL(blob);
+          imgEl.src = url;
+          if (lastJpegUrl) URL.revokeObjectURL(lastJpegUrl);
+          lastJpegUrl = url;
+        }
+      }
+
+      function sendWs(obj) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(obj));
+        }
+      }
+
+      function connectWs() {
+        if (ws) { try { ws.close(); } catch {} }
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const q = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : '';
+        ws = new WebSocket(`${proto}//${location.host}/ws${q}`);
+        ws.binaryType = 'arraybuffer';
+        setStatus('warn', '연결 중...');
+
+        ws.addEventListener('open', () => {
+          setStatus('ok', '연결됨');
+          const mode = canUseWebCodecs() ? 'auto' : 'jpeg';
+          sendWs({ type: 'video_mode', mode });
+        });
+        ws.addEventListener('message', (ev) => {
+          if (ev.data instanceof ArrayBuffer) {
+            handleBinaryFrame(ev.data);
+            return;
+          }
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === 'telemetry') {
+              const label = msg.connected
+                ? `${msg.codec || 'H.264'} · ${msg.fps || 0}fps · ${msg.rtt_ms || 0}ms`
+                : (msg.status || '대기');
+              setStatus(msg.connected ? 'ok' : 'warn', label);
+            } else if (msg.type === 'ai_status') {
+              if (msg.state === 'running') {
+                logLine(`[${msg.engine}/${msg.dry_run ? 'Dry-Run' : 'LIVE'}] 실행 중: ${msg.prompt || ''}`);
+              } else {
+                logLine(`[${msg.engine} 완료] ${msg.message || ''}`);
+              }
+            } else if (msg.type === 'ai_step') {
+              showCrosshair(msg.x, msg.y, !msg.dry_run);
+              const detail = msg.message || msg.thought || msg.action;
+              logLine(`#${msg.step} ${msg.action} (${msg.llm_ms}ms) · ${detail}`);
+            } else if (msg.type === 'ai_stopped') {
+              logLine(msg.message || 'STOP 완료');
+            } else if (msg.type === 'ai_error') {
+              logLine('오류: ' + (msg.error || 'unknown'));
+            }
+          } catch {}
+        });
+        ws.addEventListener('close', () => {
+          setStatus('err', '재연결 대기');
+          setTimeout(() => { if (appEl.style.display === 'flex') connectWs(); }, 2000);
+        });
+      }
+
+      // Compute normalized (0..1) coordinates inside the active media element accounting for object-fit: contain
+      function pointerToNorm(clientX, clientY) {
+        const el = imgEl.style.display === 'block' ? imgEl : canvas;
+        const rect = el.getBoundingClientRect();
+        const natW = el === imgEl ? (imgEl.naturalWidth || 16) : (canvas.width || 16);
+        const natH = el === imgEl ? (imgEl.naturalHeight || 9) : (canvas.height || 9);
+        const boxAspect = rect.width / Math.max(1, rect.height);
+        const vidAspect = natW / Math.max(1, natH);
+        let drawW = rect.width, drawH = rect.height, offX = 0, offY = 0;
+        if (vidAspect > boxAspect) {
+          drawH = rect.width / vidAspect;
+          offY = (rect.height - drawH) / 2;
+        } else {
+          drawW = rect.height * vidAspect;
+          offX = (rect.width - drawW) / 2;
+        }
+        const x = Math.max(0, Math.min(1, (clientX - rect.left - offX) / Math.max(1, drawW)));
+        const y = Math.max(0, Math.min(1, (clientY - rect.top - offY) / Math.max(1, drawH)));
+        return { x, y };
+      }
+
+      let dragActive = false;
+      let startPos = null;
+      let longPressTimer = null;
+      let longPressed = false;
+      let lastTapAt = 0;
+
+      stage.addEventListener('pointerdown', (e) => {
+        if (!touchEnabled) return;
+        stage.setPointerCapture(e.pointerId);
+        const pt = pointerToNorm(e.clientX, e.clientY);
+        startPos = pt;
+        dragActive = false;
+        longPressed = false;
+        longPressTimer = setTimeout(() => {
+          longPressed = true;
+          sendWs({ type: 'mouse', action: 'right_click', x: pt.x, y: pt.y });
+          showCrosshair(pt.x, pt.y, true);
+        }, 460);
+      });
+      stage.addEventListener('pointermove', (e) => {
+        if (!touchEnabled || !startPos) return;
+        const pt = pointerToNorm(e.clientX, e.clientY);
+        const dist = Math.hypot(pt.x - startPos.x, pt.y - startPos.y);
+        if (dist > 0.015) {
+          dragActive = true;
+          clearTimeout(longPressTimer);
+          sendWs({ type: 'mouse', action: 'move', x: pt.x, y: pt.y });
+        }
+      });
+      stage.addEventListener('pointerup', (e) => {
+        if (!touchEnabled || !startPos) return;
+        clearTimeout(longPressTimer);
+        const pt = pointerToNorm(e.clientX, e.clientY);
+        if (!longPressed && !dragActive) {
+          const now = Date.now();
+          if (now - lastTapAt < 300) {
+            sendWs({ type: 'mouse', action: 'double_click', x: pt.x, y: pt.y });
+            lastTapAt = 0;
+          } else {
+            sendWs({ type: 'mouse', action: 'click', x: pt.x, y: pt.y });
+            lastTapAt = now;
+          }
+          showCrosshair(pt.x, pt.y, false);
+        }
+        startPos = null;
+      });
+
+      hostSelect.addEventListener('change', async () => {
+        const id = hostSelect.value;
+        decoderConfigured = false;
+        if (decoder) { try { decoder.close(); } catch {} decoder = null; }
+        setStatus('warn', `${id} 전환 중...`);
+        await apiFetch('/api/host/switch', {
+          method: 'POST',
+          body: JSON.stringify({ id }),
+        });
+      });
+
+      btnDecoder.addEventListener('click', () => {
+        forceJpeg = !forceJpeg;
+        btnDecoder.setAttribute('aria-pressed', String(forceJpeg));
+        btnDecoder.textContent = forceJpeg ? 'JPEG' : (decoderFailed ? 'JPEG*' : 'Auto');
+        switchToJpegDisplay(forceJpeg || decoderFailed);
+        sendWs({ type: 'video_mode', mode: forceJpeg ? 'jpeg' : 'auto' });
+      });
+
+      btnTouch.addEventListener('click', () => {
+        touchEnabled = !touchEnabled;
+        btnTouch.setAttribute('aria-pressed', String(touchEnabled));
+        btnTouch.textContent = touchEnabled ? '터치 ON' : '보기 전용';
+      });
+
+      btnKeys.addEventListener('click', () => {
+        const open = keysBar.classList.toggle('open');
+        btnKeys.setAttribute('aria-pressed', String(open));
+      });
+
+      keysBar.addEventListener('click', (e) => {
+        const btn = e.target.closest('button');
+        if (!btn) return;
+        if (btn.dataset.key) sendWs({ type: 'key', key: btn.dataset.key });
+        if (btn.dataset.scroll) sendWs({ type: 'scroll', delta: Number(btn.dataset.scroll) });
+      });
+
+      typeForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const text = remoteTextInput.value;
+        if (!text) return;
+        sendWs({ type: 'text', text });
+        remoteTextInput.value = '';
+      });
+
+      btnEngine.addEventListener('click', () => {
+        engine = engine === 'native' ? 'deskdive' : 'native';
+        btnEngine.textContent = engine === 'native' ? '엔진: CM-Native' : '엔진: DeskDive';
+        btnEngine.setAttribute('aria-pressed', String(engine === 'deskdive'));
+      });
+
+      btnMode.addEventListener('click', () => {
+        dryRun = !dryRun;
+        btnMode.textContent = dryRun ? 'Dry-Run' : '자동 실행 (LIVE)';
+        btnMode.classList.toggle('live', !dryRun);
+        btnMode.setAttribute('aria-pressed', String(!dryRun));
+      });
+
+      // Voice dictation via Safari SpeechRecognition (when available)
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (SR) {
+        btnMic.hidden = false;
+        let rec = null;
+        btnMic.addEventListener('click', () => {
+          if (rec) { rec.stop(); rec = null; btnMic.setAttribute('aria-pressed', 'false'); return; }
+          rec = new SR();
+          rec.lang = 'ko-KR';
+          rec.interimResults = false;
+          btnMic.setAttribute('aria-pressed', 'true');
+          rec.onresult = (ev) => {
+            const t = ev.results?.[0]?.[0]?.transcript || '';
+            if (t) aiPrompt.value = t;
+          };
+          rec.onend = () => { rec = null; btnMic.setAttribute('aria-pressed', 'false'); };
+          rec.onerror = () => { rec = null; btnMic.setAttribute('aria-pressed', 'false'); };
+          rec.start();
+        });
+      }
+
+      aiForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const prompt = aiPrompt.value.trim();
+        if (!prompt) return;
+        aiPrompt.value = '';
+        logLine(`[${engine}/${dryRun ? 'Dry-Run' : 'LIVE'}] 전송 중...`);
+        await apiFetch('/api/ai/run', {
+          method: 'POST',
+          body: JSON.stringify({ prompt, engine, dry_run: dryRun }),
+        });
+      });
+
+      btnStop.addEventListener('click', async () => {
+        sendWs({ type: 'stop' });
+        await apiFetch('/api/stop', { method: 'POST', body: '{}' });
+      });
+
+      checkSession();
+    })();
+  </script>
+</body>
+</html>

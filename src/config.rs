@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_VIDEO_PORT: u16 = 48760;
 pub const DEFAULT_CONTROL_PORT: u16 = 48761;
 pub const DEFAULT_FILE_PORT: u16 = 48762;
+pub const DEFAULT_RESCUE_PORT: u16 = 48763;
+pub const DEFAULT_AGENT_PORT: u16 = 48764;
 
 /// Returns `true` if `ip` belongs to loopback, RFC 1918 private LAN, link-local,
 /// or RFC 6598 CGNAT (`100.64.0.0/10`, used by Tailscale / WireGuard overlay meshes).
@@ -152,9 +154,18 @@ pub struct AppConfig {
     pub video_port: u16,
     pub control_port: u16,
     pub file_port: u16,
+    pub rescue_port: u16,
     pub allowed_peers: Vec<Ipv4Addr>,
     pub allowed_peers_explicit: bool,
     pub auth_psk: String,
+    pub rescue_psk: String,
+    pub allow_remote_rescue: bool,
+    pub allow_remote_reboot: bool,
+    pub enable_agent_ipc: bool,
+    pub agent_port: u16,
+    pub agent_token: String,
+    pub rescue_host_service: String,
+    pub rescue_host_user: String,
     pub codec: CodecChoice,
     pub fps: u16,
     pub bitrate_mbps: u16,
@@ -179,9 +190,18 @@ impl Default for AppConfig {
             video_port: DEFAULT_VIDEO_PORT,
             control_port: DEFAULT_CONTROL_PORT,
             file_port: DEFAULT_FILE_PORT,
+            rescue_port: DEFAULT_RESCUE_PORT,
             allowed_peers: Vec::new(),
             allowed_peers_explicit: false,
             auth_psk: String::new(),
+            rescue_psk: String::new(),
+            allow_remote_rescue: true,
+            allow_remote_reboot: false,
+            enable_agent_ipc: false,
+            agent_port: DEFAULT_AGENT_PORT,
+            agent_token: String::new(),
+            rescue_host_service: "computer-mirror-host.service".into(),
+            rescue_host_user: String::new(),
             codec: CodecChoice::Auto,
             fps: 60,
             bitrate_mbps: 20,
@@ -355,6 +375,13 @@ impl AppConfig {
                 return p;
             }
         }
+        #[cfg(unix)]
+        {
+            let etc = PathBuf::from("/etc/computer-mirror/computer-mirror.toml");
+            if etc.exists() {
+                return etc;
+            }
+        }
         PathBuf::from("computer-mirror.toml")
     }
 
@@ -429,6 +456,37 @@ impl AppConfig {
         if let Ok(val) = std::env::var("COMPUTER_MIRROR_PSK") {
             self.auth_psk = val;
         }
+        if let Ok(val) = std::env::var("COMPUTER_MIRROR_RESCUE_PSK") {
+            self.rescue_psk = val;
+        }
+        if let Ok(val) = std::env::var("COMPUTER_MIRROR_ALLOW_REMOTE_RESCUE") {
+            let v = val.trim().to_ascii_lowercase();
+            self.allow_remote_rescue = !matches!(v.as_str(), "0" | "false" | "off" | "no");
+        }
+        if let Ok(val) = std::env::var("COMPUTER_MIRROR_ALLOW_REMOTE_REBOOT") {
+            let v = val.trim().to_ascii_lowercase();
+            self.allow_remote_reboot = matches!(v.as_str(), "1" | "true" | "on" | "yes");
+        }
+        if let Ok(val) = std::env::var("COMPUTER_MIRROR_RESCUE_PORT") {
+            if let Ok(p) = val.parse::<u16>() {
+                if p >= 1024 {
+                    self.rescue_port = p;
+                }
+            }
+        }
+        if let Ok(val) = std::env::var("COMPUTER_MIRROR_AGENT_TOKEN") {
+            if !val.trim().is_empty() {
+                self.agent_token = val.trim().to_owned();
+                self.enable_agent_ipc = true;
+            }
+        }
+        if let Ok(val) = std::env::var("COMPUTER_MIRROR_AGENT_PORT") {
+            if let Ok(p) = val.parse::<u16>() {
+                if p >= 1024 {
+                    self.agent_port = p;
+                }
+            }
+        }
         if let Ok(val) = std::env::var("COMPUTER_MIRROR_FPS") {
             if let Ok(fps) = val.parse::<u16>() {
                 self.fps = fps.clamp(30, 120);
@@ -464,6 +522,7 @@ impl AppConfig {
         let mut saw_targets_block = false;
         let mut saw_control_port = false;
         let mut saw_file_port = false;
+        let mut saw_rescue_port = false;
         let mut pending_peers: Option<String> = None;
 
         for raw_line in text.lines() {
@@ -561,6 +620,9 @@ impl AppConfig {
                         if !saw_file_port {
                             self.file_port = p.saturating_add(2);
                         }
+                        if !saw_rescue_port {
+                            self.rescue_port = p.saturating_add(3);
+                        }
                     }
                 }
                 "control_port" => {
@@ -575,6 +637,12 @@ impl AppConfig {
                         saw_file_port = true;
                     }
                 }
+                "rescue_port" => {
+                    if let Ok(p) = val.parse() {
+                        self.rescue_port = p;
+                        saw_rescue_port = true;
+                    }
+                }
                 "allowed_peers" => {
                     let trimmed_v = v.trim();
                     if trimmed_v.starts_with('[') && !trimmed_v.contains(']') {
@@ -586,6 +654,28 @@ impl AppConfig {
                     }
                 }
                 "auth_psk" => self.auth_psk = val,
+                "rescue_psk" => self.rescue_psk = val,
+                "allow_remote_rescue" => {
+                    self.allow_remote_rescue = val.eq_ignore_ascii_case("true");
+                }
+                "allow_remote_reboot" => {
+                    self.allow_remote_reboot = val.eq_ignore_ascii_case("true");
+                }
+                "enable_agent_ipc" => {
+                    self.enable_agent_ipc = val.eq_ignore_ascii_case("true");
+                }
+                "agent_port" => {
+                    if let Ok(p) = val.parse::<u16>() {
+                        if p >= 1024 {
+                            self.agent_port = p;
+                        }
+                    }
+                }
+                "agent_token" => {
+                    self.agent_token = val;
+                }
+                "rescue_host_service" => self.rescue_host_service = val,
+                "rescue_host_user" => self.rescue_host_user = val,
                 "codec" => self.codec = CodecChoice::parse(&val),
                 "fps" => {
                     if let Ok(f) = val.parse::<u16>() {
@@ -649,6 +739,16 @@ impl AppConfig {
         self.peer_policy().is_allowed(ip)
     }
 
+    /// Returns the effective PSK used for Out-of-Band Rescue (`CMR2`) authentication:
+    /// prefers dedicated `rescue_psk` if set, otherwise falls back to `auth_psk`.
+    pub fn effective_rescue_psk(&self) -> &str {
+        if !self.rescue_psk.is_empty() {
+            &self.rescue_psk
+        } else {
+            &self.auth_psk
+        }
+    }
+
     pub fn save_path() -> PathBuf {
         let existing = Self::default_path();
         if existing.exists() {
@@ -690,8 +790,11 @@ bind_ip = \"{}\"\n\
 video_port = {}\n\
 control_port = {}\n\
 file_port = {}\n\
+rescue_port = {}\n\
 allowed_peers = [{}]\n\
 auth_psk = {}\n\
+allow_remote_rescue = {}\n\
+allow_remote_reboot = {}\n\
 codec = \"{}\"\n\
 fps = {}\n\
 bitrate_mbps = {}\n\
@@ -702,17 +805,16 @@ privacy_curtain = {}\n\
 lock_on_disconnect = {}\n\
 disconnect_lock_grace_secs = {}\n\
 audio_enabled = {}\n\
-audio_codec = \"{}\"\n\n\
-[viewer]\n\
-allow_tearing = {}\n\
-show_hud = {}\n\
-show_toolbar = {}\n",
+audio_codec = \"{}\"\n",
             self.bind_ip,
             self.video_port,
             self.control_port,
             self.file_port,
+            self.rescue_port,
             peers,
             escape_toml_string(&self.auth_psk),
+            self.allow_remote_rescue,
+            self.allow_remote_reboot,
             self.codec.as_str(),
             self.fps,
             self.bitrate_mbps,
@@ -724,10 +826,36 @@ show_toolbar = {}\n",
             self.disconnect_lock_grace_secs,
             self.audio_enabled,
             self.audio_codec.as_str(),
+        );
+        if !self.rescue_psk.is_empty() {
+            out.push_str(&format!(
+                "rescue_psk = {}\n",
+                escape_toml_string(&self.rescue_psk)
+            ));
+        }
+        if !self.rescue_host_service.is_empty()
+            && self.rescue_host_service != "computer-mirror-host.service"
+        {
+            out.push_str(&format!(
+                "rescue_host_service = {}\n",
+                escape_toml_string(&self.rescue_host_service)
+            ));
+        }
+        if !self.rescue_host_user.is_empty() {
+            out.push_str(&format!(
+                "rescue_host_user = {}\n",
+                escape_toml_string(&self.rescue_host_user)
+            ));
+        }
+        out.push_str(&format!(
+            "\n[viewer]\n\
+allow_tearing = {}\n\
+show_hud = {}\n\
+show_toolbar = {}\n",
             self.allow_tearing,
             self.show_hud,
             self.show_toolbar,
-        );
+        ));
         for t in &self.targets {
             out.push_str(&format!(
                 "\n[[targets]]\nid = {}\nname = {}\nos = {}\nip = \"{}\"\n",
@@ -818,6 +946,9 @@ mod tests {
         assert_eq!(cfg.video_port, 48760);
         assert_eq!(cfg.control_port, 48761);
         assert_eq!(cfg.file_port, 48762);
+        assert_eq!(cfg.rescue_port, 48763);
+        assert!(cfg.allow_remote_rescue);
+        assert!(!cfg.allow_remote_reboot);
         assert_eq!(cfg.bitrate_mbps, 20);
         assert_eq!(cfg.fec_percent, 20);
         assert_eq!(cfg.targets.len(), 3);
@@ -897,6 +1028,12 @@ mod tests {
     fn roundtrips_preferences_and_special_psk_chars_through_to_toml() {
         let mut cfg = AppConfig::default();
         cfg.auth_psk = r#"P@ss#word "quoted" \slash"#.into();
+        cfg.rescue_psk = "rescue#key".into();
+        cfg.allow_remote_rescue = true;
+        cfg.allow_remote_reboot = true;
+        cfg.rescue_port = 49103;
+        cfg.rescue_host_user = "desktop-user".into();
+        cfg.rescue_host_service = "custom-mirror.service".into();
         cfg.privacy_curtain = false;
         cfg.lock_on_disconnect = false;
         cfg.disconnect_lock_grace_secs = 120;
@@ -924,6 +1061,12 @@ mod tests {
         reloaded.apply_toml(&serialized);
 
         assert_eq!(reloaded.auth_psk, cfg.auth_psk);
+        assert_eq!(reloaded.rescue_psk, cfg.rescue_psk);
+        assert_eq!(reloaded.rescue_port, cfg.rescue_port);
+        assert!(reloaded.allow_remote_rescue);
+        assert!(reloaded.allow_remote_reboot);
+        assert_eq!(reloaded.rescue_host_user, "desktop-user");
+        assert_eq!(reloaded.rescue_host_service, "custom-mirror.service");
         assert!(!reloaded.privacy_curtain);
         assert!(!reloaded.lock_on_disconnect);
         assert_eq!(reloaded.disconnect_lock_grace_secs, 120);

@@ -1,0 +1,19 @@
+[package]
+name = "cm-ios-core"
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "C-ABI static library wrapper exposing Computer Mirror ViewerCoreSession to iOS SwiftUI"
+
+[lib]
+name = "cm_ios_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+computer-mirror = { path = "../../.." }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
