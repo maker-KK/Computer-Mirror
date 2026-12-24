@@ -23,7 +23,7 @@ use computer_mirror::mobile_ai::{
     execute_action_via_viewer, parse_ai_action, ChatTurn, JpegTranscoder, ParsedAiAction,
 };
 use computer_mirror::mobile_ws::{
-    json_escape, parse_json, read_http_request, read_ws_frame, write_http_response,
+    is_cross_site_request, json_escape, parse_json, read_http_request, read_ws_frame, write_http_response,
     write_json_response, write_ws_pong, write_ws_text, ws_accept_key, HttpRequest, WsFrame,
 };
 use computer_mirror::protocol::{fnv1a_64, VideoCodec};
@@ -56,6 +56,7 @@ struct RemoteSession {
 }
 
 struct DesktopAppState {
+    #[cfg_attr(not(windows), allow(dead_code))] // only used to open the Edge app window
     port: u16,
     session_token: String,
     app_cfg: AppConfig,
@@ -487,6 +488,15 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
 
     if req.method == "GET" && req.path == "/health" {
         return write_json_response(&mut stream, "200 OK", "{\"ok\":true,\"app\":\"mirror-ai\"}");
+    }
+
+    // `/api/focus` has no token, so a page must not be able to reach it either.
+    if is_cross_site_request(&req) {
+        return write_json_response(
+            &mut stream,
+            "403 Forbidden",
+            "{\"ok\":false,\"error\":\"cross_site_request\"}",
+        );
     }
 
     if req.method == "POST" && req.path == "/api/focus" {
