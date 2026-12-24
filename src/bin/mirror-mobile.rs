@@ -11,7 +11,7 @@ use computer_mirror::agent_ipc::{key_name_to_events, norm_f64_to_u16, unicode_te
 use computer_mirror::config::{AppConfig, CodecChoice, HostTarget};
 use computer_mirror::mobile_ai::{AiController, AiEngineConfig, ChatTurn, JpegTranscoder};
 use computer_mirror::mobile_ws::{
-    json_escape, parse_json, read_http_request, read_ws_frame, write_http_response,
+    is_cross_site_request, json_escape, parse_json, read_http_request, read_ws_frame, write_http_response,
     write_json_response, write_ws_binary, write_ws_pong, write_ws_text, ws_accept_key, AuthStore,
     HttpRequest, JsonVal, WsFrame,
 };
@@ -312,6 +312,14 @@ fn handle_http(stream: TcpStream, gw: Arc<GatewayState>) -> io::Result<()> {
             "text/html; charset=utf-8",
             "",
             MOBILE_HTML.as_bytes(),
+        );
+    }
+
+    if is_cross_site_request(&req) {
+        return write_json_response(
+            &mut stream,
+            "403 Forbidden",
+            "{\"ok\":false,\"error\":\"cross_site_request\"}",
         );
     }
 
