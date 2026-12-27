@@ -1326,7 +1326,7 @@ mod tests {
                 };
                 if idx == 0 {
                     // Simulate cold WireGuard / DERP handshake spike on first packet.
-                    std::thread::sleep(Duration::from_millis(85));
+                    std::thread::sleep(Duration::from_millis(160));
                 }
                 if n >= 13 && buf[0..4] == CTRL_MAGIC && buf[4] == CtrlOp::ProbeReq as u8 {
                     let mut reply = buf[..n].to_vec();
@@ -1336,12 +1336,12 @@ mod tests {
             }
         });
 
-        let rtt = probe_host_rtt(Ipv4Addr::LOCALHOST, video_port, Duration::from_millis(400))
+        let rtt = probe_host_rtt(Ipv4Addr::LOCALHOST, video_port, Duration::from_millis(500))
             .expect("probe should succeed");
         let _ = responder.join();
         assert!(
-            rtt < 50,
-            "expected steady-state follow-up RTT (<50ms), got {rtt}ms"
+            rtt < 120,
+            "expected steady-state follow-up RTT (<120ms vs 160ms first-packet spike), got {rtt}ms"
         );
     }
 

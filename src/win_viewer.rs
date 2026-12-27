@@ -11,8 +11,7 @@
 use crate::agent_ipc::{key_name_to_events, norm_f64_to_u16, unicode_text_to_events};
 use crate::config::{AppConfig, CodecChoice, HostTarget};
 use crate::desktop_ai::{
-    launch_or_focus_desktop_ai, local_win::encode_bgra_to_jpeg, ViewerAiBridge,
-    ViewerBridgeHandler,
+    local_win::encode_bgra_to_jpeg, ViewerAiBridge, ViewerBridgeHandler,
 };
 use crate::fec_transport::{AssembledFrame, FrameReassembler};
 use crate::mobile_ai::ParsedAiAction;
@@ -352,6 +351,7 @@ struct ViewerShared {
     cfg_path: Option<PathBuf>,
     fatal_error: Mutex<Option<String>>,
     ai_snapshot_pending: AtomicBool,
+    ai_snapshot_max_width: AtomicU32,
     ai_snapshot_req: Mutex<Option<mpsc::SyncSender<Result<Vec<u8>, String>>>>,
 }
 
@@ -992,6 +992,7 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
         cfg_path: opts.cfg_path.clone(),
         fatal_error: Mutex::new(None),
         ai_snapshot_pending: AtomicBool::new(false),
+        ai_snapshot_max_width: AtomicU32::new(960),
         ai_snapshot_req: Mutex::new(None),
     });
     *shared.telemetry.status_line.lock().unwrap() = format!("연결 중 ({target_ip})...");
@@ -1018,9 +1019,13 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
     // Live Viewer AI Bridge (loopback-only, token-authenticated) so Computer Mirror AI can control
     // this active 60fps remote viewer session without stealing its UDP connection.
     let _ai_bridge = if !headless {
-        ViewerAiBridge::start(Arc::new(WinViewerAiHandler {
+        let bridge = ViewerAiBridge::start(Arc::new(WinViewerAiHandler {
             shared: shared.clone(),
-        }))
+        }));
+        if bridge.is_some() {
+            crate::dive_runtime::attach_viewer_session(&opts.host_name);
+        }
+        bridge
     } else {
         None
     };
@@ -1134,6 +1139,9 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
             *sup_shared.previous_target_idx.lock().unwrap() = current_before;
             *sup_shared.current_target_idx.lock().unwrap() = Some(next_idx);
             *sup_shared.host_name.lock().unwrap() = target.name.clone();
+            if !headless {
+                crate::dive_runtime::update_viewer_host_name(&target.name);
+            }
             sup_shared.view.zoom_pct.store(100, Ordering::Relaxed);
             sup_shared.view.pan_x_milli.store(0, Ordering::Relaxed);
             sup_shared.view.pan_y_milli.store(0, Ordering::Relaxed);
@@ -1314,7 +1322,11 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
         }
     }
 
-    if shared.open_launcher_requested.load(Ordering::Acquire) {
+    let returning_to_launcher = shared.open_launcher_requested.load(Ordering::Acquire);
+    if !headless {
+        crate::dive_runtime::detach_viewer_session(returning_to_launcher);
+    }
+    if returning_to_launcher {
         Ok(ViewerExit::OpenLauncher)
     } else {
         Ok(ViewerExit::Closed)
@@ -2219,7 +2231,14 @@ fn decode_and_render_loop(
             }
             if shared.ai_snapshot_pending.swap(false, Ordering::AcqRel) {
                 if let Some(tx) = shared.ai_snapshot_req.lock().unwrap().take() {
-                    let snap = capture_d3d11_backbuffer_jpeg(&d3d, &backbuffer, sc_w, sc_h, dst_rect);
+                    let snap = capture_d3d11_backbuffer_jpeg(
+                        &d3d,
+                        &backbuffer,
+                        sc_w,
+                        sc_h,
+                        dst_rect,
+                        shared.ai_snapshot_max_width.load(Ordering::Relaxed),
+                    );
                     let _ = tx.send(snap);
                 }
             }
@@ -2524,6 +2543,7 @@ unsafe fn set_fullscreen_bar_revealed(main_hwnd: HWND, shared: &ViewerShared, sh
         ShowWindow(fs_bar, SW_HIDE);
     }
     reposition_hud(main_hwnd, shared);
+    crate::dive_runtime::bring_embedded_hud_to_top();
 }
 
 unsafe fn layout_viewer_children(hwnd: HWND, shared: &ViewerShared) {
@@ -2777,6 +2797,7 @@ fn toggle_fullscreen(hwnd: HWND, shared: &ViewerShared) {
         }
         layout_viewer_children(hwnd, shared);
     }
+    crate::dive_runtime::bring_embedded_hud_to_top();
 }
 
 unsafe fn reposition_hud(hwnd: HWND, shared: &ViewerShared) {
@@ -4056,7 +4077,7 @@ unsafe extern "system" fn bar_wndproc(
                     BTN_AI => {
                         set_fullscreen_bar_revealed(main_hwnd, shared, false);
                         shared.release_all_remote();
-                        launch_or_focus_desktop_ai(true);
+                        crate::dive_runtime::activate_embedded_dive(None, None, true);
                         return 0;
                     }
                     BTN_AUDIO => {
@@ -5255,7 +5276,7 @@ unsafe fn execute_local_viewer_action(
         LocalViewerAction::OpenAiAssistant => {
             if !is_repeat {
                 shared.release_all_remote();
-                launch_or_focus_desktop_ai(true);
+                crate::dive_runtime::activate_embedded_dive(None, None, true);
             }
         }
         LocalViewerAction::CycleMonitor => {
@@ -6062,6 +6083,7 @@ fn capture_d3d11_backbuffer_jpeg(
     sc_w: u32,
     sc_h: u32,
     dst_rect: WinRECT,
+    max_width: u32,
 ) -> Result<Vec<u8>, String> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: sc_w,
@@ -6115,7 +6137,14 @@ fn capture_d3d11_backbuffer_jpeg(
             }
         }
         d3d.context.Unmap(&staging, 0);
-        encode_bgra_to_jpeg(&tight, cw as u32, ch as u32, dst_stride as u32, 1280, 74)
+        encode_bgra_to_jpeg(
+            &tight,
+            cw as u32,
+            ch as u32,
+            dst_stride as u32,
+            max_width.clamp(640, 1920),
+            76,
+        )
     }
 }
 
@@ -6150,6 +6179,13 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
             json_escape(&host_name),
             json_escape(&host_os),
         )
+    }
+
+    fn capture_snapshot_jpeg_sized(&self, max_width: u32) -> Result<Vec<u8>, String> {
+        self.shared
+            .ai_snapshot_max_width
+            .store(max_width.clamp(640, 1920), Ordering::Release);
+        self.capture_snapshot_jpeg()
     }
 
     fn capture_snapshot_jpeg(&self) -> Result<Vec<u8>, String> {
@@ -6257,6 +6293,75 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
                     std::thread::sleep(Duration::from_millis(55));
                 }
                 Ok(format!("연속 키: {}", act.keys.join(" → ")))
+            }
+            "drag" => {
+                let x2_u16 = norm_f64_to_u16(act.x2);
+                let y2_u16 = norm_f64_to_u16(act.y2);
+                let dur_ms = if act.duration_ms == 0 {
+                    350
+                } else {
+                    act.duration_ms.clamp(40, 5000)
+                };
+                let steps = (dur_ms / 15).clamp(4, 60);
+                let step_sleep = (dur_ms / steps).max(8) as u64;
+                let send_abs = |nx: u16, ny: u16, buttons: u8, edge: bool| {
+                    self.shared.send_mouse_packet(MousePacket {
+                        seq: 0,
+                        flags: if edge { MOUSE_FLAG_EDGE } else { 0 },
+                        buttons,
+                        x_norm: nx,
+                        y_norm: ny,
+                        dx: 0,
+                        dy: 0,
+                        wheel_v: 0,
+                        wheel_h: 0,
+                    });
+                };
+                send_abs(x_u16, y_u16, 0, false);
+                std::thread::sleep(Duration::from_millis(16));
+                send_abs(x_u16, y_u16, 1, true);
+                for i in 1..=steps {
+                    let t = i as f64 / steps as f64;
+                    let cx = norm_f64_to_u16(act.x + (act.x2 - act.x) * t);
+                    let cy = norm_f64_to_u16(act.y + (act.y2 - act.y) * t);
+                    send_abs(cx, cy, 1, false);
+                    std::thread::sleep(Duration::from_millis(step_sleep));
+                }
+                send_abs(x2_u16, y2_u16, 0, true);
+                Ok(format!(
+                    "드래그 ({:.2}, {:.2}) → ({:.2}, {:.2})",
+                    act.x, act.y, act.x2, act.y2
+                ))
+            }
+            "key_hold" => {
+                let hold_ms = act.duration_ms.clamp(20, 5000) as u64;
+                if let Some(evs) = key_name_to_events(&act.key) {
+                    let downs: Vec<_> = evs.iter().copied().filter(|e| e.is_down()).collect();
+                    let ups: Vec<_> = evs.iter().copied().filter(|e| !e.is_down()).collect();
+                    for ev in downs {
+                        self.shared.send_key(ev);
+                    }
+                    std::thread::sleep(Duration::from_millis(hold_ms));
+                    for ev in ups {
+                        self.shared.send_key(ev);
+                    }
+                }
+                Ok(format!("키 홀드: {} ({hold_ms}ms)", act.key))
+            }
+            "mouse_hold" => {
+                let btn_mask = if act.button.eq_ignore_ascii_case("right") {
+                    2
+                } else {
+                    1
+                };
+                let hold_ms = act.duration_ms.clamp(20, 5000) as u64;
+                send_m(btn_mask, 0, true);
+                std::thread::sleep(Duration::from_millis(hold_ms));
+                send_m(0, 0, true);
+                Ok(format!(
+                    "마우스 홀드 ({:.2}, {:.2}, {hold_ms}ms)",
+                    act.x, act.y
+                ))
             }
             "wait" => {
                 std::thread::sleep(Duration::from_millis(500));

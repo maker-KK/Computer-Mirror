@@ -559,6 +559,32 @@ impl AdaptiveVoiceprintLock {
         }
     }
 
+    pub fn warmup(&self) {
+        if self.disable_onnx_for_test {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.worker.is_none() && !st.worker_init_failed {
+            if let Some((py_cands, script, model)) = locate_voiceprint_paths() {
+                for py in py_cands {
+                    if let Ok(w) = spawn_onnx_worker(&py, &script, &model) {
+                        st.worker = Some(w);
+                        break;
+                    }
+                }
+                if st.worker.is_none() {
+                    st.worker_init_failed = true;
+                }
+            } else {
+                st.worker_init_failed = true;
+            }
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.state.lock().unwrap().enabled
+    }
+
     pub fn set_enabled(&self, enabled: bool) {
         let mut st = self.state.lock().unwrap();
         st.enabled = enabled;

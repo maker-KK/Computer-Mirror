@@ -33,14 +33,10 @@ use std::time::{Duration, Instant};
 pub const VIEWER_BRIDGE_DEFAULT_PORT: u16 = 48771;
 pub const DESKTOP_AI_DEFAULT_PORT: u16 = 48770;
 
-/// Returns Skydive-grade OS-aware, UIA-first, Multi-Turn Computer-Use system prompt.
-pub fn desktop_system_prompt(
-    target_os: &str,
-    hud_hint: Option<&str>,
-    open_windows: &[String],
-    uia_summary: Option<&str>,
-    has_screenshot: bool,
-) -> String {
+/// Returns the static, prefix-cache-friendly OS-aware system prompt for Computer Mirror Dive.
+/// Per-step dynamic data (open windows, UIA list, screenshot state) belongs in the user prompt
+/// via `desktop_dynamic_context_block` so local KV prefix caches hit 85%+ across turns!
+pub fn desktop_static_system_prompt(target_os: &str, hud_hint: Option<&str>) -> String {
     let os_lower = target_os.to_ascii_lowercase();
     let os_hint = if os_lower.contains("mac") || os_lower.contains("darwin") {
         "\
@@ -55,33 +51,11 @@ pub fn desktop_system_prompt(
     } else {
         "\
 대상 OS는 Windows입니다. Skydive 원칙에 따라 가장 빠르고 정확한 도구를 우선 선택하세요:
-1. 아래 [활성 창 UI 요소]에 원하는 버튼·링크·입력창이 있으면 좌표 추측 대신 반드시 click_element(element_id)를 사용하세요!
+1. 스크린샷 위에 표시된 번호 태그 [1], [2], ...는 [활성 창 UI 요소]의 번호와 1:1로 일치합니다. 해당 요소를 클릭할 때는 좌표 추측 대신 반드시 click_element(element_id)를 사용하세요!
 2. 요청한 앱·게임·창이 [열려 있는 창 목록]에 이미 있으면 focus_window로 즉시 전환하세요!
 3. 파일 찾기·열기 요청은 탐색기를 클릭하지 말고 search_files -> open_path로 0.1초 만에 처리하세요!
 4. 클립보드 확인·복사는 clipboard_read / clipboard_write를 사용하세요!
 5. 웹페이지 열기는 open_url, 앱 실행은 open_app(시작 메뉴 자동 검색 지원)을 사용하세요!"
-    };
-
-    let win_block = if open_windows.is_empty() {
-        String::new()
-    } else {
-        let mut s = String::from("\n[열려 있는 창 목록]");
-        for w in open_windows.iter().take(12) {
-            s.push_str("\n- ");
-            s.push_str(w);
-        }
-        s
-    };
-
-    let uia_block = match uia_summary {
-        Some(u) if !u.trim().is_empty() => format!("\n{u}"),
-        _ => String::new(),
-    };
-
-    let vision_note = if has_screenshot {
-        "\n[화면 상태] 최신 실시간 스크린샷이 첨부되어 있습니다."
-    } else {
-        "\n[화면 상태] 빠른 UIA 텍스트 모드입니다(스크린샷 미첨부). 게임·그림·캔버스·시각 확인이나 UI 요소 목록에 없는 버튼을 눌러야 하면 즉시 {\"action\":\"see_screen\",\"thought\":\"화면을 확인하겠습니다\"}를 반환해 실시간 화면을 요청하세요."
     };
 
     let hud_line = match hud_hint {
@@ -91,11 +65,11 @@ pub fn desktop_system_prompt(
 
     format!(
         "\
-당신은 사용자의 PC를 음성·대화 맥락까지 완벽히 이해해 빠르고 정확하게 조작하는 Computer Mirror Skydive AI 에이전트입니다.
+당신은 사용자의 PC를 음성·대화 맥락까지 완벽히 이해해 빠르고 정확하게 조작하는 Computer Mirror Dive AI 에이전트입니다.
 반드시 JSON 객체 하나만 출력하세요 (마크다운 코드펜스나 부가 설명 금지).
-{os_hint}{win_block}{uia_block}{vision_note}{hud_line}
+{os_hint}{hud_line}
 허용 action:
-- \"click_element\": {{\"action\":\"click_element\",\"element_id\":3,\"double\":false,\"thought\":\"...\"}} (UI 요소 목록의 [#번호] 정확 클릭 — 최우선!)
+- \"click_element\": {{\"action\":\"click_element\",\"element_id\":3,\"double\":false,\"thought\":\"...\"}} (스크린샷 번호표 및 UI 요소 목록의 [번호] 정확 클릭 — 최우선!)
 - \"inspect_ui\": {{\"action\":\"inspect_ui\",\"title\":\"창 제목 일부(선택)\",\"thought\":\"...\"}} (특정 창이나 현재 창의 UI 요소 트리 새로 읽기)
 - \"focus_window\": {{\"action\":\"focus_window\",\"title\":\"창 제목 일부\",\"thought\":\"...\"}} (이미 열린 창으로 즉시 전환)
 - \"search_files\": {{\"action\":\"search_files\",\"query\":\"검색어(비우면 최근 파일)\",\"folder\":\"downloads|desktop|documents|onedrive|all\",\"thought\":\"...\"}} (파일 초고속 검색)
@@ -118,11 +92,58 @@ pub fn desktop_system_prompt(
 - \"done\": {{\"action\":\"done\",\"message\":\"사용자에게 소리 내어 읽어줄 자연스러운 한국어 1~2문장 보고\"}}
 다단계 상태 장부(선택): 2단계 이상 작업이면 \"plan\"(목표 2~4개), \"completed\"(완료 항목), \"next_step\"(남은 단계)을 함께 유지하고 모든 단계가 화면상 끝났을 때만 \"done\"을 반환하세요.
 설명 요청 규칙: \"이거 뭐야/설명해/요약해\" 질문에는 \"설명했습니다\" 같은 빈 말 대신 실제 화면의 텍스트·아이콘·기능을 근거로 callout 또는 done.message에 60~160자 한국어 알맹이 설명을 쓰세요.
-좌표 규칙: click 등의 x, y는 왼쪽 위 (0, 0) ~ 오른쪽 아래 (1000, 1000) 정규화 정수 좌표(또는 0.0~1.0)를 사용하세요.
+좌표 규칙: click 등의 x, y는 왼쪽 위 (0, 0) ~ 오른쪽 아래 (1000, 1000) 정규화 정수 좌표로 대상 버튼·아이콘의 정중앙을 지정하고, thought는 15자 이내 핵심 이유만 짧게 쓰세요.
+안전 규칙: 이미 [열려 있는 창 목록]에 있는 앱은 open_app 대신 focus_window로 전환하세요. alt+f4·창 닫기는 요청한 앱 창이 실제 활성 상태일 때만 최대 1회 수행하고 다른 앱은 절대 닫지 마세요.
 대화 규칙:
 - 이전 대화 맥락(\"그거 열어줘\", \"첫 번째 파일 이름\", \"옆에 거\")을 이어서 이해하세요.
 - 목표가 끝났거나 단순 질문·설명이라면 즉시 \"done\"으로 답하고 \"message\"를 비워 두지 마세요."
     )
+}
+
+/// Formats per-step dynamic window list, UIA element tree, and visual state for the `user` message.
+pub fn desktop_dynamic_context_block(
+    open_windows: &[String],
+    uia_summary: Option<&str>,
+    has_screenshot: bool,
+    has_som: bool,
+) -> String {
+    let mut out = String::new();
+    if !open_windows.is_empty() {
+        out.push_str("\n[열려 있는 창 목록]");
+        for w in open_windows.iter().take(12) {
+            out.push_str("\n- ");
+            out.push_str(w);
+        }
+    }
+    if let Some(u) = uia_summary {
+        if !u.trim().is_empty() {
+            out.push('\n');
+            out.push_str(u);
+        }
+    }
+    if has_screenshot {
+        if has_som {
+            out.push_str("\n[화면 상태] 최신 실시간 스크린샷(Set-of-Mark 번호표 표시됨)이 첨부되어 있습니다. 보이는 번호표를 클릭하려면 click_element(element_id)를 최우선 사용하세요.");
+        } else {
+            out.push_str("\n[화면 상태] 최신 실시간 스크린샷이 첨부되어 있습니다.");
+        }
+    } else {
+        out.push_str("\n[화면 상태] 빠른 UIA 텍스트 모드입니다(스크린샷 미첨부). 게임·그림·캔버스·시각 확인이나 UI 요소 목록에 없는 버튼을 눌러야 하면 즉시 {\"action\":\"see_screen\",\"thought\":\"화면을 확인하겠습니다\"}를 반환해 실시간 화면을 요청하세요.");
+    }
+    out
+}
+
+/// Returns Skydive-grade OS-aware, UIA-first, Multi-Turn Computer-Use system prompt (combined form).
+pub fn desktop_system_prompt(
+    target_os: &str,
+    hud_hint: Option<&str>,
+    open_windows: &[String],
+    uia_summary: Option<&str>,
+    has_screenshot: bool,
+) -> String {
+    let base = desktop_static_system_prompt(target_os, hud_hint);
+    let dyn_block = desktop_dynamic_context_block(open_windows, uia_summary, has_screenshot, false);
+    format!("{base}{dyn_block}")
 }
 
 pub fn config_dir() -> PathBuf {
@@ -181,9 +202,28 @@ fn ct_eq(a: &str, b: &str) -> bool {
 pub trait ViewerBridgeHandler: Send + Sync + 'static {
     fn info_json(&self) -> String;
     fn capture_snapshot_jpeg(&self) -> Result<Vec<u8>, String>;
+    fn capture_snapshot_jpeg_sized(&self, _max_width: u32) -> Result<Vec<u8>, String> {
+        self.capture_snapshot_jpeg()
+    }
     fn execute_action(&self, act: &ParsedAiAction) -> Result<String, String>;
     fn release_all(&self);
     fn set_overlay_banner(&self, text: &str);
+}
+
+fn parse_snapshot_max_width(query: Option<&str>) -> u32 {
+    query
+        .and_then(|q| {
+            q.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                if k == "max_width" {
+                    v.parse::<u32>().ok()
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or(960)
+        .clamp(640, 1920)
 }
 
 pub struct ViewerAiBridge {
@@ -300,9 +340,15 @@ fn handle_bridge_conn(
         );
     }
 
-    match (req.method.as_str(), req.path.as_str()) {
+    let (route, query_opt) = match req.path.split_once('?') {
+        Some((r, q)) => (r, Some(q)),
+        None => (req.path.as_str(), None),
+    };
+    match (req.method.as_str(), route) {
         ("GET", "/info") => write_json_response(&mut stream, "200 OK", &handler.info_json()),
-        ("GET", "/snapshot.jpg") => match handler.capture_snapshot_jpeg() {
+        ("GET", "/snapshot.jpg") => {
+            let max_width = parse_snapshot_max_width(query_opt);
+            match handler.capture_snapshot_jpeg_sized(max_width) {
             Ok(jpg) if !jpg.is_empty() => {
                 write_http_response(&mut stream, "200 OK", "image/jpeg", "", &jpg)
             }
@@ -316,7 +362,8 @@ fn handle_bridge_conn(
                 "503 Service Unavailable",
                 &format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
             ),
-        },
+            }
+        }
         ("POST", "/action") => {
             let body = String::from_utf8_lossy(&req.body);
             let Some(act) = parse_ai_action(&body) else {
@@ -368,6 +415,34 @@ pub struct ViewerBridgeClient {
     pub connected: bool,
 }
 
+pub fn format_bridge_action_json(act: &ParsedAiAction) -> String {
+    let mut keys_json = String::from("[");
+    for (i, k) in act.keys.iter().enumerate() {
+        if i > 0 {
+            keys_json.push(',');
+        }
+        keys_json.push('"');
+        keys_json.push_str(&json_escape(k));
+        keys_json.push('"');
+    }
+    keys_json.push(']');
+    format!(
+        "{{\"action\":\"{}\",\"x\":{:.5},\"y\":{:.5},\"x2\":{:.5},\"y2\":{:.5},\"duration_ms\":{},\"button\":\"{}\",\"text\":\"{}\",\"key\":\"{}\",\"keys\":{keys_json},\"delta\":{},\"thought\":\"{}\",\"message\":\"{}\"}}",
+        json_escape(&act.action),
+        act.x,
+        act.y,
+        act.x2,
+        act.y2,
+        act.duration_ms,
+        json_escape(&act.button),
+        json_escape(&act.text),
+        json_escape(&act.key),
+        act.delta,
+        json_escape(&act.thought),
+        json_escape(&act.message),
+    )
+}
+
 impl ViewerBridgeClient {
     pub fn discover() -> Option<Self> {
         let raw = fs::read_to_string(viewer_bridge_info_path()).ok()?;
@@ -391,23 +466,19 @@ impl ViewerBridgeClient {
         })
     }
 
-    pub fn snapshot_jpeg(&self) -> Result<Vec<u8>, String> {
-        loopback_http_request(self.port, "GET", "/snapshot.jpg", &self.token, None, 4000)
+    pub fn snapshot_jpeg_sized(&self, max_width: u32) -> Result<Vec<u8>, String> {
+        let mw = max_width.clamp(640, 1920);
+        let path = format!("/snapshot.jpg?max_width={mw}");
+        loopback_http_request(self.port, "GET", &path, &self.token, None, 4000)
             .map_err(|e| format!("뷰어 화면 스냅샷 오류: {e}"))
     }
 
+    pub fn snapshot_jpeg(&self) -> Result<Vec<u8>, String> {
+        self.snapshot_jpeg_sized(960)
+    }
+
     pub fn execute_action(&self, act: &ParsedAiAction) -> Result<String, String> {
-        let payload = format!(
-            "{{\"action\":\"{}\",\"x\":{:.5},\"y\":{:.5},\"text\":\"{}\",\"key\":\"{}\",\"delta\":{},\"thought\":\"{}\",\"message\":\"{}\"}}",
-            json_escape(&act.action),
-            act.x,
-            act.y,
-            json_escape(&act.text),
-            json_escape(&act.key),
-            act.delta,
-            json_escape(&act.thought),
-            json_escape(&act.message),
-        );
+        let payload = format_bridge_action_json(act);
         let resp = loopback_http_request(
             self.port,
             "POST",
@@ -602,6 +673,89 @@ fn extract_loopback_port(url: &str) -> Option<u16> {
     }
 }
 
+/// Best-effort unload of the previously selected local Basalt server when switching presets
+/// to a different loopback port so two large models do not collide in unified memory / commit charge.
+pub fn try_unload_local_basalt_switch(old_url: &str, new_url: &str, api_key_file: &std::path::Path) {
+    let Some(old_port) = extract_loopback_port(old_url) else {
+        return;
+    };
+    if Some(old_port) == extract_loopback_port(new_url) {
+        return;
+    }
+    let api_key = std::env::var("CM_LLM_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fs::read_to_string(api_key_file)
+                .ok()
+                .map(|s| s.trim().to_owned())
+        })
+        .unwrap_or_default();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, old_port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
+    let auth_hdr = if api_key.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {api_key}\r\n")
+    };
+    let req = format!(
+        "POST /v1/unload HTTP/1.1\r\nHost: 127.0.0.1:{old_port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n{auth_hdr}Connection: close\r\n\r\n{{}}"
+    );
+    let _ = stream.write_all(req.as_bytes());
+    let _ = stream.flush();
+    let mut buf = [0u8; 256];
+    let _ = stream.read(&mut buf);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmPreset {
+    pub name: String,
+    pub url: String,
+    pub model: String,
+}
+
+/// Loads user-defined local LLM presets from `%APPDATA%\ComputerMirror\llm-presets.json`.
+/// Keeps the public repository free of personal ports or model paths.
+pub fn load_llm_presets() -> Vec<LlmPreset> {
+    let path = config_dir().join("llm-presets.json");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Some(JsonVal::Arr(items)) = parse_json(&raw) {
+            let mut out = Vec::new();
+            for item in items {
+                let Some(url) = item.get_str("url").map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(model) = item.get_str("model").map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let name = item
+                    .get_str("name")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(model);
+                out.push(LlmPreset {
+                    name: name.to_owned(),
+                    url: url.to_owned(),
+                    model: model.to_owned(),
+                });
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    vec![LlmPreset {
+        name: "Local OpenAI-Compatible (Default)".into(),
+        url: env_or("CM_LLM_SMART_URL", "http://127.0.0.1:8080/v1/chat/completions"),
+        model: env_or("CM_LLM_SMART_MODEL", "local-smart"),
+    }]
+}
+
 #[derive(Debug, Clone)]
 pub struct DesktopVisionConfig {
     pub local_smart_url: String,
@@ -614,6 +768,12 @@ pub struct DesktopVisionConfig {
     pub gateway_url: String,
     pub gateway_pin: String,
     pub asr_endpoint: String,
+    pub fast_reasoning_budget: u32,
+    pub complex_reasoning_budget: u32,
+    pub always_vision: bool,
+    pub set_of_mark: bool,
+    pub vision_max_width: u32,
+    pub vad_silence_ms: u32,
 }
 
 impl Default for DesktopVisionConfig {
@@ -639,6 +799,12 @@ impl Default for DesktopVisionConfig {
             gateway_url: env_or("CM_GATEWAY_URL", ""),
             gateway_pin: pin,
             asr_endpoint: env_or("CM_ASR_ENDPOINT", ""),
+            fast_reasoning_budget: 28,
+            complex_reasoning_budget: 72,
+            always_vision: true,
+            set_of_mark: true,
+            vision_max_width: 960,
+            vad_silence_ms: 750,
         }
     }
 }
@@ -650,6 +816,9 @@ pub struct DesktopVisionClient {
 }
 
 impl DesktopVisionClient {
+    pub fn reset_schema_cache(&self) {
+        self.schema_unsupported_urls.lock().unwrap().clear();
+    }
     pub fn new(cfg: DesktopVisionConfig) -> Self {
         Self {
             cfg: Mutex::new(cfg),
@@ -735,10 +904,30 @@ impl DesktopVisionClient {
                 })
                 .unwrap_or_default();
 
-            let (s_eff, s_bud) = if complex_plan { ("low", Some(160u32)) } else { ("none", None) };
-            let smart = (&cfg.local_smart_url, &cfg.local_smart_model, s_eff, s_bud, 460u32);
-            let fast = (&cfg.local_fast_url, &cfg.local_fast_model, "none", None, 320u32);
-            let accurate = (&cfg.local_accurate_url, &cfg.local_accurate_model, "low", Some(320u32), 620u32);
+            let route_params = |model: &str, is_fast_slot: bool, is_acc_slot: bool| -> (&str, Option<u32>, u32) {
+                let low = model.to_ascii_lowercase();
+                let force_low_think = low.contains("glimmer") || low.contains("mistral");
+                let want_complex = complex_plan || is_acc_slot;
+                if force_low_think {
+                    if want_complex && !is_fast_slot {
+                        ("low", Some(cfg.complex_reasoning_budget.max(48)), 480u32)
+                    } else {
+                        ("low", Some(cfg.fast_reasoning_budget.max(16)), 280u32)
+                    }
+                } else if !want_complex && (cfg.fast_reasoning_budget == 0 || is_fast_slot) {
+                    ("none", None, 280u32)
+                } else if want_complex {
+                    ("low", Some(cfg.complex_reasoning_budget.max(32)), 460u32)
+                } else {
+                    ("low", Some(cfg.fast_reasoning_budget.max(16)), 300u32)
+                }
+            };
+            let (s_eff, s_bud, s_max) = route_params(&cfg.local_smart_model, false, false);
+            let (f_eff, f_bud, f_max) = route_params(&cfg.local_fast_model, true, false);
+            let (a_eff, a_bud, a_max) = route_params(&cfg.local_accurate_model, false, true);
+            let smart = (&cfg.local_smart_url, &cfg.local_smart_model, s_eff, s_bud, s_max);
+            let fast = (&cfg.local_fast_url, &cfg.local_fast_model, f_eff, f_bud, f_max);
+            let accurate = (&cfg.local_accurate_url, &cfg.local_accurate_model, a_eff, a_bud, a_max);
 
             let order = match prof {
                 "fast" => [fast, smart, accurate],
@@ -746,15 +935,43 @@ impl DesktopVisionClient {
                 _ => [smart, fast, accurate],
             };
 
+            let strict_schema = std::env::var("CM_LLM_STRICT_SCHEMA")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let extract_content = |raw: &str| -> Option<String> {
+                parse_json(raw).and_then(|v| {
+                    v.get("choices")
+                        .and_then(JsonVal::as_arr)
+                        .and_then(|a| a.first())
+                        .and_then(|c| c.get("message"))
+                        .and_then(|m| m.get_str("content"))
+                        .map(str::to_owned)
+                })
+            };
+
             let t0 = Instant::now();
+            let mut tried_urls: Vec<String> = Vec::new();
+            let mut last_local_err: Option<String> = None;
             for (url, model, effort, budget, max_tok) in order {
+                if tried_urls.iter().any(|u| u == url) {
+                    continue;
+                }
+                tried_urls.push(url.clone());
                 let use_schema = !self
                     .schema_unsupported_urls
                     .lock()
                     .unwrap()
                     .iter()
                     .any(|u| u == url);
-                let schema_opt = if use_schema { Some(CM_STEP_JSON_SCHEMA) } else { None };
+                let schema_opt = if use_schema {
+                    if strict_schema {
+                        Some(CM_STEP_JSON_SCHEMA)
+                    } else {
+                        Some("json_object")
+                    }
+                } else {
+                    None
+                };
                 let body = build_chat_body_ex(
                     model,
                     sys_prompt,
@@ -766,6 +983,25 @@ impl DesktopVisionClient {
                     budget,
                     schema_opt,
                 );
+                let retry_without_schema = || {
+                    let mut unsupported = self.schema_unsupported_urls.lock().unwrap();
+                    if !unsupported.iter().any(|u| u == url) {
+                        unsupported.push(url.clone());
+                    }
+                    drop(unsupported);
+                    let fallback_body = build_chat_body_ex(
+                        model,
+                        sys_prompt,
+                        history,
+                        user_prompt,
+                        b64_opt,
+                        max_tok,
+                        effort,
+                        budget,
+                        None,
+                    );
+                    post_local_openai_chat(url, &api_key, &fallback_body)
+                };
                 let resp = match post_local_openai_chat(url, &api_key, &body) {
                     Ok(raw) => Ok(raw),
                     Err(e)
@@ -775,37 +1011,36 @@ impl DesktopVisionClient {
                                 || e.to_string().contains("json_schema")
                                 || e.to_string().contains("response_format")) =>
                     {
-                        self.schema_unsupported_urls
-                            .lock()
-                            .unwrap()
-                            .push(url.clone());
-                        let fallback_body = build_chat_body_ex(
-                            model,
-                            sys_prompt,
-                            history,
-                            user_prompt,
-                            b64_opt,
-                            max_tok,
-                            effort,
-                            budget,
-                            None,
-                        );
-                        post_local_openai_chat(url, &api_key, &fallback_body)
+                        retry_without_schema()
                     }
                     Err(e) => Err(e),
                 };
-                if let Ok(raw) = resp {
-                    let llm_ms = t0.elapsed().as_millis();
-                    if let Some(content) = parse_json(&raw).and_then(|v| {
-                        v.get("choices")
-                            .and_then(JsonVal::as_arr)
-                            .and_then(|a| a.first())
-                            .and_then(|c| c.get("message"))
-                            .and_then(|m| m.get_str("content"))
-                            .map(str::to_owned)
-                    }) {
-                        return Ok((content.trim().to_owned(), model.clone(), llm_ms));
+                match resp {
+                    Ok(raw) => {
+                        if let Some(content) = extract_content(&raw) {
+                            let trimmed = content.trim();
+                            if use_schema && parse_json(trimmed).is_none() {
+                                if let Ok(retry_raw) = retry_without_schema() {
+                                    if let Some(retry_content) = extract_content(&retry_raw) {
+                                        let llm_ms = t0.elapsed().as_millis();
+                                        return Ok((retry_content.trim().to_owned(), model.clone(), llm_ms));
+                                    }
+                                }
+                            }
+                            let llm_ms = t0.elapsed().as_millis();
+                            return Ok((trimmed.to_owned(), model.clone(), llm_ms));
+                        } else {
+                            last_local_err = Some(format!("{model}: 빈 응답 또는 파싱 불가"));
+                        }
                     }
+                    Err(e) => {
+                        last_local_err = Some(format!("{model}: {e}"));
+                    }
+                }
+            }
+            if cfg.gateway_url.trim().is_empty() {
+                if let Some(err) = last_local_err {
+                    return Err(format!("로컬 LLM 오류 ({err})"));
                 }
             }
         }
@@ -962,11 +1197,376 @@ pub fn asr_token_path() -> PathBuf {
     config_dir().join("asr-token.txt")
 }
 
+pub fn asr_endpoint_configured(ep: &str) -> bool {
+    if ep.trim().starts_with("http://") {
+        return true;
+    }
+    zgx_asr_configured()
+}
+
 pub fn zgx_asr_configured() -> bool {
+    if std::env::var("CM_ASR_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().starts_with("http://"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
     fs::read_to_string(asr_token_path())
         .ok()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false)
+}
+
+/// Encodes raw 16-bit signed LE mono PCM bytes into a standard 44-byte RIFF WAV container.
+pub fn pcm16_to_wav_bytes(pcm16: &[u8], sample_rate: u32) -> Vec<u8> {
+    let even_len = pcm16.len() & !1;
+    let data_len = even_len as u32;
+    let sr = sample_rate.max(8_000);
+    let byte_rate = sr * 2;
+    let mut out = Vec::with_capacity(44 + even_len);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes());  // PCM format
+    out.extend_from_slice(&1u16.to_le_bytes());  // mono
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());  // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&pcm16[..even_len]);
+    out
+}
+
+fn parse_loopback_http_url(url: &str) -> Result<(String, u16, String), String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("로컬 HTTP URL(http://127.0.0.1/localhost)만 지원합니다: {trimmed}"))?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (
+            h,
+            p.parse::<u16>().map_err(|_| format!("잘못된 포트: {host_port}"))?,
+        ),
+        None => (host_port, 80u16),
+    };
+    if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
+        return Err(format!("보안상 루프백 주소만 허용됩니다: {host}"));
+    }
+    Ok((host_port.to_owned(), port, path.to_owned()))
+}
+
+fn read_http_raw_response(stream: &mut TcpStream) -> Result<(u16, String, Vec<u8>), String> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let hdr_end = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err("로컬 HTTP 서버가 응답 없이 종료되었습니다.".into()),
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                if raw.len() > 64 * 1024 {
+                    return Err("HTTP 헤더가 비정상적으로 큽니다.".into());
+                }
+            }
+            Err(e) => return Err(format!("로컬 HTTP 응답 수신 오류: {e}")),
+        }
+    };
+    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]).into_owned();
+    let status = hdr_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let is_chunked = hdr_str.lines().any(|l| {
+        let low = l.to_ascii_lowercase();
+        low.starts_with("transfer-encoding:") && low.contains("chunked")
+    });
+    let content_len = hdr_str.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("content-length") {
+            v.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+
+    let mut body = raw[hdr_end + 4..].to_vec();
+    if let Some(need) = content_len {
+        while body.len() < need {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(e) => return Err(format!("HTTP 본문 수신 오류: {e}")),
+            }
+        }
+        body.truncate(need);
+    } else {
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(e) => return Err(format!("HTTP 본문 수신 오류: {e}")),
+            }
+        }
+    }
+    let decoded = if is_chunked {
+        crate::mobile_ai::decode_chunked(&body)
+    } else {
+        body
+    };
+    Ok((status, hdr_str, decoded))
+}
+
+/// Transcribes 16 kHz mono PCM16 LE bytes via a local OpenAI-compatible HTTP endpoint
+/// (e.g. local Whisper server `http://127.0.0.1:8000/v1/audio/transcriptions`).
+pub fn transcribe_pcm16_via_openai_http(
+    url: &str,
+    pcm16: &[u8],
+    lang: &str,
+) -> Result<(String, u64), String> {
+    let even_len = pcm16.len() & !1;
+    if even_len < 640 {
+        return Ok((String::new(), 0));
+    }
+    let (host_hdr, port, path) = parse_loopback_http_url(url)?;
+    let wav = pcm16_to_wav_bytes(&pcm16[..even_len], 16_000);
+    let model = env_or("CM_ASR_MODEL", "whisper-turbo");
+    let lang_clean = if lang.trim().is_empty() { "ko" } else { lang.trim() };
+
+    let mut rand_b = [0u8; 8];
+    let _ = getrandom::fill(&mut rand_b);
+    let mut boundary = String::from("----CMBoundary");
+    for b in rand_b {
+        boundary.push_str(&format!("{b:02x}"));
+    }
+
+    let mut body = Vec::with_capacity(wav.len() + 512);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&wav);
+    body.extend_from_slice(
+        format!(
+            "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang_clean}\r\n--{boundary}--\r\n"
+        )
+        .as_bytes(),
+    );
+
+    let t0 = Instant::now();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("로컬 HTTP ASR 연결 실패 ({url}): {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(25)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_nodelay(true);
+
+    let req_hdr = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {host_hdr}\r\n\
+         Content-Type: multipart/form-data; boundary={boundary}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(req_hdr.as_bytes())
+        .and_then(|_| stream.write_all(&body))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("로컬 HTTP ASR 요청 전송 실패: {e}"))?;
+
+    let (status, _hdr, resp_body) = read_http_raw_response(&mut stream)?;
+    let resp_str = String::from_utf8_lossy(&resp_body);
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "로컬 HTTP ASR 오류 (HTTP {status}): {}",
+            resp_str.trim().chars().take(160).collect::<String>()
+        ));
+    }
+    let text = parse_json(resp_str.trim())
+        .and_then(|v| v.get_str("text").map(str::to_owned))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    Ok((text, t0.elapsed().as_millis() as u64))
+}
+
+/// Synthesizes natural speech WAV bytes via a local OpenAI-compatible `/v1/audio/speech` server
+/// (e.g. Surface Voicebox `Qwen3-TTS 1.7B` or a future `Supertonic-2` ONNX local server).
+pub fn synthesize_openai_tts_wav(
+    url: &str,
+    model: &str,
+    voice: &str,
+    text: &str,
+) -> Result<Vec<u8>, String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (host_hdr, port, path) = parse_loopback_http_url(url)?;
+    let payload = format!(
+        "{{\"model\":\"{}\",\"input\":\"{}\",\"voice\":\"{}\",\"response_format\":\"wav\"}}",
+        json_escape(model),
+        json_escape(clean),
+        json_escape(voice),
+    );
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("로컬 TTS 연결 실패 ({url}): {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let req_hdr = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {host_hdr}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        payload.len()
+    );
+    stream
+        .write_all(req_hdr.as_bytes())
+        .and_then(|_| stream.write_all(payload.as_bytes()))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("로컬 TTS 요청 전송 실패: {e}"))?;
+    let (status, _hdr, body) = read_http_raw_response(&mut stream)?;
+    if !(200..300).contains(&status) {
+        let msg = String::from_utf8_lossy(&body);
+        return Err(format!("로컬 TTS 오류 (HTTP {status}): {}", msg.chars().take(120).collect::<String>()));
+    }
+    if !body.starts_with(b"RIFF") {
+        return Err("로컬 TTS 응답이 유효한 RIFF WAV가 아닙니다.".into());
+    }
+    Ok(body)
+}
+
+/// Pure-Rust adaptive 16 kHz mono PCM16 Voice Activity Detector (`20ms` = 320 samples/frame).
+pub struct MicVad {
+    speaking: bool,
+    hot_frames: usize,
+    silence_ms: u32,
+    silence_cutoff_ms: u32,
+    speech_ms: u32,
+    noise_floor: f32,
+    pre_roll: std::collections::VecDeque<Vec<u8>>,
+    chunks: Vec<u8>,
+}
+
+impl Default for MicVad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MicVad {
+    pub fn new() -> Self {
+        Self {
+            speaking: false,
+            hot_frames: 0,
+            silence_ms: 0,
+            silence_cutoff_ms: 450,
+            speech_ms: 0,
+            noise_floor: 0.008,
+            pre_roll: std::collections::VecDeque::with_capacity(14),
+            chunks: Vec::with_capacity(320 * 2 * 100),
+        }
+    }
+
+    pub fn set_silence_cutoff_ms(&mut self, ms: u32) {
+        self.silence_cutoff_ms = ms.clamp(220, 2000);
+    }
+
+    pub fn reset(&mut self) {
+        self.speaking = false;
+        self.hot_frames = 0;
+        self.silence_ms = 0;
+        self.speech_ms = 0;
+        self.pre_roll.clear();
+        self.chunks.clear();
+    }
+
+    /// Feeds one frame of 16 kHz mono `i16` samples and returns `(level_0_1, is_speech, Option<utterance_pcm16>)`.
+    pub fn feed_pcm16_frame(&mut self, samples: &[i16]) -> (f32, bool, Option<Vec<u8>>) {
+        if samples.is_empty() {
+            return (0.0, self.speaking, None);
+        }
+        let mut sum_sq: f64 = 0.0;
+        let mut frame_bytes = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            let x = s as f64 / 32768.0;
+            sum_sq += x * x;
+            frame_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+        let frame_ms = ((samples.len() as u64 * 1000) / 16_000).max(1) as u32;
+        let start_thresh = (self.noise_floor * 2.7).max(0.017);
+        let hold_thresh = (self.noise_floor * 1.7).max(0.011);
+        let level_0_1 = (rms * 10.0).clamp(0.0, 1.0);
+
+        if !self.speaking {
+            self.pre_roll.push_back(frame_bytes);
+            while self.pre_roll.len() > 13 {
+                // ~260ms pre-roll at 20ms/frame
+                self.pre_roll.pop_front();
+            }
+            if rms > start_thresh {
+                self.hot_frames += 1;
+                if self.hot_frames >= 2 {
+                    self.speaking = true;
+                    self.silence_ms = 0;
+                    self.speech_ms = frame_ms * (self.pre_roll.len() as u32);
+                    self.chunks.clear();
+                    for pr in self.pre_roll.drain(..) {
+                        self.chunks.extend_from_slice(&pr);
+                    }
+                    return (level_0_1, true, None);
+                }
+            } else {
+                self.hot_frames = 0;
+                self.noise_floor = (self.noise_floor * 0.94 + rms * 0.06).clamp(0.004, 0.028);
+            }
+            return (level_0_1, false, None);
+        }
+
+        self.chunks.extend_from_slice(&frame_bytes);
+        self.speech_ms = self.speech_ms.saturating_add(frame_ms);
+        if rms > hold_thresh {
+            self.silence_ms = 0;
+        } else {
+            self.silence_ms = self.silence_ms.saturating_add(frame_ms);
+        }
+
+        if self.silence_ms >= self.silence_cutoff_ms || self.speech_ms >= 14_000 {
+            let captured = std::mem::take(&mut self.chunks);
+            let dur = self.speech_ms;
+            self.speaking = false;
+            self.hot_frames = 0;
+            self.silence_ms = 0;
+            self.speech_ms = 0;
+            self.pre_roll.clear();
+            if dur >= 300 && !captured.is_empty() {
+                return (level_0_1, false, Some(captured));
+            }
+            return (level_0_1, false, None);
+        }
+
+        (level_0_1, true, None)
+    }
 }
 
 pub fn encode_ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -991,12 +1591,17 @@ pub fn encode_ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Transcribes 16 kHz mono PCM16 LE bytes via a local `Qwen3-ASR` WebSocket server (`oneshot`).
+/// Transcribes 16 kHz mono PCM16 LE bytes via either:
+/// - a local OpenAI-compatible HTTP endpoint (`http://127.0.0.1:.../v1/audio/transcriptions`), or
+/// - a legacy `Qwen3-ASR` WebSocket server (`host:port/stream`).
 pub fn transcribe_pcm16_via_zgx_asr(
     endpoint: &str,
     pcm16: &[u8],
     lang: &str,
 ) -> Result<(String, u64), String> {
+    if endpoint.trim().starts_with("http://") {
+        return transcribe_pcm16_via_openai_http(endpoint, pcm16, lang);
+    }
     let token = fs::read_to_string(asr_token_path())
         .ok()
         .map(|s| s.trim().to_owned())
@@ -1461,6 +2066,138 @@ mod win_https {
     }
 }
 
+/// Compact 5x7 pixel glyphs for digits `'0'..='9'` used by pure-Rust Set-of-Mark overlays.
+const DIGIT_5X7: [[u8; 7]; 10] = [
+    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110], // 0
+    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110], // 1
+    [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111], // 2
+    [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110], // 3
+    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010], // 4
+    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110], // 5
+    [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110], // 6
+    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000], // 7
+    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110], // 8
+    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100], // 9
+];
+
+/// Draws crisp Set-of-Mark numbered bounding boxes onto a top-down 32bpp BGRA buffer in pure Rust.
+/// Each mark is `(element_id, bx, by, bw, bh)` in pixel coordinates matching `(w, h)`.
+pub fn draw_set_of_mark_bgra(
+    bgra: &mut [u8],
+    w: u32,
+    h: u32,
+    marks: &[(u32, i32, i32, i32, i32)],
+) {
+    if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return;
+    }
+    let wi = w as i32;
+    let hi = h as i32;
+    let dot_scale = if w >= 2200 { 2i32 } else { 1i32 };
+    let put_px = |buf: &mut [u8], x: i32, y: i32, b: u8, g: u8, r: u8| {
+        if x >= 0 && y >= 0 && x < wi && y < hi {
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            buf[idx] = b;
+            buf[idx + 1] = g;
+            buf[idx + 2] = r;
+            buf[idx + 3] = 0xFF;
+        }
+    };
+
+    let mut placed_badges: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for &(id, bx, by, bw, bh) in marks.iter().take(60) {
+        if id == 0 || bw < 8 || bh < 8 {
+            continue;
+        }
+        // Skip huge full-screen containers so they never clutter the screenshot.
+        if (bw as u64) * 10 > (w as u64) * 6 && (bh as u64) * 10 > (h as u64) * 6 {
+            continue;
+        }
+        let x0 = bx.clamp(0, wi - 1);
+        let y0 = by.clamp(0, hi - 1);
+        let x1 = (bx + bw).clamp(x0 + 1, wi - 1);
+        let y1 = (by + bh).clamp(y0 + 1, hi - 1);
+
+        // Subtle high-contrast amber box border (#f59e0b -> BGR 0x0B, 0x9E, 0xF5)
+        for px in x0..=x1 {
+            put_px(bgra, px, y0, 0x0B, 0x9E, 0xF5);
+            put_px(bgra, px, y1, 0x0B, 0x9E, 0xF5);
+        }
+        for py in y0..=y1 {
+            put_px(bgra, x0, py, 0x0B, 0x9E, 0xF5);
+            put_px(bgra, x1, py, 0x0B, 0x9E, 0xF5);
+        }
+
+        let label = id.to_string();
+        let num_chars = label.len() as i32;
+        let glyph_w = 5 * dot_scale;
+        let glyph_h = 7 * dot_scale;
+        let gap = dot_scale;
+        let pad_x = 3 * dot_scale;
+        let pad_y = 2 * dot_scale;
+        let badge_w = num_chars * glyph_w + (num_chars - 1) * gap + pad_x * 2;
+        let badge_h = glyph_h + pad_y * 2;
+
+        let mut tx = x0.clamp(0, (wi - badge_w).max(0));
+        let mut ty = (y0 - badge_h / 2).clamp(0, (hi - badge_h).max(0));
+        // Simple nudge to avoid covering a previously placed badge
+        for _ in 0..3 {
+            let overlaps = placed_badges.iter().any(|&(px, py, pw, ph)| {
+                tx < px + pw && tx + badge_w > px && ty < py + ph && ty + badge_h > py
+            });
+            if !overlaps {
+                break;
+            }
+            ty = (ty + badge_h + 2).clamp(0, (hi - badge_h).max(0));
+        }
+        if placed_badges.iter().any(|&(px, py, pw, ph)| {
+            tx < px + pw && tx + badge_w > px && ty < py + ph && ty + badge_h > py
+        }) {
+            tx = (x1 - badge_w).clamp(0, (wi - badge_w).max(0));
+        }
+        placed_badges.push((tx, ty, badge_w, badge_h));
+
+        // Dark slate fill (#0f172a -> BGR 0x2A, 0x17, 0x0F) + amber border
+        for py in ty..(ty + badge_h) {
+            for px in tx..(tx + badge_w) {
+                let border = px == tx || py == ty || px == tx + badge_w - 1 || py == ty + badge_h - 1;
+                if border {
+                    put_px(bgra, px, py, 0x0B, 0x9E, 0xF5);
+                } else {
+                    put_px(bgra, px, py, 0x2A, 0x17, 0x0F);
+                }
+            }
+        }
+        // Crisp white digits
+        for (ci, ch) in label.bytes().enumerate() {
+            if !(b'0'..=b'9').contains(&ch) {
+                continue;
+            }
+            let glyph = &DIGIT_5X7[(ch - b'0') as usize];
+            let gx = tx + pad_x + (ci as i32) * (glyph_w + gap);
+            let gy = ty + pad_y;
+            for (row, &bits) in glyph.iter().enumerate() {
+                for col in 0..5 {
+                    if (bits & (1 << (4 - col))) != 0 {
+                        for sy in 0..dot_scale {
+                            for sx in 0..dot_scale {
+                                put_px(
+                                    bgra,
+                                    gx + col * dot_scale + sx,
+                                    gy + (row as i32) * dot_scale + sy,
+                                    0xFF,
+                                    0xFF,
+                                    0xFF,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Native Local Screen Capture (JPEG) & Local Input Injection
 // ============================================================================
@@ -1503,8 +2240,9 @@ pub mod local_win {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        SetForegroundWindow, ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOWNORMAL,
+        GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN,
+        SW_RESTORE, SW_SHOWNORMAL,
     };
 
     static LAST_TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -1534,18 +2272,38 @@ pub mod local_win {
         let lower = title.to_ascii_lowercase();
         title.is_empty()
             || lower.contains("computer mirror ai")
+            || lower.contains("computer mirror dive")
+            || lower.contains("computer mirror v2")
+            || lower == "cmtophud"
+            || lower == "cmcmdbar"
+            || lower == "cmoptionswnd"
+            || lower == "cmredpen"
+            || lower == "cmoverlay"
+            || lower == "smooth"
             || lower == "program manager"
+            || lower.contains("windows 셸 환경 호스트")
             || lower.contains("windows 입력 환경")
             || lower.contains("nvidia geforce overlay")
             || lower.contains("computermirrorprivacy")
     }
 
-    /// Returns currently visible top-level desktop window titles (excluding the AI HUD itself).
+    fn is_ignored_hwnd(hwnd: HWND, title: &str, skip_minimized: bool) -> bool {
+        if is_ignored_window_title(title) {
+            return true;
+        }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if super::is_ignored_ex_style(ex_style) {
+            return true;
+        }
+        skip_minimized && unsafe { IsIconic(hwnd) != 0 }
+    }
+
+    /// Returns currently visible top-level desktop window titles (excluding AI HUDs & overlays).
     pub fn list_visible_windows() -> Vec<String> {
         unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {
             if IsWindowVisible(hwnd) != 0 {
                 let title = hwnd_title(hwnd);
-                if !is_ignored_window_title(&title) {
+                if !is_ignored_hwnd(hwnd, &title, false) {
                     let list = &mut *(lparam as *mut Vec<String>);
                     if list.len() < 16 && !list.iter().any(|x| x == &title) {
                         list.push(title);
@@ -1593,32 +2351,41 @@ pub mod local_win {
     }
 
     pub fn focus_window_by_title(query: &str) -> Result<String, String> {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim();
         if q.is_empty() {
             return Err("창 제목이 비어 있습니다.".into());
         }
         struct FindCtx {
             q: String,
-            found: Option<(HWND, String)>,
+            found_active: Option<(HWND, String)>,
+            found_minimized: Option<(HWND, String)>,
         }
         unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {
             if IsWindowVisible(hwnd) != 0 {
                 let title = hwnd_title(hwnd);
-                if !is_ignored_window_title(&title) {
+                if !is_ignored_hwnd(hwnd, &title, false) {
                     let ctx = &mut *(lparam as *mut FindCtx);
-                    if title.to_ascii_lowercase().contains(&ctx.q) {
-                        ctx.found = Some((hwnd, title));
-                        return 0;
+                    if super::window_title_matches_query(&title, &ctx.q) {
+                        if IsIconic(hwnd) == 0 {
+                            ctx.found_active = Some((hwnd, title));
+                            return 0;
+                        } else if ctx.found_minimized.is_none() {
+                            ctx.found_minimized = Some((hwnd, title));
+                        }
                     }
                 }
             }
             1
         }
-        let mut ctx = FindCtx { q, found: None };
+        let mut ctx = FindCtx {
+            q: q.to_owned(),
+            found_active: None,
+            found_minimized: None,
+        };
         unsafe {
             EnumWindows(Some(cb), (&mut ctx as *mut FindCtx) as LPARAM);
         }
-        if let Some((hwnd, matched_title)) = ctx.found {
+        if let Some((hwnd, matched_title)) = ctx.found_active.or(ctx.found_minimized) {
             force_foreground(hwnd);
             thread::sleep(Duration::from_millis(120));
             Ok(format!("창 전환: {matched_title}"))
@@ -1627,27 +2394,29 @@ pub mod local_win {
         }
     }
 
-    /// Prevents keyboard shortcuts / game keys from getting trapped inside the `Computer Mirror AI` HUD!
+    /// Prevents keyboard shortcuts / game keys from getting trapped in overlays or AI HUDs!
     fn ensure_non_ai_foreground() {
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_null() {
             let title = hwnd_title(fg);
-            if !title.to_ascii_lowercase().contains("computer mirror ai") {
-                if !is_ignored_window_title(&title) {
-                    LAST_TARGET_HWND.store(fg as usize, Ordering::Release);
-                }
+            if !is_ignored_hwnd(fg, &title, true) {
+                LAST_TARGET_HWND.store(fg as usize, Ordering::Release);
                 return;
             }
         }
         let saved = LAST_TARGET_HWND.load(Ordering::Acquire) as HWND;
         if !saved.is_null() && unsafe { IsWindow(saved) != 0 && IsWindowVisible(saved) != 0 } {
-            force_foreground(saved);
-            thread::sleep(Duration::from_millis(80));
-            return;
+            let title = hwnd_title(saved);
+            if !is_ignored_hwnd(saved, &title, false) {
+                force_foreground(saved);
+                thread::sleep(Duration::from_millis(80));
+                return;
+            }
         }
-        // Fallback: pick the top-most visible non-AI desktop window
-        if let Some(first_title) = list_visible_windows().into_iter().next() {
-            let _ = focus_window_by_title(&first_title);
+        // Fallback: pick the top-most non-minimized, non-overlay desktop window
+        if let Some((hwnd, _)) = get_target_non_ai_hwnd() {
+            force_foreground(hwnd);
+            thread::sleep(Duration::from_millis(80));
         }
     }
 
@@ -1671,10 +2440,30 @@ pub mod local_win {
         }
     }
 
-    fn open_allowed_app(raw: &str) -> Result<String, String> {
+    fn open_allowed_app(raw: &str, prefer_existing: bool) -> Result<String, String> {
         let key = raw.trim().to_ascii_lowercase();
         if key.is_empty() {
             return Err("실행할 앱 이름이 비어 있습니다.".into());
+        }
+        // Map common bilingual app names before existing-window check and Start Menu `.lnk` search.
+        let alias_key = match key.as_str() {
+            "kakaotalk" | "카카오" => "카카오톡",
+            "디스코드" => "discord",
+            "노션" => "notion",
+            "옵시디언" => "obsidian",
+            "텔레그램" => "telegram",
+            "사이드" | "어사이드" => "aside",
+            other => other,
+        };
+        if prefer_existing {
+            if let Ok(msg) = focus_window_by_title(raw) {
+                return Ok(format!("이미 열린 창으로 전환: {}", msg.strip_prefix("창 전환: ").unwrap_or(&msg)));
+            }
+            if alias_key != key {
+                if let Ok(msg) = focus_window_by_title(alias_key) {
+                    return Ok(format!("이미 열린 창으로 전환: {}", msg.strip_prefix("창 전환: ").unwrap_or(&msg)));
+                }
+            }
         }
         let static_target = match key.as_str() {
             "chrome" | "google chrome" | "크롬" => Some("chrome.exe"),
@@ -1697,14 +2486,15 @@ pub mod local_win {
         };
         if let Some(target) = static_target {
             shell_open(target)?;
-            thread::sleep(Duration::from_millis(350));
+            thread::sleep(Duration::from_millis(450));
+            let _ = get_target_non_ai_hwnd();
             return Ok(format!("앱 실행: {target}"));
         }
 
-        // Dynamic Start Menu `.lnk` fuzzy search (supports KakaoTalk, Discord, Slack, Aside, Steam, OBS, etc.)
-        if let Some((lnk_name, lnk_path)) = find_start_menu_shortcut(&key) {
+        if let Some((lnk_name, lnk_path)) = find_start_menu_shortcut(alias_key) {
             shell_open(&lnk_path.to_string_lossy())?;
             thread::sleep(Duration::from_millis(450));
+            let _ = get_target_non_ai_hwnd();
             return Ok(format!("시작 메뉴 앱 실행: {lnk_name}"));
         }
 
@@ -1786,6 +2576,10 @@ pub mod local_win {
         pub ny: f64,
         pub px: i32,
         pub py: i32,
+        pub bx: i32,
+        pub by: i32,
+        pub bw: i32,
+        pub bh: i32,
     }
 
     #[derive(Debug, Clone)]
@@ -1909,7 +2703,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
         $seen = New-Object System.Collections.Generic.HashSet[string]
 
         foreach ($el in $items) {
-            if ($primary.Count -ge 42 -and $secondary.Count -ge 10) { break }
+            if ($primary.Count -ge 68 -and $secondary.Count -ge 12) { break }
             try {
                 $cur = $el.Current
                 if ($cur.IsOffscreen -or -not $cur.IsControlElement) { continue }
@@ -1936,16 +2730,20 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 $ny = [Math]::Round($cy / $scrH, 4).ToString($inv)
                 $px = [int]$cx
                 $py = [int]$cy
-                $entry = "`"t`":`"$(EscJson $ct)`",`"n`":`"$(EscJson $nm)`",`"x`":$nx,`"y`":$ny,`"px`":$px,`"py`":$py"
+                $bx = [int]$r.X
+                $by = [int]$r.Y
+                $bw = [int]$r.Width
+                $bh = [int]$r.Height
+                $entry = "`"t`":`"$(EscJson $ct)`",`"n`":`"$(EscJson $nm)`",`"x`":$nx,`"y`":$ny,`"px`":$px,`"py`":$py,`"bx`":$bx,`"by`":$by,`"bw`":$bw,`"bh`":$bh"
                 if ($isPrim) {
-                    if ($primary.Count -lt 42) { $primary.Add($entry) }
+                    if ($primary.Count -lt 68) { $primary.Add($entry) }
                 } else {
-                    if ($secondary.Count -lt 10) { $secondary.Add($entry) }
+                    if ($secondary.Count -lt 12) { $secondary.Add($entry) }
                 }
             } catch {}
         }
 
-        $sb = New-Object System.Text.StringBuilder 2048
+        $sb = New-Object System.Text.StringBuilder 4096
         $sw.Stop()
         [void]$sb.Append('{"ok":true,"title":"')
         [void]$sb.Append((EscJson $title))
@@ -1959,7 +2757,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
             $idx++
         }
         foreach ($s in $secondary) {
-            if ($idx -gt 45) { break }
+            if ($idx -gt 75) { break }
             if ($idx -gt 1) { [void]$sb.Append(',') }
             [void]$sb.Append('{"id":').Append($idx).Append(',').Append($s).Append('}')
             $idx++
@@ -2010,7 +2808,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_null() {
             let title = hwnd_title(fg);
-            if !is_ignored_window_title(&title) {
+            if !is_ignored_hwnd(fg, &title, true) {
                 LAST_TARGET_HWND.store(fg as usize, Ordering::Release);
                 return Some((fg, title));
             }
@@ -2018,18 +2816,18 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let saved = LAST_TARGET_HWND.load(Ordering::Acquire) as HWND;
         if !saved.is_null() && unsafe { IsWindow(saved) != 0 && IsWindowVisible(saved) != 0 } {
             let title = hwnd_title(saved);
-            if !is_ignored_window_title(&title) {
+            if !is_ignored_hwnd(saved, &title, true) {
                 return Some((saved, title));
             }
         }
-        // Fallback: find the top-most visible non-AI window handle
+        // Fallback: find the top-most visible non-minimized, non-overlay window handle
         struct FirstCtx {
             found: Option<(HWND, String)>,
         }
         unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {
             if IsWindowVisible(hwnd) != 0 {
                 let title = hwnd_title(hwnd);
-                if !is_ignored_window_title(&title) {
+                if !is_ignored_hwnd(hwnd, &title, true) {
                     let ctx = &mut *(lparam as *mut FirstCtx);
                     ctx.found = Some((hwnd, title));
                     return 0;
@@ -2107,6 +2905,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 let ny = item.get_f64("y").unwrap_or(0.5).clamp(0.0, 1.0);
                 let px = item.get_f64("px").unwrap_or(0.0) as i32;
                 let py = item.get_f64("py").unwrap_or(0.0) as i32;
+                let bx = item.get_f64("bx").unwrap_or(0.0) as i32;
+                let by = item.get_f64("by").unwrap_or(0.0) as i32;
+                let bw = item.get_f64("bw").unwrap_or(0.0) as i32;
+                let bh = item.get_f64("bh").unwrap_or(0.0) as i32;
                 if id > 0 {
                     elements.push(UiaElement {
                         id,
@@ -2116,6 +2918,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
                         ny,
                         px,
                         py,
+                        bx,
+                        by,
+                        bw,
+                        bh,
                     });
                 }
             }
@@ -2144,15 +2950,22 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let dy = (el.ny.clamp(0.0, 1.0) * 65535.0).round() as i32;
         send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
         let clicks = if double { 2 } else { 1 };
+        let mut sent_click = false;
         for i in 0..clicks {
             thread::sleep(Duration::from_millis(if i == 0 { 22 } else { 45 }));
-            send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN, 0);
+            let d_ok = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN, 0);
             thread::sleep(Duration::from_millis(24));
-            send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP, 0);
+            let u_ok = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP, 0);
+            if d_ok && u_ok {
+                sent_click = true;
+            }
+        }
+        if !sent_click {
+            return Err("[실패 · UIPI 권한 차단] 관리자 권한 창에는 입력이 차단되었습니다. 관리자 권한으로 실행하거나 일반 창을 선택해 주세요.".into());
         }
         thread::sleep(Duration::from_millis(45));
         let fg = unsafe { GetForegroundWindow() };
-        if !fg.is_null() && !is_ignored_window_title(&hwnd_title(fg)) {
+        if !fg.is_null() && !is_ignored_hwnd(fg, &hwnd_title(fg), true) {
             LAST_TARGET_HWND.store(fg as usize, Ordering::Release);
         }
         let kind = if double { "더블클릭" } else { "클릭" };
@@ -2647,13 +3460,73 @@ while ($null -ne ($line = $reader.ReadLine())) {
         max_width: u32,
         quality: u8,
     ) -> Result<(Vec<u8>, u32, u32), String> {
-        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        let jpg = capture_screen_rect_jpeg(0, 0, w, h, max_width, quality)?;
-        Ok((jpg, w.max(0) as u32, h.max(0) as u32))
+        capture_local_screen_jpeg_with_som(max_width, quality, &[])
     }
 
-    fn send_mouse(dx: i32, dy: i32, flags: u32, mouse_data: i32) {
+    pub fn capture_local_screen_jpeg_with_som(
+        max_width: u32,
+        quality: u8,
+        elements: &[UiaElement],
+    ) -> Result<(Vec<u8>, u32, u32), String> {
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        if elements.is_empty() {
+            let jpg = capture_screen_rect_jpeg(0, 0, w, h, max_width, quality)?;
+            return Ok((jpg, w.max(0) as u32, h.max(0) as u32));
+        }
+        if w <= 0 || h <= 0 {
+            return Err("invalid capture rect".into());
+        }
+        unsafe {
+            let screen_dc = GetDC(null_mut());
+            if screen_dc.is_null() {
+                return Err("GetDC(NULL) failed".into());
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(null_mut(), screen_dc);
+                return Err("CreateCompatibleDC failed".into());
+            }
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let mut bits: *mut c_void = null_mut();
+            let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if hbmp.is_null() || bits.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return Err("CreateDIBSection failed".into());
+            }
+            let old = SelectObject(mem_dc, hbmp);
+            let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY);
+            let stride = (w as u32) * 4;
+            let buf_len = (stride as usize) * (h as usize);
+            let res = if blt_ok != 0 {
+                let slice = std::slice::from_raw_parts_mut(bits.cast::<u8>(), buf_len);
+                let marks: Vec<(u32, i32, i32, i32, i32)> = elements
+                    .iter()
+                    .filter(|e| e.bw >= 8 && e.bh >= 8)
+                    .map(|e| (e.id, e.bx, e.by, e.bw, e.bh))
+                    .collect();
+                super::draw_set_of_mark_bgra(slice, w as u32, h as u32, &marks);
+                encode_bgra_to_jpeg(slice, w as u32, h as u32, stride, max_width, quality)
+            } else {
+                Err("BitBlt failed".into())
+            };
+            SelectObject(mem_dc, old);
+            DeleteObject(hbmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+            res.map(|jpg| (jpg, w.max(0) as u32, h.max(0) as u32))
+        }
+    }
+
+    fn send_mouse(dx: i32, dy: i32, flags: u32, mouse_data: i32) -> bool {
         if (flags & MOUSEEVENTF_LEFTDOWN) != 0 {
             AI_MOUSE_HELD_MASK.fetch_or(1, Ordering::AcqRel);
         }
@@ -2679,12 +3552,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 },
             },
         };
-        unsafe {
-            SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32) > 0 }
     }
 
-    fn send_vk(vk: u16, key_up: bool) {
+    fn send_vk(vk: u16, key_up: bool) -> bool {
         let inp = INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -2697,12 +3568,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 },
             },
         };
-        unsafe {
-            SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32) > 0 }
     }
 
-    fn send_key_event(ev: KeyEvent) {
+    fn send_key_event(ev: KeyEvent) -> bool {
         let mut flags = 0u32;
         if !ev.is_down() {
             flags |= KEYEVENTF_KEYUP;
@@ -2722,12 +3591,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 },
             },
         };
-        unsafe {
-            SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32) > 0 }
     }
 
-    fn send_unicode_unit(unit: u16) {
+    fn send_unicode_unit(unit: u16) -> bool {
         let down = INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -2753,9 +3620,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
             },
         };
         let pair = [down, up];
-        unsafe {
-            SendInput(2, pair.as_ptr(), std::mem::size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(2, pair.as_ptr(), std::mem::size_of::<INPUT>() as i32) > 0 }
     }
 
     pub fn release_local_all() {
@@ -2790,8 +3655,27 @@ while ($null -ne ($line = $reader.ReadLine())) {
 
     static TTS_CHILD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 
-    /// Stops any active Windows SAPI speech synthesis process immediately.
+    #[link(name = "winmm")]
+    extern "system" {
+        fn PlaySoundW(psz_sound: *const u16, hmod: *mut c_void, fdw_sound: u32) -> i32;
+    }
+
+    /// Plays an in-memory RIFF WAV buffer synchronously; cancelled immediately by `stop_local_tts()`.
+    pub fn play_wav_memory_blocking(wav: &[u8]) {
+        const SND_SYNC: u32 = 0x0000;
+        const SND_MEMORY: u32 = 0x0004;
+        if wav.len() >= 44 && wav.starts_with(b"RIFF") {
+            unsafe {
+                let _ = PlaySoundW(wav.as_ptr().cast(), null_mut(), SND_MEMORY | SND_SYNC);
+            }
+        }
+    }
+
+    /// Stops any active Windows SAPI speech synthesis process or in-memory WAV playback immediately.
     pub fn stop_local_tts() {
+        unsafe {
+            let _ = PlaySoundW(null(), null_mut(), 0);
+        }
         if let Some(mut child) = TTS_CHILD.lock().unwrap().take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -2869,16 +3753,36 @@ while ($null -ne ($line = $reader.ReadLine())) {
 
     /// Executes a local Windows action and optionally returns the resolved normalized click coordinates `(nx, ny)`.
     pub fn execute_local_action_ex(act: &ParsedAiAction) -> (String, Option<(f64, f64)>) {
+        execute_local_action_with_opts(act, true)
+    }
+
+    pub fn execute_local_action_with_opts(
+        act: &ParsedAiAction,
+        prefer_existing_app: bool,
+    ) -> (String, Option<(f64, f64)>) {
         let dx = (act.x.clamp(0.0, 1.0) * 65535.0).round() as i32;
         let dy = (act.y.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        let prefix_fail = |e: String| -> String {
+            if e.starts_with("[실패") {
+                e
+            } else {
+                format!("[실패] {e}")
+            }
+        };
+        let uipi_err = || -> (String, Option<(f64, f64)>) {
+            (
+                "[실패 · UIPI 권한 차단] Windows 권한 제한으로 이 창에 입력할 수 없습니다.".into(),
+                None,
+            )
+        };
 
         match act.action.as_str() {
             "click_element" => match act.element_id {
                 Some(id) => match click_uia_element(id, act.double) {
                     Ok((msg, nx, ny)) => (msg, Some((nx, ny))),
-                    Err(e) => (e, None),
+                    Err(e) => (prefix_fail(e), None),
                 },
-                None => ("click_element에 element_id가 없습니다.".into(), None),
+                None => ("[실패] click_element에 element_id가 없습니다.".into(), None),
             },
             "inspect_ui" => {
                 let title_opt = if act.title.trim().is_empty() {
@@ -2888,25 +3792,25 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 };
                 match inspect_active_window_uia(title_opt) {
                     Ok(snap) => (snap.format_for_prompt(), None),
-                    Err(e) => (format!("UI 스캔 실패: {e}"), None),
+                    Err(e) => (prefix_fail(format!("UI 스캔 실패: {e}")), None),
                 }
             }
             "search_files" => match search_user_files(&act.query, &act.folder) {
                 Ok(res) => (res, None),
-                Err(e) => (e, None),
+                Err(e) => (prefix_fail(e), None),
             },
             "open_path" => match open_local_path(&act.path) {
                 Ok(res) => (res, None),
-                Err(e) => (e, None),
+                Err(e) => (prefix_fail(e), None),
             },
             "clipboard_read" => (clipboard_read_text(), None),
             "clipboard_write" => match clipboard_write_text(&act.text) {
                 Ok(res) => (res, None),
-                Err(e) => (e, None),
+                Err(e) => (prefix_fail(e), None),
             },
             "focus_window" => match focus_window_by_title(&act.title) {
                 Ok(msg) => (msg, None),
-                Err(e) => (e, None),
+                Err(e) => (prefix_fail(e), None),
             },
             "open_url" => {
                 let u = act.url.trim();
@@ -2916,101 +3820,163 @@ while ($null -ne ($line = $reader.ReadLine())) {
                             thread::sleep(Duration::from_millis(450));
                             (format!("URL 열기: {u}"), None)
                         }
-                        Err(e) => (e, None),
+                        Err(e) => (prefix_fail(e), None),
                     }
                 } else {
-                    ("허용되지 않은 URL 형식입니다 (http/https만 허용)".into(), None)
+                    ("[실패] 허용되지 않은 URL 형식입니다 (http/https만 허용)".into(), None)
                 }
             }
-            "open_app" => match open_allowed_app(&act.app) {
+            "open_app" => match open_allowed_app(&act.app, prefer_existing_app) {
                 Ok(msg) => (msg, None),
-                Err(e) => (e, None),
+                Err(e) => (prefix_fail(e), None),
             },
             "move" => {
-                send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
+                let ok = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
+                if !ok {
+                    return uipi_err();
+                }
                 (format!("이동 ({:.2}, {:.2})", act.x, act.y), Some((act.x, act.y)))
             }
             "click" => {
-                send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
+                let m = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
                 thread::sleep(Duration::from_millis(20));
-                send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN, 0);
+                let d = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN, 0);
                 thread::sleep(Duration::from_millis(25));
-                send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP, 0);
+                let u = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP, 0);
+                if !(m || d || u) {
+                    return uipi_err();
+                }
                 thread::sleep(Duration::from_millis(40));
                 let fg = unsafe { GetForegroundWindow() };
-                if !fg.is_null() && !is_ignored_window_title(&hwnd_title(fg)) {
+                if !fg.is_null() && !is_ignored_hwnd(fg, &hwnd_title(fg), true) {
                     LAST_TARGET_HWND.store(fg as usize, Ordering::Release);
                 }
                 (format!("클릭 ({:.2}, {:.2})", act.x, act.y), Some((act.x, act.y)))
             }
             "double_click" => {
-                send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
+                let mut any_sent = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
                 for _ in 0..2 {
                     thread::sleep(Duration::from_millis(25));
-                    send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN, 0);
+                    any_sent |= send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN, 0);
                     thread::sleep(Duration::from_millis(20));
-                    send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP, 0);
+                    any_sent |= send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP, 0);
+                }
+                if !any_sent {
+                    return uipi_err();
                 }
                 (format!("더블클릭 ({:.2}, {:.2})", act.x, act.y), Some((act.x, act.y)))
             }
             "right_click" => {
-                send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
+                let m = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
                 thread::sleep(Duration::from_millis(20));
-                send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_RIGHTDOWN, 0);
+                let d = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_RIGHTDOWN, 0);
                 thread::sleep(Duration::from_millis(25));
-                send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_RIGHTUP, 0);
+                let u = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_RIGHTUP, 0);
+                if !(m || d || u) {
+                    return uipi_err();
+                }
                 (format!("우클릭 ({:.2}, {:.2})", act.x, act.y), Some((act.x, act.y)))
             }
             "scroll" => {
-                send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
+                let m = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
                 let d = if act.delta == 0 { -240 } else { act.delta as i32 };
-                send_mouse(0, 0, MOUSEEVENTF_WHEEL, d);
+                let w = send_mouse(0, 0, MOUSEEVENTF_WHEEL, d);
+                if !(m || w) {
+                    return uipi_err();
+                }
                 (format!("스크롤 ({d})"), Some((act.x, act.y)))
             }
             "type" => {
                 ensure_non_ai_foreground();
+                let char_count = act.text.chars().count();
+                let use_paste = char_count > 24 || act.text.trim_end_matches('\n').contains('\n');
+                if use_paste {
+                    let prev_clip = crate::win_clipboard::read_clipboard();
+                    let clip_text = act.text.replace("\r\n", "\n").replace('\n', "\r\n");
+                    if crate::win_clipboard::write_clipboard(
+                        ClipboardFormat::Utf8Text,
+                        clip_text.as_bytes(),
+                    ) {
+                        thread::sleep(Duration::from_millis(35));
+                        let cd = send_vk(VK_LCONTROL, false);
+                        thread::sleep(Duration::from_millis(12));
+                        let vd = send_vk(0x56, false);
+                        thread::sleep(Duration::from_millis(16));
+                        let vu = send_vk(0x56, true);
+                        thread::sleep(Duration::from_millis(12));
+                        let cu = send_vk(VK_LCONTROL, true);
+                        thread::sleep(Duration::from_millis(120));
+                        if let Some(prev) = prev_clip {
+                            let _ = crate::win_clipboard::write_clipboard(prev.format, &prev.data);
+                        }
+                        if !(cd || vd || vu || cu) {
+                            return uipi_err();
+                        }
+                        return (format!("붙여넣기 입력 ({char_count}자)"), None);
+                    }
+                }
+                let mut any_attempted = false;
+                let mut any_sent = false;
                 for ch in act.text.chars() {
                     match ch {
                         '\n' => {
-                            send_vk(VK_RETURN, false);
-                            send_vk(VK_RETURN, true);
+                            any_attempted = true;
+                            any_sent |= send_vk(VK_RETURN, false);
+                            any_sent |= send_vk(VK_RETURN, true);
                         }
                         '\r' => {}
                         '\t' => {
-                            send_vk(VK_TAB, false);
-                            send_vk(VK_TAB, true);
+                            any_attempted = true;
+                            any_sent |= send_vk(VK_TAB, false);
+                            any_sent |= send_vk(VK_TAB, true);
                         }
                         _ => {
                             let mut buf = [0u16; 2];
                             for u in ch.encode_utf16(&mut buf).iter().copied() {
-                                send_unicode_unit(u);
+                                any_attempted = true;
+                                any_sent |= send_unicode_unit(u);
                             }
                         }
                     }
-                    thread::sleep(Duration::from_millis(6));
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if any_attempted && !any_sent {
+                    return uipi_err();
                 }
                 (format!("입력: {}", act.text.replace('\n', "↵")), None)
             }
             "key" | "hotkey" | "press" => {
                 ensure_non_ai_foreground();
+                let mut any_attempted = false;
+                let mut any_sent = false;
                 if let Some(evs) = key_name_to_events(&act.key) {
                     for ev in evs {
-                        send_key_event(ev);
+                        any_attempted = true;
+                        any_sent |= send_key_event(ev);
                         thread::sleep(Duration::from_millis(16));
                     }
+                }
+                if any_attempted && !any_sent {
+                    return uipi_err();
                 }
                 (format!("키 입력: {}", act.key), None)
             }
             "key_sequence" => {
                 ensure_non_ai_foreground();
+                let mut any_attempted = false;
+                let mut any_sent = false;
                 for k in &act.keys {
                     if let Some(evs) = key_name_to_events(k) {
                         for ev in evs {
-                            send_key_event(ev);
+                            any_attempted = true;
+                            any_sent |= send_key_event(ev);
                             thread::sleep(Duration::from_millis(14));
                         }
                     }
                     thread::sleep(Duration::from_millis(55));
+                }
+                if any_attempted && !any_sent {
+                    return uipi_err();
                 }
                 (format!("연속 키: {}", act.keys.join(" → ")), None)
             }
@@ -3018,7 +3984,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 let dummy_abort = std::sync::atomic::AtomicBool::new(false);
                 match execute_local_gesture_batch(std::slice::from_ref(act), &dummy_abort) {
                     Ok(msg) => (msg, Some((act.x, act.y))),
-                    Err(e) => (e, None),
+                    Err(e) => (prefix_fail(e), None),
                 }
             }
             "wait" => {
@@ -3105,6 +4071,47 @@ while ($null -ne ($line = $reader.ReadLine())) {
     }
 }
 
+/// Returns true when a Win32 extended window style marks an overlay/tool/non-activating window
+/// (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`).
+pub(crate) fn is_ignored_ex_style(ex_style: u32) -> bool {
+    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0
+}
+
+/// Bidirectional Korean/English window title matcher so LLM queries like `"Notepad"` match `"제목 없음 - 메모장"`.
+pub(crate) fn window_title_matches_query(title: &str, query: &str) -> bool {
+    let t = title.trim().to_ascii_lowercase();
+    let q = query.trim().to_ascii_lowercase();
+    if t.is_empty() || q.is_empty() {
+        return false;
+    }
+    if t.contains(&q) {
+        return true;
+    }
+    const ALIAS_PAIRS: &[(&str, &str)] = &[
+        ("notepad", "메모장"),
+        ("explorer", "파일 탐색기"),
+        ("explorer", "탐색기"),
+        ("calc", "계산기"),
+        ("calculator", "계산기"),
+        ("kakaotalk", "카카오톡"),
+        ("kakao", "카카오톡"),
+        ("chrome", "크롬"),
+        ("edge", "엣지"),
+        ("settings", "설정"),
+        ("terminal", "터미널"),
+        ("paint", "그림판"),
+        ("word", "워드"),
+        ("excel", "엑셀"),
+        ("powerpoint", "파워포인트"),
+    ];
+    ALIAS_PAIRS.iter().any(|&(a, b)| {
+        (q.contains(a) && t.contains(b)) || (q.contains(b) && t.contains(a))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3187,5 +4194,131 @@ mod tests {
         assert!(jpg.len() > 200);
         assert_eq!(&jpg[..2], &[0xFF, 0xD8]); // SOI
         assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9]); // EOI
+    }
+
+    #[test]
+    fn pcm16_to_wav_bytes_produces_valid_16khz_mono_header() {
+        let pcm = vec![0u8; 640];
+        let wav = pcm16_to_wav_bytes(&pcm, 16_000);
+        assert_eq!(wav.len(), 44 + 640);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1);
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
+        assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 16_000);
+        assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 16);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 640);
+    }
+
+    #[test]
+    fn mic_vad_captures_speech_with_preroll_and_emits_after_silence() {
+        let mut vad = MicVad::new();
+        let quiet = vec![40i16; 320]; // ~0.0012 RMS
+        let loud = vec![6000i16; 320]; // ~0.183 RMS
+        for _ in 0..5 {
+            assert!(vad.feed_pcm16_frame(&quiet).2.is_none());
+        }
+        // Trigger speech across 20 frames (400 ms)
+        let mut saw_speech = false;
+        for _ in 0..20 {
+            let (_, sp, out) = vad.feed_pcm16_frame(&loud);
+            if sp { saw_speech = true; }
+            assert!(out.is_none());
+        }
+        assert!(saw_speech);
+        // Feed 50 silent frames (1000 ms) -> should emit complete utterance including pre-roll!
+        let mut emitted = None;
+        for _ in 0..50 {
+            if let Some(u) = vad.feed_pcm16_frame(&quiet).2 {
+                emitted = Some(u);
+                break;
+            }
+        }
+        let pcm = emitted.expect("expected VAD utterance emission");
+        assert!(pcm.len() > 20 * 320 * 2, "expected pre-roll bytes included");
+    }
+
+    #[test]
+    fn static_system_prompt_is_invariant_to_dynamic_windows_and_uia() {
+        let s1 = desktop_static_system_prompt("Windows", Some("HUD"));
+        let s2 = desktop_static_system_prompt("Windows", Some("HUD"));
+        assert_eq!(s1, s2);
+        assert!(!s1.contains("테트리스"));
+        assert!(s1.contains("click_element"));
+        let d1 = desktop_dynamic_context_block(&["WinA".into()], Some("[1] Button \"OK\""), true, true);
+        let d2 = desktop_dynamic_context_block(&["WinB".into()], Some("[2] Button \"Cancel\""), true, true);
+        assert_ne!(d1, d2);
+        assert!(d1.contains("Set-of-Mark"));
+    }
+
+    #[test]
+    fn draw_set_of_mark_bgra_paints_border_and_badge_without_oob() {
+        let (w, h) = (320u32, 200u32);
+        let mut buf = vec![0x80u8; (w * h * 4) as usize];
+        draw_set_of_mark_bgra(
+            &mut buf,
+            w,
+            h,
+            &[
+                (1, 40, 40, 80, 32),
+                (2, 290, 180, 60, 40), // clips past right/bottom edge — must stay safe
+                (3, 0, 0, 310, 190),   // huge container — must be skipped
+            ],
+        );
+        // Box 1 top border pixel must be amber BGR (0x0B, 0x9E, 0xF5, 0xFF)
+        let idx = ((40 * w + 80) * 4) as usize;
+        assert_eq!(&buf[idx..idx + 4], &[0x0B, 0x9E, 0xF5, 0xFF]);
+        // Container 3 bottom-right non-overlapping area remains untouched
+        let untouched = ((10 * w + 300) * 4) as usize;
+        assert_eq!(buf[untouched], 0x80);
+    }
+
+    #[test]
+    fn bridge_action_json_preserves_drag_hold_and_key_sequence() {
+        let mut act = ParsedAiAction::done(String::new());
+        act.action = "drag".into();
+        act.x = 0.2;
+        act.y = 0.3;
+        act.x2 = 0.8;
+        act.y2 = 0.7;
+        act.duration_ms = 420;
+        act.button = "left".into();
+        act.keys = vec!["ctrl+a".into(), "enter".into()];
+        let raw = format_bridge_action_json(&act);
+        let parsed = parse_json(&raw).expect("valid bridge action json");
+        assert_eq!(parsed.get_str("action"), Some("drag"));
+        assert!((parsed.get_f64("x2").unwrap_or(0.0) - 0.8).abs() < 1e-4);
+        assert!((parsed.get_f64("y2").unwrap_or(0.0) - 0.7).abs() < 1e-4);
+        assert_eq!(parsed.get_f64("duration_ms").unwrap_or(0.0) as u32, 420);
+        assert_eq!(parsed.get("keys").and_then(JsonVal::as_arr).map(|a| a.len()), Some(2));
+    }
+
+    #[test]
+    fn parse_snapshot_max_width_clamps_and_defaults() {
+        assert_eq!(parse_snapshot_max_width(None), 960);
+        assert_eq!(parse_snapshot_max_width(Some("foo=bar")), 960);
+        assert_eq!(parse_snapshot_max_width(Some("max_width=1280")), 1280);
+        assert_eq!(parse_snapshot_max_width(Some("a=1&max_width=320")), 640);
+        assert_eq!(parse_snapshot_max_width(Some("max_width=4096")), 1920);
+        assert_eq!(parse_snapshot_max_width(Some("max_width=bad")), 960);
+    }
+
+    #[test]
+    fn window_title_matches_bilingual_korean_english_aliases() {
+        assert!(window_title_matches_query("제목 없음 - 메모장", "Notepad"));
+        assert!(window_title_matches_query("제목 없음 - 메모장", "메모장"));
+        assert!(window_title_matches_query("카카오톡", "KakaoTalk"));
+        assert!(window_title_matches_query("Computer-Mirror - 파일 탐색기", "explorer"));
+        assert!(!window_title_matches_query("제목 없음 - 메모장", "Chrome"));
+    }
+
+    #[test]
+    fn ignored_ex_style_filters_overlays_but_allows_normal_apps() {
+        assert!(is_ignored_ex_style(0x820_0088)); // Smooth overlay (NOACTIVATE + TOOLWINDOW)
+        assert!(is_ignored_ex_style(0x808_0088)); // CMTopHud
+        assert!(is_ignored_ex_style(0x000_0020)); // WS_EX_TRANSPARENT
+        assert!(!is_ignored_ex_style(0x000_0110)); // Notepad
+        assert!(!is_ignored_ex_style(0x020_0100)); // Aside
     }
 }

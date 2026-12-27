@@ -33,7 +33,20 @@ const RESCUE_BTN_BASE: u32 = 300;
 const EDIT_BTN_BASE: u32 = 400;
 const DEL_BTN_BASE: u32 = 600;
 const BTN_ADD_HOST: u32 = 900;
+const BTN_AI_DIVE: u32 = 901;
 const MAX_VISIBLE_TARGETS: usize = 8;
+
+const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
 
 const CMD_LAUNCHER_RESCUE_STATUS: u32 = 1501;
 const CMD_LAUNCHER_RESCUE_RESTART: u32 = 1502;
@@ -65,6 +78,7 @@ enum PendingUiAction {
     Edit(usize),
     Delete(usize),
     Rescue(usize),
+    LaunchAiDive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +275,24 @@ unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT, state: &LauncherState) {
     let pressed = item.itemState & ODS_SELECTED != 0;
     let focused = item.itemState & ODS_FOCUS != 0;
 
+    if id == BTN_AI_DIVE {
+        c.panel(
+            (0, 0, 152, 36),
+            if pressed { 0x3730a3 } else { 0x4f46e5 },
+            if focused { 0x1e1b4b } else { 0x4338ca },
+            10,
+        );
+        c.label_aligned(
+            "✨ AI Dive",
+            (0, 0, 152, 36),
+            13,
+            700,
+            0xffffff,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        return;
+    }
+
     if id == BTN_ADD_HOST {
         c.panel(
             (0, 0, 496, 42),
@@ -449,12 +481,12 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
             };
             c.label(
                 "Computer Mirror v2.0 · Zero-Copy Native",
-                (24, 14, 380, 22),
+                (24, 14, 340, 22),
                 13,
                 700,
                 0x34569d,
             );
-            c.label("내 컴퓨터", (22, 36, 280, 44), 26, 700, 0x172c45);
+            c.label("내 컴퓨터", (22, 36, 260, 44), 26, 700, 0x172c45);
             let count_text = if total_count > visible_count {
                 format!("기기 {visible_count}/{total_count}대")
             } else {
@@ -462,8 +494,8 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
             };
             c.label_aligned(
                 &count_text,
-                (400, 46, 120, 26),
-                13,
+                (390, 14, 130, 22),
+                12,
                 400,
                 0x51647a,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -527,6 +559,11 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     .choice
                     .store((id - BASE_BTN_ID) as i32, Ordering::Relaxed);
                 DestroyWindow(w);
+                return 0;
+            }
+            if id == BTN_AI_DIVE {
+                *(*ptr).pending_action.lock().unwrap() = Some(PendingUiAction::LaunchAiDive);
+                PostMessageW(w, WM_APP_ACTION, 0, 0);
                 return 0;
             }
             if id == BTN_ADD_HOST {
@@ -1444,6 +1481,21 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
         CreateWindowExW(
             0,
             wide("BUTTON").as_ptr(),
+            wide("AI Dive").as_ptr(),
+            WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+            scale(368, dpi),
+            scale(42, dpi),
+            scale(152, dpi),
+            scale(36, dpi),
+            hwnd,
+            BTN_AI_DIVE as _,
+            instance,
+            null(),
+        );
+
+        CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
             wide("+ 호스트 추가").as_ptr(),
             WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
             scale(24, dpi),
@@ -1623,6 +1675,39 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                             }
                         }
                     }
+                    Some(PendingUiAction::LaunchAiDive) => {
+                        let mut wr = RECT::default();
+                        let src_rect = if GetWindowRect(hwnd, &mut wr) != 0 {
+                            Some((
+                                wr.left,
+                                wr.top,
+                                (wr.right - wr.left).max(120),
+                                (wr.bottom - wr.top).max(60),
+                            ))
+                        } else {
+                            None
+                        };
+                        let off: u32 = 1;
+                        let on: u32 = 0;
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_TRANSITIONS_FORCEDISABLED,
+                            (&off as *const u32).cast(),
+                            std::mem::size_of::<u32>() as u32,
+                        );
+                        ShowWindow(hwnd, SW_MINIMIZE);
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_TRANSITIONS_FORCEDISABLED,
+                            (&on as *const u32).cast(),
+                            std::mem::size_of::<u32>() as u32,
+                        );
+                        computer_mirror::dive_runtime::activate_embedded_dive(
+                            src_rect,
+                            Some(hwnd as usize),
+                            false,
+                        );
+                    }
                     None => {}
                 }
                 continue;
@@ -1660,7 +1745,8 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                             || (id >= RESCUE_BTN_BASE && id < RESCUE_BTN_BASE + count)
                             || (id >= EDIT_BTN_BASE && id < EDIT_BTN_BASE + count)
                             || (id >= DEL_BTN_BASE && id < DEL_BTN_BASE + count)
-                            || id == BTN_ADD_HOST =>
+                            || id == BTN_ADD_HOST
+                            || id == BTN_AI_DIVE =>
                     {
                         SendMessageW(hwnd, WM_COMMAND, id as usize, 0);
                         continue;

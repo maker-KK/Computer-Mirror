@@ -172,14 +172,14 @@ pub fn classify_duplex_intent(text: &str) -> DuplexIntent {
 }
 
 pub fn is_korean_planning_task(task: &str, step: usize) -> bool {
-    if step >= 2 {
+    if step >= 4 {
         return true;
     }
     let low = task.to_ascii_lowercase();
     const HINTS: &[&str] = &[
-        "그리고", "그다음", "그 다음", "찾아서", "비교", "정리", "분석", "설명해", "알려줘",
-        "요약", "확인하고", "열어서", "저장하고", "보내줘", "복사해서", "설치", "디버깅",
-        "then", "compare", "summarize", "explain", "analyze", "search and", "find and",
+        "그리고", "그다음", "그 다음", "찾아서", "비교", "정리", "분석",
+        "확인하고", "열어서", "저장하고", "보내줘", "복사해서", "설치", "디버깅",
+        "then", "compare", "analyze", "search and", "find and",
     ];
     HINTS.iter().any(|k| low.contains(k))
 }
@@ -1398,7 +1398,7 @@ pub fn post_local_openai_chat(url: &str, api_key: &str, body: &str) -> io::Resul
     Ok(text)
 }
 
-fn decode_chunked(data: &[u8]) -> Vec<u8> {
+pub fn decode_chunked(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut pos = 0;
     while pos < data.len() {
@@ -1474,6 +1474,7 @@ pub fn build_chat_body_ex(
         ""
     };
     let format_kv = match json_schema {
+        Some("json_object") => ",\"response_format\":{\"type\":\"json_object\"}".to_owned(),
         Some(schema) if !schema.trim().is_empty() => format!(
             ",\"response_format\":{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"cm_step\",\"schema\":{schema}}}}}"
         ),
@@ -1588,6 +1589,18 @@ mod tests {
         );
         assert!(body.contains("\"enable_thinking\":false"));
         assert!(body.contains("\"response_format\":{\"type\":\"json_schema\""));
+        let json_obj_body = build_chat_body_ex(
+            "Qwen4-35B-A3B-Strata-MTP",
+            "sys",
+            &[],
+            "계산기 열어줘",
+            None,
+            420,
+            "none",
+            None,
+            Some("json_object"),
+        );
+        assert!(json_obj_body.contains("\"response_format\":{\"type\":\"json_object\"}"));
 
         assert_eq!(classify_duplex_intent("멈춰!"), DuplexIntent::Stop);
         assert_eq!(classify_duplex_intent("stop"), DuplexIntent::Stop);
@@ -1720,5 +1733,14 @@ mod tests {
         assert_eq!(chord[1].vk, 0x43);
         assert!(chord[0].is_down());
         assert!(!chord[3].is_down());
+    }
+
+    #[test]
+    fn korean_planning_task_keeps_short_flows_fast() {
+        assert!(!is_korean_planning_task("크롬 열어줘", 1));
+        assert!(!is_korean_planning_task("크롬 열어줘", 2));
+        assert!(!is_korean_planning_task("크롬 열어줘", 3));
+        assert!(is_korean_planning_task("크롬 열어줘", 4));
+        assert!(is_korean_planning_task("파일 찾아서 열어줘", 1));
     }
 }

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice,
+    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
     WAVEFORMATEXTENSIBLE,
@@ -144,6 +144,13 @@ unsafe fn read_device_id(device: &IMMDevice) -> Option<String> {
 unsafe fn default_render_device_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
     let dev = enumerator
         .GetDefaultAudioEndpoint(eRender, eConsole)
+        .ok()?;
+    read_device_id(&dev)
+}
+
+unsafe fn default_capture_device_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
+    let dev = enumerator
+        .GetDefaultAudioEndpoint(eCapture, eConsole)
         .ok()?;
     read_device_id(&dev)
 }
@@ -535,6 +542,236 @@ pub fn run_wasapi_loopback_capture(
             let _ = client.Stop();
         }
         if alive.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// Captures default Windows microphone (`eCapture`) via WASAPI shared mode,
+/// resamples to 16 kHz mono PCM16 LE, runs pure-Rust adaptive `MicVad`, and emits
+/// throttled `(level_0_to_1, is_speech)` updates plus completed utterances.
+///
+/// Automatically pauses/resets VAD when `!armed || muted` (zero TTS echo!),
+/// and hot-swaps cleanly when the default Windows recording device changes.
+pub fn run_wasapi_mic_vad<FL, FU>(
+    alive: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    on_level: FL,
+    on_utterance: FU,
+) where
+    FL: Fn(f32, bool) + Send + 'static,
+    FU: Fn(Vec<u8>) + Send + 'static,
+{
+    run_wasapi_mic_vad_with_silence(
+        alive,
+        armed,
+        muted,
+        Arc::new(std::sync::atomic::AtomicU32::new(450)),
+        on_level,
+        on_utterance,
+    );
+}
+
+pub fn run_wasapi_mic_vad_with_silence<FL, FU>(
+    alive: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    silence_ms: Arc<std::sync::atomic::AtomicU32>,
+    on_level: FL,
+    on_utterance: FU,
+) where
+    FL: Fn(f32, bool) + Send + 'static,
+    FU: Fn(Vec<u8>) + Send + 'static,
+{
+    let _com = ComGuard::init_mta();
+    let mut vad = crate::desktop_ai::MicVad::new();
+    vad.set_silence_cutoff_ms(silence_ms.load(Ordering::Relaxed));
+    let mut raw_f32 = Vec::with_capacity(4096);
+    let mut mono_16k_acc: Vec<i16> = Vec::with_capacity(1024);
+    let mut last_level_emit = Instant::now();
+    let mut last_speech_state = false;
+
+    while alive.load(Ordering::Acquire) {
+        if !armed.load(Ordering::Acquire) {
+            vad.reset();
+            mono_16k_acc.clear();
+            if last_speech_state {
+                last_speech_state = false;
+                on_level(0.0, false);
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            continue;
+        }
+
+        let init_res: windows::core::Result<(
+            IMMDeviceEnumerator,
+            Option<String>,
+            IAudioClient,
+            IAudioCaptureClient,
+            MixFormatInfo,
+        )> = unsafe {
+            (|| {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let device = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)?;
+                let dev_id = read_device_id(&device);
+                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                let mix_ptr = client.GetMixFormat()?;
+                let _guard = MixFormatGuard(mix_ptr);
+                let Some(info) = parse_wave_format(mix_ptr) else {
+                    return Err(windows::core::Error::from_hresult(
+                        windows::core::HRESULT(-2147024809i32),
+                    ));
+                };
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    0,
+                    200_000,
+                    0,
+                    mix_ptr,
+                    None,
+                )?;
+                let capture: IAudioCaptureClient = client.GetService()?;
+                client.Start()?;
+                Ok((enumerator, dev_id, client, capture, info))
+            })()
+        };
+
+        let (enumerator, active_dev_id, client, capture, info) = match init_res {
+            Ok(x) => x,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+        };
+
+        let ch = info.channels.max(1);
+        let src_rate = info.sample_rate.max(8_000) as f64;
+        let ratio = src_rate / 16_000.0;
+        let mut src_pos: f64 = 0.0;
+        let mut mono_buf: Vec<f32> = Vec::with_capacity(4096);
+        let mut last_dev_check = Instant::now();
+
+        while alive.load(Ordering::Acquire) && armed.load(Ordering::Acquire) {
+            if last_dev_check.elapsed() >= Duration::from_millis(1500) {
+                last_dev_check = Instant::now();
+                let cur_id = unsafe { default_capture_device_id(&enumerator) };
+                if cur_id.is_some() && cur_id != active_dev_id {
+                    break;
+                }
+            }
+
+            let is_muted = muted.load(Ordering::Acquire);
+            let mut pkt_frames = match unsafe { capture.GetNextPacketSize() } {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if pkt_frames == 0 {
+                if is_muted {
+                    vad.reset();
+                    mono_16k_acc.clear();
+                    if last_speech_state {
+                        last_speech_state = false;
+                        on_level(0.0, false);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+
+            let mut device_err = false;
+            while pkt_frames > 0 && alive.load(Ordering::Acquire) && armed.load(Ordering::Acquire) {
+                let mut data_ptr = std::ptr::null_mut();
+                let mut num_frames = 0u32;
+                let mut flags = 0u32;
+                if unsafe { capture.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None) }.is_err() {
+                    device_err = true;
+                    break;
+                }
+                let n = num_frames as usize;
+                let silent = data_ptr.is_null() || (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
+                if !is_muted && n > 0 {
+                    mono_buf.clear();
+                    if silent {
+                        mono_buf.resize(n, 0.0);
+                    } else {
+                        unsafe {
+                            decode_wasapi_capture_to_f32(data_ptr, n, info, &mut raw_f32);
+                        }
+                        let inv_ch = 1.0 / (ch as f32);
+                        for f in 0..n {
+                            let base = f * ch;
+                            let mut sum = 0.0f32;
+                            for c in 0..ch {
+                                sum += raw_f32.get(base + c).copied().unwrap_or(0.0);
+                            }
+                            mono_buf.push((sum * inv_ch).clamp(-1.0, 1.0));
+                        }
+                    }
+
+                    // Linear resample from device sample rate (usually 48kHz/44.1kHz) -> 16 kHz mono i16
+                    while src_pos < mono_buf.len() as f64 {
+                        let i0 = src_pos.floor() as usize;
+                        let frac = (src_pos - i0 as f64) as f32;
+                        let s0 = mono_buf[i0];
+                        let s1 = mono_buf.get(i0 + 1).copied().unwrap_or(s0);
+                        let s = s0 + (s1 - s0) * frac;
+                        mono_16k_acc.push(f32_to_i16(s));
+                        src_pos += ratio;
+                    }
+                    src_pos -= mono_buf.len() as f64;
+                    if src_pos < 0.0 {
+                        src_pos = 0.0;
+                    }
+
+                    while mono_16k_acc.len() >= 320 {
+                        let frame: Vec<i16> = mono_16k_acc.drain(..320).collect();
+                        vad.set_silence_cutoff_ms(silence_ms.load(Ordering::Relaxed));
+                        let (level, is_speech, completed) = vad.feed_pcm16_frame(&frame);
+                        if is_speech != last_speech_state
+                            || last_level_emit.elapsed() >= Duration::from_millis(100)
+                        {
+                            last_speech_state = is_speech;
+                            last_level_emit = Instant::now();
+                            on_level(level, is_speech);
+                        }
+                        if let Some(utt_pcm16) = completed {
+                            on_utterance(utt_pcm16);
+                        }
+                    }
+                } else if is_muted {
+                    vad.reset();
+                    mono_16k_acc.clear();
+                    if last_speech_state {
+                        last_speech_state = false;
+                        on_level(0.0, false);
+                    }
+                }
+
+                if unsafe { capture.ReleaseBuffer(num_frames) }.is_err() {
+                    device_err = true;
+                    break;
+                }
+                pkt_frames = match unsafe { capture.GetNextPacketSize() } {
+                    Ok(next) => next,
+                    Err(_) => {
+                        device_err = true;
+                        break;
+                    }
+                };
+            }
+
+            if device_err {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        unsafe {
+            let _ = client.Stop();
+        }
+        if alive.load(Ordering::Acquire) && armed.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(200));
         }
     }

@@ -433,8 +433,10 @@
         align-items: center;
         justify-content: center;
         gap: 8px;
-        height: 46px;
-        padding: 0 14px 0 12px;
+        min-height: 46px;
+        padding: 8px 14px 8px 12px;
+        line-height: 1.25;
+        text-align: center;
         border-radius: var(--r-inner);
         border: 1px solid transparent;
         background: var(--accent);
@@ -460,8 +462,12 @@
       .voice-sub-row {
         display: flex;
         align-items: center;
-        justify-content: space-between;
+        justify-content: flex-start;
         gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      .voice-sub-row .row {
         flex-wrap: wrap;
       }
 
@@ -488,9 +494,13 @@
       .pill-toggle {
         display: inline-flex;
         align-items: center;
+        justify-content: center;
         gap: 4px;
-        height: 26px;
-        padding: 0 9px;
+        min-height: 28px;
+        padding: 3px 10px;
+        line-height: 1.2;
+        white-space: nowrap;
+        flex-shrink: 0;
         border-radius: 999px;
         border: 1px solid var(--border);
         background: var(--surface2);
@@ -805,6 +815,7 @@
             <button type="button" id="btn-stt-mode" class="pill-toggle" aria-pressed="true" title="ZGX 로컬 Qwen3-ASR GPU 음성 인식 / 브라우저 STT 전환">⚡ Qwen3-ASR</button>
             <button type="button" id="btn-draw-pen" class="pill-toggle" title="화면 위 빨간 펜으로 궁금한 영역 동그라미 쳐서 묻기 (Alt+D)">🔴 표시 (Alt+D)</button>
             <button type="button" id="btn-clear-overlay" class="pill-toggle" title="표시 및 Callout 카드 지우기">✕ 지우기</button>
+            <button type="button" id="btn-top-hud" class="pill-toggle" aria-pressed="true" title="화면 최상단 가운데 실시간 상태 알약 표시/숨김">📍 상단 HUD</button>
           </div>
           <button type="button" id="btn-tts-test" class="pill-toggle" title="스피커 한국어 음성 테스트">🔊 테스트</button>
         </div>
@@ -899,6 +910,10 @@
         wakeWordOnly: false,
         voiceArmed: false,
         listening: false,
+        topHud: true,
+        lastHudPushAt: 0,
+        lastHudKey: '',
+        lastHudLevel: -1,
         // Browser SpeechRecognition fallback
         recog: null,
         silenceTimer: null,
@@ -972,6 +987,70 @@
           btn.classList.add('listening');
           lbl.textContent = '🎙️ 마이크 준비 중…';
         }
+        pushHudState(true);
+      }
+
+      function computeHudPayload(override = null) {
+        if (!state.topHud) {
+          return { state: 'idle', label: '', detail: '', level: 0, visible: false };
+        }
+        if (override) {
+          return {
+            state: override.state || 'idle',
+            label: override.label || 'Mirror AI',
+            detail: (override.detail || '').slice(0, 26),
+            level: Number(override.level || 0),
+            visible: true,
+          };
+        }
+        if (state.speaking) {
+          return { state: 'speaking', label: 'AI 말하는 중', detail: "'멈춰'로 중단", level: 0.46, visible: true };
+        }
+        if (state.transcribing) {
+          return { state: 'transcribing', label: '음성 인식 중…', detail: 'Qwen3-ASR', level: 0.25, visible: true };
+        }
+        if (state.running) {
+          return { state: 'running', label: 'AI 실행 중', detail: profileLabel(state.profile), level: 0, visible: true };
+        }
+        if (state.voiceArmed && state.listening) {
+          if (state.vadSpeaking) {
+            return { state: 'speech', label: '말씀 듣는 중…', detail: useZgxAsr() ? 'Qwen3-ASR' : '음성 입력', level: Math.max(0.28, state.lastHudLevel > 0 ? state.lastHudLevel : 0.4), visible: true };
+          }
+          return {
+            state: 'listening',
+            label: state.wakeWordOnly ? '호출어 대기' : '듣는 중',
+            detail: state.wakeWordOnly ? '"미러야 …"' : (useZgxAsr() ? 'Qwen3-ASR' : '브라우저 STT'),
+            level: state.lastHudLevel > 0 ? state.lastHudLevel : 0.08,
+            visible: true,
+          };
+        }
+        if (state.voiceArmed) {
+          return { state: 'listening', label: '마이크 준비 중…', detail: '', level: 0.05, visible: true };
+        }
+        return { state: 'idle', label: 'Mirror AI · 대기', detail: '마이크 꺼짐', level: 0, visible: true };
+      }
+
+      function pushHudState(force = false, override = null) {
+        const payload = computeHudPayload(override);
+        const now = performance.now();
+        const key = `${payload.visible}|${payload.state}|${payload.label}|${payload.detail}`;
+        const lvDiff = Math.abs(payload.level - state.lastHudLevel);
+        if (!force) {
+          if (key === state.lastHudKey && (lvDiff < 0.04 || now - state.lastHudPushAt < 110)) {
+            return;
+          }
+          if (now - state.lastHudPushAt < 95 && key === state.lastHudKey) {
+            return;
+          }
+        }
+        state.lastHudPushAt = now;
+        state.lastHudKey = key;
+        state.lastHudLevel = payload.level;
+        fetch('/api/hud', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }).catch(() => {});
       }
 
       function useZgxAsr() {
@@ -1292,10 +1371,18 @@
 
       function setMicMeter(level01, isSpeech) {
         const fill = $('mic-meter-fill');
-        if (!fill) return;
-        const pct = Math.min(100, Math.max(0, Math.round(level01 * 100)));
-        fill.style.width = `${pct}%`;
-        fill.classList.toggle('hot', !!isSpeech);
+        const clamped = Math.min(1, Math.max(0, level01 || 0));
+        if (fill) {
+          const pct = Math.round(clamped * 100);
+          fill.style.width = `${pct}%`;
+          fill.classList.toggle('hot', !!isSpeech);
+        }
+        if (state.voiceArmed && state.listening && !state.speaking && !state.transcribing && !state.running) {
+          const hudSt = state.vadSpeaking ? 'speech' : 'listening';
+          const hudLbl = state.vadSpeaking ? '말씀 듣는 중…' : (state.wakeWordOnly ? '호출어 대기' : '듣는 중');
+          const hudDet = state.wakeWordOnly && !state.vadSpeaking ? '"미러야 …"' : (useZgxAsr() ? 'Qwen3-ASR' : '브라우저 STT');
+          pushHudState(false, { state: hudSt, label: hudLbl, detail: hudDet, level: clamped });
+        }
       }
 
       function teardownZgxMic() {
@@ -1764,17 +1851,20 @@
             updateRunningUi(false);
             const summary = (msg.message || '').trim() || '요청하신 작업을 완료했습니다.';
             setStatus(`완료 · ${summary}`);
+            pushHudState(true);
             refreshSnapshot();
             speakKo(summary);
           } else if (msg.type === 'ai_stopped') {
             updateRunningUi(false);
             appendLog('STOP', msg.message || '즉시 정지됨', '', 'err');
             setStatus(msg.message || '즉시 정지됨');
+            pushHudState(true, { state: 'idle', label: '정지됨', detail: '', level: 0 });
           } else if (msg.type === 'ai_error') {
             updateRunningUi(false);
             const errMsg = msg.error || '실행 실패';
             appendLog('오류', errMsg, '', 'err');
             setStatus(`오류: ${errMsg}`);
+            pushHudState(true, { state: 'error', label: '오류', detail: errMsg.slice(0, 24), level: 0 });
             speakKo(`오류가 발생했습니다. ${errMsg.slice(0, 60)}`);
           } else if (msg.type === 'ai_steering') {
             setStatus(`↩ 실시간 방향 수정 반영: "${msg.text}"`, true);
@@ -1783,6 +1873,7 @@
           } else if (msg.type === 'ai_interrupted') {
             updateRunningUi(false);
             appendLog('중단', `음성 끼어들기: ${msg.text || '정지'}`, '', 'err');
+            pushHudState(true);
           } else if (msg.type === 'ai_callout') {
             appendLog('설명 카드', msg.text || '', msg.label || 'Callout', 'done');
           } else if (msg.type === 'annotated_ready') {
@@ -1893,6 +1984,13 @@
       $('btn-clear-overlay').addEventListener('click', () => {
         api('/api/overlay/clear', { method: 'POST' }).catch(() => {});
         setStatus('화면 표시 및 설명 카드를 지웠습니다');
+      });
+      $('btn-top-hud').addEventListener('click', () => {
+        state.topHud = !state.topHud;
+        $('btn-top-hud').setAttribute('aria-pressed', String(state.topHud));
+        $('btn-top-hud').textContent = state.topHud ? '📍 상단 HUD' : '📍 HUD 꺼짐';
+        pushHudState(true);
+        setStatus(state.topHud ? '최상단 중앙 상태 HUD를 켰습니다' : '최상단 중앙 상태 HUD를 숨겼습니다');
       });
 
       async function refreshVoiceprintUi() {

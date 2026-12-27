@@ -12,6 +12,7 @@ pub mod audio;
 pub mod auth;
 pub mod config;
 pub mod desktop_ai;
+pub mod dive_runtime;
 pub mod fec;
 pub mod fec_transport;
 pub mod file_transfer;
