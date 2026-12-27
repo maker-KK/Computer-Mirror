@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreVideo
 import Foundation
 import Observation
@@ -31,6 +32,7 @@ final class MirrorSessionController {
     var activeHost: HostProfile?
     var telemetry = TelemetrySnapshot()
     var lastError: String?
+    var replacedByOtherDevice = false
     var controlEnabled = true
     var audioEnabled = true
     var transferBanner: String?
@@ -65,6 +67,7 @@ final class MirrorSessionController {
         disconnect()
         activeHost = host
         lastError = nil
+        replacedByOtherDevice = false
         telemetry = TelemetrySnapshot(statusLine: "\(host.ip) 연결 중...")
 
         let psk = KeychainStore.get(KeychainStore.hostPskAccount(for: host.id)) ?? ""
@@ -159,6 +162,7 @@ final class MirrorSessionController {
             cm_ios_audio_player_destroy(ap)
             audioPlayerPtr = nil
         }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         telemetry.connected = false
         telemetry.fps = 0
     }
@@ -241,6 +245,13 @@ final class MirrorSessionController {
             encoderName: encoder,
             statusLine: raw.connected != 0 ? "연결됨" : status
         )
+
+        if raw.connected == 0 && raw.reconnecting == 0 && status.contains("다른 기기") {
+            replacedByOtherDevice = true
+            disconnect()
+            telemetry.statusLine = status
+            return
+        }
 
         var clipBuf = [CChar](repeating: 0, count: 65536)
         let copied = cm_ios_poll_clipboard_text(s, &clipBuf, clipBuf.count)

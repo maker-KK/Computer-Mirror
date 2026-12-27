@@ -9,6 +9,8 @@ final class SpeechRecognizer {
     var isRecording = false
     var liveTranscript = ""
     var errorMessage: String?
+    /// Smoothed normalized microphone level (0.0 ... 1.0) for authentic voice feedback.
+    var audioLevel: Float = 0
 
     @ObservationIgnored private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ko-KR"))
     @ObservationIgnored private let audioEngine = AVAudioEngine()
@@ -16,12 +18,74 @@ final class SpeechRecognizer {
     @ObservationIgnored private var task: SFSpeechRecognitionTask?
     @ObservationIgnored private var silenceWorkItem: DispatchWorkItem?
     @ObservationIgnored private var initialTimeoutWorkItem: DispatchWorkItem?
+    @ObservationIgnored private var rolloverWorkItem: DispatchWorkItem?
     @ObservationIgnored private var commitHandler: ((String) -> Void)?
+    @ObservationIgnored private var partialHandler: ((String) -> Void)?
     @ObservationIgnored private var hasCommitted = false
+    @ObservationIgnored private var continuousActive = false
+    @ObservationIgnored private var currentSilenceSeconds: TimeInterval = 1.25
+    @ObservationIgnored private var consecutiveSilentErrors = 0
+    @ObservationIgnored private var lastLevelPushTime: TimeInterval = 0
 
-    /// Hands-free toggle:
-    /// - If idle: starts listening and automatically calls `onCommit` after `silenceSeconds` of pause.
-    /// - If already listening: immediately commits whatever was spoken so far (no separate "Send" tap needed).
+    /// Recognizes natural Korean/English voice commands that turn off continuous listening.
+    static func isVoiceStopCommand(_ raw: String) -> Bool {
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet.punctuationCharacters)
+            .lowercased()
+        let compact = trimmed.replacingOccurrences(of: " ", with: "")
+        guard !compact.isEmpty, compact.count <= 10 else { return false }
+        let stopWords: Set<String> = [
+            "마이크꺼", "마이크꺼줘", "음성꺼", "음성꺼줘", "음성종료",
+            "대기해", "대기모드", "그만", "그만해", "멈춰", "스톱", "정지", "stop",
+        ]
+        return stopWords.contains(compact)
+    }
+
+    /// Starts listening for speech (one-shot or continuous companion mode).
+    func startListening(
+        continuous: Bool,
+        silenceSeconds: TimeInterval = 1.25,
+        onPartial: @escaping (String) -> Void,
+        onCommit: @escaping (String) -> Void
+    ) {
+        errorMessage = nil
+        liveTranscript = ""
+        audioLevel = 0
+        hasCommitted = false
+        continuousActive = continuous
+        currentSilenceSeconds = silenceSeconds
+        consecutiveSilentErrors = 0
+        partialHandler = onPartial
+        commitHandler = onCommit
+
+        SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard authStatus == .authorized else {
+                    self.errorMessage = "아이폰 설정에서 음성 인식 권한을 허용해 주세요."
+                    self.continuousActive = false
+                    return
+                }
+                AVAudioApplication.requestRecordPermission { granted in
+                    DispatchQueue.main.async {
+                        guard granted else {
+                            self.errorMessage = "아이폰 설정에서 마이크 권한을 허용해 주세요."
+                            self.continuousActive = false
+                            return
+                        }
+                        self.startEngine(
+                            continuous: continuous,
+                            silenceSeconds: silenceSeconds,
+                            onPartial: onPartial
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /// Legacy hands-free toggle wrapper (preserved for callers/tests).
     func toggleHandsFree(
         silenceSeconds: TimeInterval = 1.25,
         onPartial: @escaping (String) -> Void,
@@ -31,35 +95,23 @@ final class SpeechRecognizer {
             stopAndCommitNow()
             return
         }
-        errorMessage = nil
-        liveTranscript = ""
-        hasCommitted = false
-        commitHandler = onCommit
-
-        SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                guard authStatus == .authorized else {
-                    self.errorMessage = "아이폰 설정에서 음성 인식 권한을 허용해 주세요."
-                    return
-                }
-                AVAudioApplication.requestRecordPermission { granted in
-                    DispatchQueue.main.async {
-                        guard granted else {
-                            self.errorMessage = "아이폰 설정에서 마이크 권한을 허용해 주세요."
-                            return
-                        }
-                        self.startEngine(silenceSeconds: silenceSeconds, onPartial: onPartial)
-                    }
-                }
-            }
-        }
+        startListening(
+            continuous: false,
+            silenceSeconds: silenceSeconds,
+            onPartial: onPartial,
+            onCommit: onCommit
+        )
     }
 
-    private func startEngine(silenceSeconds: TimeInterval, onPartial: @escaping (String) -> Void) {
+    private func startEngine(
+        continuous: Bool,
+        silenceSeconds: TimeInterval,
+        onPartial: @escaping (String) -> Void
+    ) {
         cleanupEngineOnly()
         guard let recognizer, recognizer.isAvailable else {
             errorMessage = "한국어 음성 인식을 사용할 수 없습니다."
+            continuousActive = false
             return
         }
         do {
@@ -78,21 +130,42 @@ final class SpeechRecognizer {
             let input = audioEngine.inputNode
             let format = input.outputFormat(forBus: 0)
             input.removeTap(onBus: 0)
-            input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
                 req.append(buffer)
+                self?.pushAudioMeter(from: buffer)
             }
             audioEngine.prepare()
             try audioEngine.start()
             isRecording = true
+            hasCommitted = false
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
-            // Cancel automatically if nothing is spoken within 7 seconds
-            let initTimer = DispatchWorkItem { [weak self] in
-                guard let self, self.isRecording, self.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                self.cancel()
+            if continuous {
+                // Apple SFSpeechRecognizer caps single tasks near 60s.
+                // Quietly roll over at 48s when idle so continuous mode stays alive seamlessly.
+                let roll = DispatchWorkItem { [weak self] in
+                    guard let self,
+                          self.isRecording,
+                          self.continuousActive,
+                          self.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        return
+                    }
+                    self.rolloverContinuousSession()
+                }
+                rolloverWorkItem = roll
+                DispatchQueue.main.asyncAfter(deadline: .now() + 48.0, execute: roll)
+            } else {
+                let initTimer = DispatchWorkItem { [weak self] in
+                    guard let self,
+                          self.isRecording,
+                          self.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        return
+                    }
+                    self.cancel()
+                }
+                initialTimeoutWorkItem = initTimer
+                DispatchQueue.main.asyncAfter(deadline: .now() + 7.5, execute: initTimer)
             }
-            initialTimeoutWorkItem = initTimer
-            DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: initTimer)
 
             task = recognizer.recognitionTask(with: req) { [weak self] result, error in
                 DispatchQueue.main.async {
@@ -101,12 +174,18 @@ final class SpeechRecognizer {
                         let text = result.bestTranscription.formattedString
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         if !text.isEmpty {
+                            self.consecutiveSilentErrors = 0
                             self.liveTranscript = text
                             onPartial(text)
                             self.scheduleAutoCommit(after: silenceSeconds)
                         }
                         if result.isFinal {
-                            self.stopAndCommitNow()
+                            let finalClean = self.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !finalClean.isEmpty {
+                                self.stopAndCommitNow()
+                            } else if self.continuousActive && self.isRecording {
+                                self.rolloverContinuousSession()
+                            }
                             return
                         }
                     }
@@ -114,6 +193,12 @@ final class SpeechRecognizer {
                         let text = self.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !text.isEmpty {
                             self.stopAndCommitNow()
+                        } else if self.continuousActive && self.consecutiveSilentErrors < 5 {
+                            self.consecutiveSilentErrors += 1
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                                guard let self, self.continuousActive, !self.hasCommitted else { return }
+                                self.rolloverContinuousSession()
+                            }
                         } else {
                             self.cancel()
                         }
@@ -126,9 +211,45 @@ final class SpeechRecognizer {
         }
     }
 
+    private func rolloverContinuousSession() {
+        guard continuousActive, let partial = partialHandler else { return }
+        rolloverWorkItem?.cancel()
+        rolloverWorkItem = nil
+        startEngine(
+            continuous: true,
+            silenceSeconds: currentSilenceSeconds,
+            onPartial: partial
+        )
+    }
+
+    private func pushAudioMeter(from buffer: AVAudioPCMBuffer) {
+        guard let channelData = buffer.floatChannelData?[0] else { return }
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 0 else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastLevelPushTime >= 0.065 else { return }
+        lastLevelPushTime = now
+
+        var sum: Float = 0
+        for i in stride(from: 0, to: frameCount, by: 4) {
+            let s = channelData[i]
+            sum += s * s
+        }
+        let samples = max(frameCount / 4, 1)
+        let rms = sqrt(sum / Float(samples))
+        // Map typical voice RMS (0.005 ... 0.18) smoothly into 0...1
+        let normalized = min(max((rms - 0.004) / 0.14, 0), 1)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isRecording else { return }
+            self.audioLevel = self.audioLevel * 0.45 + normalized * 0.55
+        }
+    }
+
     private func scheduleAutoCommit(after delay: TimeInterval) {
         initialTimeoutWorkItem?.cancel()
         initialTimeoutWorkItem = nil
+        rolloverWorkItem?.cancel()
+        rolloverWorkItem = nil
         silenceWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             self?.stopAndCommitNow()
@@ -143,12 +264,16 @@ final class SpeechRecognizer {
         silenceWorkItem = nil
         initialTimeoutWorkItem?.cancel()
         initialTimeoutWorkItem = nil
+        rolloverWorkItem?.cancel()
+        rolloverWorkItem = nil
 
         let text = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         let shouldFire = !hasCommitted && !text.isEmpty
         hasCommitted = true
+        continuousActive = false
         let handler = commitHandler
         commitHandler = nil
+        partialHandler = nil
 
         cleanupEngineOnly()
         if shouldFire {
@@ -163,8 +288,12 @@ final class SpeechRecognizer {
         silenceWorkItem = nil
         initialTimeoutWorkItem?.cancel()
         initialTimeoutWorkItem = nil
+        rolloverWorkItem?.cancel()
+        rolloverWorkItem = nil
         hasCommitted = true
+        continuousActive = false
         commitHandler = nil
+        partialHandler = nil
         cleanupEngineOnly()
     }
 
@@ -178,6 +307,7 @@ final class SpeechRecognizer {
         task?.cancel()
         task = nil
         isRecording = false
+        audioLevel = 0
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, options: [.mixWithOthers])
         try? session.setActive(true)

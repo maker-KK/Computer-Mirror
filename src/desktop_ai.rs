@@ -14,7 +14,8 @@
 //!   (zero-PIN owner auto-auth + optional 6-digit PIN + `smart`/`fast`/`accurate` profile switching).
 
 use crate::mobile_ai::{
-    build_chat_body, parse_ai_action, post_local_openai_chat, ChatTurn, ParsedAiAction,
+    build_chat_body_ex, parse_ai_action, post_local_openai_chat, ChatTurn,
+    ParsedAiAction, CM_STEP_JSON_SCHEMA,
 };
 use crate::mobile_ws::{
     base64_encode, json_escape, parse_json, read_http_request, read_ws_frame, write_http_response,
@@ -105,12 +106,18 @@ pub fn desktop_system_prompt(
 - \"clipboard_write\": {{\"action\":\"clipboard_write\",\"text\":\"복사할 내용\",\"thought\":\"...\"}} (클립보드에 복사)
 - \"see_screen\": {{\"action\":\"see_screen\",\"thought\":\"화면을 직접 확인하겠습니다\"}} (스크린샷이 필요할 때 즉시 촬영 요청)
 - \"click\" / \"double_click\" / \"right_click\": {{\"action\":\"click\",\"x\":500,\"y\":500,\"thought\":\"...\"}}
+- \"drag\": {{\"action\":\"drag\",\"x\":200,\"y\":300,\"x2\":700,\"y2\":300,\"duration_ms\":350,\"thought\":\"...\"}} (부드러운 드래그)
+- \"key_hold\" / \"mouse_hold\" / \"mouse_move_relative\": {{\"action\":\"key_hold\",\"key\":\"w\",\"duration_ms\":600,\"thought\":\"...\"}} / {{\"action\":\"mouse_move_relative\",\"dx\":300,\"dy\":0,\"duration_ms\":150,\"thought\":\"...\"}} (게임·카메라 조작, 포커스 이탈 시 자동 해제)
+- \"actions\" 배치: 연속 홀드·이동·드래그가 필요하면 {{\"actions\":[{{\"act\":\"key_down\",\"key\":\"w\"}},{{\"act\":\"wait\",\"ms\":500}},{{\"act\":\"key_up\",\"key\":\"w\"}}]}} 로 한 번에 실행(총 16초 이하).
+- \"callout\" / \"annotate\": {{\"action\":\"callout\",\"x\":500,\"y\":400,\"label\":\"핵심 버튼\",\"message\":\"실제 화면 내용을 근거로 60~140자 한국어 핵심 설명\",\"thought\":\"...\"}} (화면 옆 스텔스 설명 카드)
 - \"type\": {{\"action\":\"type\",\"text\":\"입력할 텍스트(엔터 포함 시 \\n)\",\"thought\":\"...\"}}
 - \"key\": {{\"action\":\"key\",\"key\":\"left|right|up|down|space|enter|esc|ctrl+l|ctrl+t|win+r\",\"thought\":\"...\"}}
 - \"key_sequence\": {{\"action\":\"key_sequence\",\"keys\":[\"left\",\"left\",\"up\",\"space\"],\"thought\":\"...\"}} (게임 조작·연속 키)
 - \"scroll\": {{\"action\":\"scroll\",\"x\":500,\"y\":500,\"delta\":-360,\"thought\":\"...\"}}
-- \"wait\": {{\"action\":\"wait\",\"thought\":\"...\"}}
+- \"wait\": {{\"action\":\"wait\",\"duration_ms\":400,\"thought\":\"...\"}}
 - \"done\": {{\"action\":\"done\",\"message\":\"사용자에게 소리 내어 읽어줄 자연스러운 한국어 1~2문장 보고\"}}
+다단계 상태 장부(선택): 2단계 이상 작업이면 \"plan\"(목표 2~4개), \"completed\"(완료 항목), \"next_step\"(남은 단계)을 함께 유지하고 모든 단계가 화면상 끝났을 때만 \"done\"을 반환하세요.
+설명 요청 규칙: \"이거 뭐야/설명해/요약해\" 질문에는 \"설명했습니다\" 같은 빈 말 대신 실제 화면의 텍스트·아이콘·기능을 근거로 callout 또는 done.message에 60~160자 한국어 알맹이 설명을 쓰세요.
 좌표 규칙: click 등의 x, y는 왼쪽 위 (0, 0) ~ 오른쪽 아래 (1000, 1000) 정규화 정수 좌표(또는 0.0~1.0)를 사용하세요.
 대화 규칙:
 - 이전 대화 맥락(\"그거 열어줘\", \"첫 번째 파일 이름\", \"옆에 거\")을 이어서 이해하세요.
@@ -639,6 +646,7 @@ impl Default for DesktopVisionConfig {
 pub struct DesktopVisionClient {
     pub cfg: Mutex<DesktopVisionConfig>,
     gateway_cookie: Mutex<Option<String>>,
+    schema_unsupported_urls: Mutex<Vec<String>>,
 }
 
 impl DesktopVisionClient {
@@ -646,6 +654,7 @@ impl DesktopVisionClient {
         Self {
             cfg: Mutex::new(cfg),
             gateway_cookie: Mutex::new(None),
+            schema_unsupported_urls: Mutex::new(Vec::new()),
         }
     }
 
@@ -686,6 +695,22 @@ impl DesktopVisionClient {
         jpeg_bytes: Option<&[u8]>,
         profile: &str,
     ) -> Result<(String, String, u128), String> {
+        self.plan_step_structured(sys_prompt, history, user_prompt, jpeg_bytes, profile, true)
+    }
+
+    /// QwenDive-grade structured planner:
+    /// - Simple 1-step commands run with `effort="none"` + `enable_thinking: false`.
+    /// - Sends `CM_STEP_JSON_SCHEMA` (`response_format: json_schema`) for guaranteed valid JSON.
+    /// - Automatically caches & retries without `response_format` if a backend returns HTTP 400/422.
+    pub fn plan_step_structured(
+        &self,
+        sys_prompt: &str,
+        history: &[ChatTurn],
+        user_prompt: &str,
+        jpeg_bytes: Option<&[u8]>,
+        profile: &str,
+        complex_plan: bool,
+    ) -> Result<(String, String, u128), String> {
         let cfg = self.cfg.lock().unwrap().clone();
         let b64_owned = jpeg_bytes
             .filter(|b| !b.is_empty())
@@ -709,9 +734,11 @@ impl DesktopVisionClient {
                         .map(|s| s.trim().to_owned())
                 })
                 .unwrap_or_default();
-            let smart = (&cfg.local_smart_url, &cfg.local_smart_model, 256u32);
-            let fast = (&cfg.local_fast_url, &cfg.local_fast_model, 256u32);
-            let accurate = (&cfg.local_accurate_url, &cfg.local_accurate_model, 384u32);
+
+            let (s_eff, s_bud) = if complex_plan { ("low", Some(160u32)) } else { ("none", None) };
+            let smart = (&cfg.local_smart_url, &cfg.local_smart_model, s_eff, s_bud, 460u32);
+            let fast = (&cfg.local_fast_url, &cfg.local_fast_model, "none", None, 320u32);
+            let accurate = (&cfg.local_accurate_url, &cfg.local_accurate_model, "low", Some(320u32), 620u32);
 
             let order = match prof {
                 "fast" => [fast, smart, accurate],
@@ -720,18 +747,54 @@ impl DesktopVisionClient {
             };
 
             let t0 = Instant::now();
-            for (url, model, budget) in order {
-                let body = build_chat_body(
+            for (url, model, effort, budget, max_tok) in order {
+                let use_schema = !self
+                    .schema_unsupported_urls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|u| u == url);
+                let schema_opt = if use_schema { Some(CM_STEP_JSON_SCHEMA) } else { None };
+                let body = build_chat_body_ex(
                     model,
                     sys_prompt,
                     history,
                     user_prompt,
                     b64_opt,
-                    560,
-                    "low",
-                    Some(budget),
+                    max_tok,
+                    effort,
+                    budget,
+                    schema_opt,
                 );
-                if let Ok(raw) = post_local_openai_chat(url, &api_key, &body) {
+                let resp = match post_local_openai_chat(url, &api_key, &body) {
+                    Ok(raw) => Ok(raw),
+                    Err(e)
+                        if use_schema
+                            && (e.to_string().contains(" 400")
+                                || e.to_string().contains(" 422")
+                                || e.to_string().contains("json_schema")
+                                || e.to_string().contains("response_format")) =>
+                    {
+                        self.schema_unsupported_urls
+                            .lock()
+                            .unwrap()
+                            .push(url.clone());
+                        let fallback_body = build_chat_body_ex(
+                            model,
+                            sys_prompt,
+                            history,
+                            user_prompt,
+                            b64_opt,
+                            max_tok,
+                            effort,
+                            budget,
+                            None,
+                        );
+                        post_local_openai_chat(url, &api_key, &fallback_body)
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Ok(raw) = resp {
                     let llm_ms = t0.elapsed().as_millis();
                     if let Some(content) = parse_json(&raw).and_then(|v| {
                         v.get("choices")
@@ -1419,7 +1482,7 @@ pub mod local_win {
     use std::sync::{Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, SystemTime};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
         SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
@@ -1439,9 +1502,9 @@ pub mod local_win {
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
-        ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOWNORMAL,
+        BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        SetForegroundWindow, ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOWNORMAL,
     };
 
     static LAST_TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -1778,9 +1841,37 @@ $writer = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $ut
 $writer.AutoFlush = $true
 $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8)
 
-$cond = [System.Windows.Automation.Condition]::TrueCondition
-$primaryTypes = [System.Collections.Generic.HashSet[string]]::new([string[]]@('Button','Edit','Hyperlink','TabItem','MenuItem','ListItem','CheckBox','RadioButton','ComboBox','TreeItem','Slider','SplitButton','ToggleButton'))
-$secondaryTypes = [System.Collections.Generic.HashSet[string]]::new([string[]]@('Document','Text','DataItem'))
+$primaryTypeArr = [string[]]@('Button','Edit','Hyperlink','TabItem','MenuItem','ListItem','CheckBox','RadioButton','ComboBox','TreeItem','Slider','SplitButton','ToggleButton')
+$secondaryTypeArr = [string[]]@('Document','Text','DataItem')
+$primaryTypes = [System.Collections.Generic.HashSet[string]]::new($primaryTypeArr)
+$secondaryTypes = [System.Collections.Generic.HashSet[string]]::new($secondaryTypeArr)
+$ctObjs = @(
+    [System.Windows.Automation.ControlType]::Button,
+    [System.Windows.Automation.ControlType]::Edit,
+    [System.Windows.Automation.ControlType]::Hyperlink,
+    [System.Windows.Automation.ControlType]::TabItem,
+    [System.Windows.Automation.ControlType]::MenuItem,
+    [System.Windows.Automation.ControlType]::ListItem,
+    [System.Windows.Automation.ControlType]::CheckBox,
+    [System.Windows.Automation.ControlType]::RadioButton,
+    [System.Windows.Automation.ControlType]::ComboBox,
+    [System.Windows.Automation.ControlType]::TreeItem,
+    [System.Windows.Automation.ControlType]::Slider,
+    [System.Windows.Automation.ControlType]::SplitButton,
+    [System.Windows.Automation.ControlType]::ToggleButton,
+    [System.Windows.Automation.ControlType]::Document,
+    [System.Windows.Automation.ControlType]::Text,
+    [System.Windows.Automation.ControlType]::DataItem
+)
+$ctConds = New-Object System.Collections.Generic.List[System.Windows.Automation.Condition]
+foreach ($cto in $ctObjs) {
+    $ctConds.Add((New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $cto)))
+}
+$orCond = New-Object System.Windows.Automation.OrCondition($ctConds.ToArray())
+$isCtrlCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsControlElementProperty, $true)
+$onScrCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsOffscreenProperty, $false)
+$cond = New-Object System.Windows.Automation.AndCondition($orCond, $isCtrlCond, $onScrCond)
+$fallbackCond = [System.Windows.Automation.Condition]::TrueCondition
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
 
 function EscJson([string]$s) {
@@ -1807,7 +1898,11 @@ while ($null -ne ($line = $reader.ReadLine())) {
         $title = ''
         try { $title = [string]$root.Current.Name } catch {}
 
-        $items = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+        try {
+            $items = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+        } catch {
+            $items = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $fallbackCond)
+        }
 
         $primary = New-Object System.Collections.Generic.List[string]
         $secondary = New-Object System.Collections.Generic.List[string]
@@ -2919,12 +3014,94 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 }
                 (format!("연속 키: {}", act.keys.join(" → ")), None)
             }
+            a if crate::gestures::is_gesture_action(a) => {
+                let dummy_abort = std::sync::atomic::AtomicBool::new(false);
+                match execute_local_gesture_batch(std::slice::from_ref(act), &dummy_abort) {
+                    Ok(msg) => (msg, Some((act.x, act.y))),
+                    Err(e) => (e, None),
+                }
+            }
             "wait" => {
                 thread::sleep(Duration::from_millis(500));
                 ("대기".into(), None)
             }
             _ => (act.message.clone(), None),
         }
+    }
+
+    struct WinLocalGestureDriver;
+
+    impl crate::gestures::GestureDriver for WinLocalGestureDriver {
+        fn key_event(&mut self, vk: u16, extended: bool, key_up: bool) {
+            let mut flags = 0u32;
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if key_up {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            let inp = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            unsafe {
+                SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+
+        fn mouse_button(&mut self, btn: crate::gestures::MouseBtn, up: bool) {
+            let flag = match (btn, up) {
+                (crate::gestures::MouseBtn::Left, false) => MOUSEEVENTF_LEFTDOWN,
+                (crate::gestures::MouseBtn::Left, true) => MOUSEEVENTF_LEFTUP,
+                (crate::gestures::MouseBtn::Right, false) => MOUSEEVENTF_RIGHTDOWN,
+                (crate::gestures::MouseBtn::Right, true) => MOUSEEVENTF_RIGHTUP,
+            };
+            send_mouse(0, 0, flag, 0);
+        }
+
+        fn mouse_move_abs(&mut self, nx: f64, ny: f64) {
+            let dx = (nx.clamp(0.0, 1.0) * 65535.0).round() as i32;
+            let dy = (ny.clamp(0.0, 1.0) * 65535.0).round() as i32;
+            send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
+        }
+
+        fn mouse_move_rel(&mut self, dx: i32, dy: i32) {
+            send_mouse(dx, dy, MOUSEEVENTF_MOVE, 0);
+        }
+
+        fn foreground_id(&self) -> usize {
+            unsafe { GetForegroundWindow() as usize }
+        }
+
+        fn cursor_in_failsafe_corner(&self) -> bool {
+            let mut pt = POINT { x: 100, y: 100 };
+            if unsafe { GetCursorPos(&mut pt) } != 0 {
+                pt.x <= 4 && pt.y <= 4
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Executes a bounded batch of timed holds, drags, and relative mouse moves with RAII release.
+    pub fn execute_local_gesture_batch(
+        actions: &[ParsedAiAction],
+        abort: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, String> {
+        ensure_non_ai_foreground();
+        let mut drv = WinLocalGestureDriver;
+        let mut runner =
+            crate::gestures::GestureRunner::new(&mut drv, abort, crate::gestures::MAX_BATCH_MS);
+        let logs = runner.run_batch(actions)?;
+        Ok(logs.join(" → "))
     }
 }
 

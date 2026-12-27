@@ -15,11 +15,15 @@ pub mod desktop_ai;
 pub mod fec;
 pub mod fec_transport;
 pub mod file_transfer;
+pub mod gestures;
+pub mod instant_cmd;
 pub mod mobile_ai;
 pub mod mobile_ws;
+pub mod overlay_win;
 pub mod protocol;
 pub mod rescue;
 pub mod viewer_core;
+pub mod voiceprint;
 
 // Native v2 macOS Host & Viewer (ScreenCaptureKit + VideoToolbox + AudioToolbox + AppKit).
 #[cfg(target_os = "macos")]

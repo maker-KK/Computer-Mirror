@@ -18,6 +18,13 @@ enum AiEngineMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum VoiceCompanionPhase: Equatable {
+    case idle
+    case listening
+    case executing
+    case speaking
+}
+
 struct AiStepLog: Identifiable {
     let id = UUID()
     let step: Int
@@ -38,14 +45,37 @@ struct AiParsedAction: Equatable {
     var reply: String?
 }
 
+private final class SpeechDelegateProxy: NSObject, AVSpeechSynthesizerDelegate {
+    var onFinished: (() -> Void)?
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onFinished?()
+        }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onFinished?()
+        }
+    }
+}
+
 @Observable
 final class AiAgentController {
     var engine: AiEngineMode = .native
-    /// Default is LIVE auto-execute (A1). Toggle to Dry-Run only when previewing without input.
+    /// Default is LIVE auto-execute. Toggle to Dry-Run only when previewing without input.
     var dryRun = false
     var prompt = ""
     var isRunning = false
+    var isSpeaking = false
+    /// When true, automatically re-arms the microphone 300ms after TTS completion (echo-safe).
+    var isContinuousArmed = false
     var statusText = ""
+    var lastUserUtterance = ""
+    var lastAiReply = ""
+    var currentStepNumber = 0
+    var maxStepCount = 12
     var overlayTarget: CGPoint?
     var overlayLabel: String?
     var logs: [AiStepLog] = []
@@ -53,6 +83,24 @@ final class AiAgentController {
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var gatewaySessionCookie: String?
     @ObservationIgnored private let speechSynthesizer = AVSpeechSynthesizer()
+    @ObservationIgnored private let speechDelegate = SpeechDelegateProxy()
+    @ObservationIgnored private var suppressNextRearm = false
+    @ObservationIgnored private var pendingRearmWorkItem: DispatchWorkItem?
+    @ObservationIgnored private var rearmHandler: (() -> Void)?
+
+    init() {
+        speechSynthesizer.delegate = speechDelegate
+        speechDelegate.onFinished = { [weak self] in
+            self?.handleSpeechDidFinish()
+        }
+    }
+
+    func phase(isRecording: Bool) -> VoiceCompanionPhase {
+        if isRunning { return .executing }
+        if isRecording { return .listening }
+        if isSpeaking { return .speaking }
+        return .idle
+    }
 
     static func systemPrompt(for hostOS: HostOS) -> String {
         let osHint: String
@@ -96,18 +144,129 @@ final class AiAgentController {
         """
     }
 
-    func stopSpeaking() {
-        if speechSynthesizer.isSpeaking {
-            speechSynthesizer.stopSpeaking(at: .immediate)
+    // MARK: - Unified Hero Voice Button & Continuous Echo-Safe Loop
+
+    /// Single-thumb primary interaction:
+    /// - Executing -> Instant <50ms STOP & disarm
+    /// - Listening (with text) -> Commit spoken text immediately
+    /// - Listening (silent) -> Cancel & disarm continuous loop
+    /// - Speaking TTS -> Interrupt speech & listen immediately for next instruction
+    /// - Idle -> Arm (continuous if enabled) & start listening
+    func handleHeroVoiceTap(
+        settings: AppSettings,
+        session: MirrorSessionController,
+        speech: SpeechRecognizer
+    ) {
+        if isRunning {
+            stopImmediately(settings: settings, session: session, speech: speech)
+            return
+        }
+        if speech.isRecording {
+            let spoken = speech.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !spoken.isEmpty {
+                speech.stopAndCommitNow()
+            } else {
+                disarmContinuousVoice(speech: speech, status: "음성 대기를 종료했습니다.")
+            }
+            return
+        }
+        if isSpeaking {
+            stopSpeaking(suppressRearm: true)
+            beginVoiceTurn(settings: settings, session: session, speech: speech)
+            return
+        }
+        beginVoiceTurn(settings: settings, session: session, speech: speech)
+    }
+
+    func beginVoiceTurn(
+        settings: AppSettings,
+        session: MirrorSessionController,
+        speech: SpeechRecognizer
+    ) {
+        pendingRearmWorkItem?.cancel()
+        pendingRearmWorkItem = nil
+        suppressNextRearm = false
+        isContinuousArmed = settings.continuousVoiceMode
+        rearmHandler = { [weak self] in
+            guard let self, self.isContinuousArmed, !self.isRunning, !self.isSpeaking else { return }
+            self.beginVoiceTurn(settings: settings, session: session, speech: speech)
+        }
+
+        speech.startListening(
+            continuous: settings.continuousVoiceMode,
+            silenceSeconds: 1.25,
+            onPartial: { [weak self] partial in
+                self?.prompt = partial
+            },
+            onCommit: { [weak self] finalText in
+                guard let self else { return }
+                if SpeechRecognizer.isVoiceStopCommand(finalText) {
+                    self.disarmContinuousVoice(speech: speech, status: "음성 대기를 종료했습니다.")
+                    if settings.hapticsEnabled {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                    return
+                }
+                self.start(promptOverride: finalText, settings: settings, session: session)
+            }
+        )
+    }
+
+    func disarmContinuousVoice(speech: SpeechRecognizer, status: String? = nil) {
+        pendingRearmWorkItem?.cancel()
+        pendingRearmWorkItem = nil
+        isContinuousArmed = false
+        rearmHandler = nil
+        speech.cancel()
+        if let status {
+            statusText = status
         }
     }
 
+    func stopSpeaking(suppressRearm: Bool = true) {
+        pendingRearmWorkItem?.cancel()
+        pendingRearmWorkItem = nil
+        if suppressRearm {
+            suppressNextRearm = true
+        }
+        if speechSynthesizer.isSpeaking {
+            speechSynthesizer.stopSpeaking(at: .immediate)
+        }
+        isSpeaking = false
+    }
+
+    private func handleSpeechDidFinish() {
+        isSpeaking = false
+        let suppress = suppressNextRearm
+        suppressNextRearm = false
+        if !suppress {
+            scheduleContinuousRearm(delay: 0.30)
+        }
+    }
+
+    private func scheduleContinuousRearm(delay: TimeInterval) {
+        pendingRearmWorkItem?.cancel()
+        pendingRearmWorkItem = nil
+        guard isContinuousArmed, !isRunning, !isSpeaking else { return }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isContinuousArmed, !self.isRunning, !self.isSpeaking else { return }
+            self.rearmHandler?()
+        }
+        pendingRearmWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
     private func speakReply(_ text: String, enabled: Bool) {
-        guard enabled else { return }
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        stopSpeaking()
-        let utterance = AVSpeechUtterance(string: String(clean.prefix(140)))
+        lastAiReply = clean
+        guard enabled, !clean.isEmpty else {
+            scheduleContinuousRearm(delay: 0.35)
+            return
+        }
+        stopSpeaking(suppressRearm: true)
+        suppressNextRearm = false
+        isSpeaking = true
+        let utterance = AVSpeechUtterance(string: String(clean.prefix(160)))
         utterance.voice = AVSpeechSynthesisVoice(language: "ko-KR")
         utterance.rate = 0.52
         speechSynthesizer.speak(utterance)
@@ -121,15 +280,19 @@ final class AiAgentController {
         let candidate = (promptOverride ?? prompt).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !candidate.isEmpty else { return }
         prompt = candidate
+        lastUserUtterance = candidate
 
         if isRunning {
             activeTask?.cancel()
             activeTask = nil
             session.releaseAll()
         }
-        stopSpeaking()
+        stopSpeaking(suppressRearm: true)
+        suppressNextRearm = false
 
         isRunning = true
+        currentStepNumber = 0
+        maxStepCount = dryRun ? 1 : 12
         statusText = dryRun ? "분석 중 (Dry-Run): \(candidate)" : "실행 중: \(candidate)"
         overlayTarget = nil
         overlayLabel = nil
@@ -158,11 +321,20 @@ final class AiAgentController {
         }
     }
 
-    /// Instant `<50ms` kill-switch: cancels task, stops TTS, releases all host inputs, notifies gateway if active.
-    func stopImmediately(settings: AppSettings, session: MirrorSessionController) {
+    /// Instant `<50ms` kill-switch: cancels task, stops TTS & mic, disarms continuous loop, releases all host inputs.
+    func stopImmediately(
+        settings: AppSettings,
+        session: MirrorSessionController,
+        speech: SpeechRecognizer? = nil
+    ) {
+        pendingRearmWorkItem?.cancel()
+        pendingRearmWorkItem = nil
+        isContinuousArmed = false
+        rearmHandler = nil
         activeTask?.cancel()
         activeTask = nil
-        stopSpeaking()
+        speech?.cancel()
+        stopSpeaking(suppressRearm: true)
         session.releaseAll()
         if settings.hapticsEnabled {
             let gen = UINotificationFeedbackGenerator()
@@ -203,6 +375,7 @@ final class AiAgentController {
             let msg = "설정에서 6자리 PIN을 1번만 입력해 주세요 (PC의 mobile-pin.txt)."
             await appendLog(step: 1, action: "error", detail: msg, isError: true)
             await setStatus(msg)
+            await MainActor.run { self.isContinuousArmed = false }
             return
         }
 
@@ -212,10 +385,13 @@ final class AiAgentController {
 
         for step in 1...maxSteps {
             if Task.isCancelled { return }
+            await MainActor.run { self.currentStepNumber = step }
+
             guard let jpeg = session.captureJpegSnapshot(maxWidth: 1280, quality: 0.72) else {
                 let msg = "아직 원격 화면이 열리지 않았습니다. 호스트 연결 후 말씀해 주세요."
                 await appendLog(step: step, action: "error", detail: msg, isError: true)
                 await setStatus(msg)
+                await MainActor.run { self.isContinuousArmed = false }
                 return
             }
 
@@ -263,7 +439,10 @@ final class AiAgentController {
                 guard let parsed = Self.parseActionJson(rawContent) else {
                     await appendLog(step: step, action: "done", detail: rawContent, isError: false)
                     await setStatus(rawContent)
-                    await MainActor.run { self.speakReply(rawContent, enabled: settings.voiceRepliesEnabled) }
+                    await MainActor.run {
+                        self.isRunning = false
+                        self.speakReply(rawContent, enabled: settings.voiceRepliesEnabled)
+                    }
                     return
                 }
 
@@ -278,7 +457,10 @@ final class AiAgentController {
                     let msg = parsed.reply ?? parsed.reason ?? "작업을 완료했습니다."
                     await appendLog(step: step, action: "done", detail: msg, isError: false)
                     await setStatus(msg)
-                    await MainActor.run { self.speakReply(msg, enabled: settings.voiceRepliesEnabled) }
+                    await MainActor.run {
+                        self.isRunning = false
+                        self.speakReply(msg, enabled: settings.voiceRepliesEnabled)
+                    }
                     return
                 }
 
@@ -298,12 +480,16 @@ final class AiAgentController {
                 if Task.isCancelled { return }
                 await appendLog(step: step, action: "error", detail: error.localizedDescription, isError: true)
                 await setStatus("오류: \(error.localizedDescription)")
+                await MainActor.run { self.isContinuousArmed = false }
                 return
             }
         }
         let doneMsg = "12단계를 실행하고 종료했습니다."
         await setStatus(doneMsg)
-        await MainActor.run { self.speakReply(doneMsg, enabled: settings.voiceRepliesEnabled) }
+        await MainActor.run {
+            self.isRunning = false
+            self.speakReply(doneMsg, enabled: settings.voiceRepliesEnabled)
+        }
     }
 
     private func executeAction(_ act: AiParsedAction, on session: MirrorSessionController) -> String {
@@ -420,12 +606,14 @@ final class AiAgentController {
         guard let runUrl = URL(string: "\(base)/api/ai/run"), runUrl.scheme == "https" else {
             await appendLog(step: 1, action: "error", detail: "게이트웨이 URL은 HTTPS여야 합니다.", isError: true)
             await setStatus("게이트웨이 URL 오류")
+            await MainActor.run { self.isContinuousArmed = false }
             return
         }
         guard let pin = KeychainStore.get(KeychainStore.gatewayPinAccount), !pin.isEmpty else {
             let msg = "설정에서 6자리 PIN을 입력해 주세요 (PC의 mobile-pin.txt)."
             await appendLog(step: 1, action: "error", detail: msg, isError: true)
             await setStatus(msg)
+            await MainActor.run { self.isContinuousArmed = false }
             return
         }
 
@@ -449,15 +637,20 @@ final class AiAgentController {
             if (200...299).contains(statusCode) {
                 await appendLog(step: 1, action: "deskdive", detail: msg, isError: false)
                 await setStatus(msg)
-                await MainActor.run { self.speakReply(msg, enabled: settings.voiceRepliesEnabled) }
+                await MainActor.run {
+                    self.isRunning = false
+                    self.speakReply(msg, enabled: settings.voiceRepliesEnabled)
+                }
             } else {
                 await appendLog(step: 1, action: "error", detail: "HTTP \(statusCode): \(msg)", isError: true)
                 await setStatus("DeskDive 오류 (\(statusCode))")
+                await MainActor.run { self.isContinuousArmed = false }
             }
         } catch {
             if Task.isCancelled { return }
             await appendLog(step: 1, action: "error", detail: error.localizedDescription, isError: true)
             await setStatus("게이트웨이 오류: \(error.localizedDescription)")
+            await MainActor.run { self.isContinuousArmed = false }
         }
     }
 
@@ -504,9 +697,11 @@ final class AiAgentController {
               let action = (obj["action"] as? String)?.lowercased() else {
             return nil
         }
-        let clamp: (Double?) -> Double? = { v in
+        let normalizeCoord: (Double?) -> Double? = { v in
             guard let v else { return nil }
-            return min(max(v, 0.0), 1.0)
+            // Support Qwen-VL 0..1000 native grid cleanly while preserving 0..1 clamping.
+            let scaled = (v > 2.0 && v <= 1000.0) ? (v / 1000.0) : v
+            return min(max(scaled, 0.0), 1.0)
         }
         let num: (String) -> Double? = { key in
             if let d = obj[key] as? Double { return d }
@@ -516,8 +711,8 @@ final class AiAgentController {
         }
         return AiParsedAction(
             action: action,
-            x: clamp(num("x")),
-            y: clamp(num("y")),
+            x: normalizeCoord(num("x")),
+            y: normalizeCoord(num("y")),
             text: obj["text"] as? String,
             key: obj["key"] as? String,
             delta: num("delta"),

@@ -1009,6 +1009,12 @@ mod win_host {
                                     };
                                     if auth_ok {
                                         host_log(&format!("New viewer {sender} replacing previous session"));
+                                        // Notify displaced viewer so it stops auto-reconnecting (prevents 4s ping-pong loop).
+                                        let displaced_pkt =
+                                            encode_simple_ctrl(CtrlOp::Disconnect, &nonce, &[1]);
+                                        for _ in 0..3 {
+                                            let _ = ctrl_sock_ref.send_to(&displaced_pkt, peer_ctrl);
+                                        }
                                         ctrl_replaced.store(true, Ordering::Release);
                                         ctrl_alive.store(false, Ordering::Relaxed);
                                         break;

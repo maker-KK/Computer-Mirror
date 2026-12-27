@@ -14,24 +14,6 @@ struct HostListView: View {
         NavigationStack {
             List {
                 Section {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 10) {
-                            Image(systemName: "bolt.horizontal.circle.fill")
-                                .font(.title2)
-                                .foregroundStyle(.cyan)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("네이티브 UDP + FEC · VideoToolbox")
-                                    .font(.subheadline.weight(.semibold))
-                                Text("게이트웨이 없이 60fps 직접 연결 · AI 원격 제어 통합")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                Section {
                     ForEach(settings.hosts) { host in
                         Button {
                             selectedHost = host
@@ -62,20 +44,14 @@ struct HostListView: View {
                         Button {
                             probeAllHosts()
                         } label: {
-                            Label(probing ? "측정 중..." : "RTT 점검", systemImage: "arrow.clockwise")
+                            Label(probing ? "측정 중…" : "RTT 점검", systemImage: "arrow.clockwise")
                                 .font(.caption.weight(.semibold))
                         }
                         .disabled(probing)
                     }
-                }
-
-                Section("빠른 안내") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Label("iPhone Tailscale 앱이 켜져 있어야 사설 IP(100.x.x.x)로 연결됩니다.", systemImage: "network")
-                        Label("원격 PC를 종료해도 바탕화면은 잠기지 않습니다.", systemImage: "lock.open")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                } footer: {
+                    Text("iPhone Tailscale 앱이 켜져 있어야 사설 IP(100.x.x.x)로 연결됩니다. 접속 후 하단 중앙 마이크로 연속 음성 제어를 바로 시작할 수 있습니다.")
+                        .font(.caption)
                 }
             }
             .listStyle(.insetGrouped)
@@ -140,7 +116,7 @@ struct HostListView: View {
             for host in list {
                 group.enter()
                 DispatchQueue.global(qos: .utility).async {
-                    let ms = MirrorSessionController.probeRtt(ip: host.ip, port: host.port, timeoutMs: 350)
+                    let ms = MirrorSessionController.probeRtt(ip: host.ip, port: host.port, timeoutMs: 450)
                     lock.lock()
                     next[host.id] = ms
                     lock.unlock()
@@ -161,11 +137,17 @@ private struct HostRowCard: View {
     let rttMs: Int?
     let probing: Bool
 
+    private func rttColor(for ms: Int) -> Color {
+        if ms <= 65 { return .green }
+        if ms <= 150 { return .yellow }
+        return .orange
+    }
+
     var body: some View {
         HStack(spacing: 14) {
             ZStack {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.cyan.opacity(0.16))
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.cyan.opacity(0.14))
                     .frame(width: 44, height: 44)
                 Image(systemName: host.os.systemImage)
                     .font(.title3)
@@ -176,12 +158,12 @@ private struct HostRowCard: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-                Text("\(host.os.label) · \(host.ip):\(String(host.port))")
+                    .minimumScaleFactor(0.78)
+                Text(host.port == 48760 ? "\(host.os.label) · \(host.ip)" : "\(host.os.label) · \(host.ip):\(String(host.port))")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.82)
+                    .minimumScaleFactor(0.78)
             }
             Spacer(minLength: 4)
             statusBadge
@@ -194,15 +176,16 @@ private struct HostRowCard: View {
     @ViewBuilder
     private var statusBadge: some View {
         if let ms = rttMs {
+            let tint = rttColor(for: ms)
             HStack(spacing: 4) {
-                Circle().fill(.green).frame(width: 7, height: 7)
+                Circle().fill(tint).frame(width: 7, height: 7)
                 Text("\(ms) ms")
                     .font(.caption.monospacedDigit().weight(.semibold))
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(Color.green.opacity(0.16), in: Capsule())
-            .foregroundStyle(.green)
+            .background(tint.opacity(0.16), in: Capsule())
+            .foregroundStyle(tint)
         } else if probing {
             ProgressView()
                 .scaleEffect(0.75)

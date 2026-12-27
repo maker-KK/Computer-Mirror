@@ -88,19 +88,38 @@ struct MetalVideoContainer: View {
 
                 if !session.telemetry.connected {
                     VStack(spacing: 12) {
-                        ProgressView()
-                            .tint(.cyan)
-                            .scaleEffect(1.2)
-                        Text(session.telemetry.statusLine)
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.85))
-                            .multilineTextAlignment(.center)
-                        if let err = session.lastError {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundStyle(.red)
+                        if session.replacedByOtherDevice {
+                            Image(systemName: "desktopcomputer.trianglebadge.exclamationmark")
+                                .font(.title2)
+                                .foregroundStyle(.orange)
+                            Text("다른 기기에서 연결되어 일시 중단되었습니다")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
                                 .multilineTextAlignment(.center)
-                                .padding(.horizontal, 24)
+                            if let host = session.activeHost {
+                                Button("다시 연결") {
+                                    session.connect(to: host)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.cyan)
+                                .foregroundStyle(.black)
+                                .frame(minHeight: 40)
+                            }
+                        } else {
+                            ProgressView()
+                                .tint(.cyan)
+                                .scaleEffect(1.2)
+                            Text(session.telemetry.statusLine)
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.85))
+                                .multilineTextAlignment(.center)
+                            if let err = session.lastError {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 24)
+                            }
                         }
                     }
                     .padding(20)

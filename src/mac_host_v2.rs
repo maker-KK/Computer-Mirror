@@ -1653,6 +1653,11 @@ fn run_session(
                         };
                         if auth_ok {
                             mac_log(&format!("New viewer {sender} replacing previous session"));
+                            let displaced_pkt =
+                                encode_simple_ctrl(CtrlOp::Disconnect, &nonce, &[1]);
+                            for _ in 0..3 {
+                                let _ = ctrl_sock.send_to(&displaced_pkt, peer_ctrl);
+                            }
                             replaced_by_new = true;
                             break;
                         }

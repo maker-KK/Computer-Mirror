@@ -16,7 +16,7 @@ APP_BUNDLE_ID = os.environ.get("APP_BUNDLE_ID", "com.example.computermirror").st
 TEST_BUNDLE_ID = f"{APP_BUNDLE_ID}.tests"
 DEPLOYMENT_TARGET = "17.0"
 MARKETING_VERSION = "1.0.0"
-BUILD_NUMBER = "3"
+BUILD_NUMBER = "4"
 
 
 def uid(label: str) -> str:

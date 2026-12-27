@@ -76,4 +76,20 @@ final class ComputerMirrorMobileTests: XCTestCase {
         let withMessage = AiAgentController.parseActionJson("{\"action\":\"done\",\"message\":\"완료\"}")
         XCTAssertEqual(withMessage?.reply, "완료")
     }
+
+    func testBuild4ContinuousVoiceAndQwenCoordScaling() {
+        let ai = AiAgentController()
+        XCTAssertEqual(ai.phase(isRecording: false), .idle)
+        XCTAssertEqual(ai.phase(isRecording: true), .listening)
+
+        XCTAssertTrue(SpeechRecognizer.isVoiceStopCommand("마이크 꺼"))
+        XCTAssertTrue(SpeechRecognizer.isVoiceStopCommand("그만!"))
+        XCTAssertTrue(SpeechRecognizer.isVoiceStopCommand("STOP"))
+        XCTAssertFalse(SpeechRecognizer.isVoiceStopCommand("파이어폭스 열어줘"))
+
+        // Qwen-VL 0..1000 native grid coordinates scale to 0..1 cleanly
+        let qwen = AiAgentController.parseActionJson("{\"action\":\"click\",\"x\":450,\"y\":730}")
+        XCTAssertEqual(qwen?.x ?? -1, 0.45, accuracy: 0.001)
+        XCTAssertEqual(qwen?.y ?? -1, 0.73, accuracy: 0.001)
+    }
 }

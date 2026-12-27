@@ -126,28 +126,62 @@ pub struct CoreViewerOptions {
     pub bridged_clipboard_text: Option<String>,
 }
 
-/// Probes host reachability and round-trip latency via `CtrlOp::ProbeReq`.
-pub fn probe_host_rtt(ip: Ipv4Addr, video_port: u16, timeout: Duration) -> Option<u32> {
-    let ctrl_port = video_port.saturating_add(1);
-    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+fn probe_host_rtt_once(
+    sock: &UdpSocket,
+    target: (Ipv4Addr, u16),
+    stamp: u64,
+    timeout: Duration,
+) -> Option<u32> {
     sock.set_read_timeout(Some(timeout)).ok()?;
     let mut pkt = [0u8; 13];
     pkt[0..4].copy_from_slice(&CTRL_MAGIC);
     pkt[4] = CtrlOp::ProbeReq as u8;
-    let stamp = 0x5052_4F42_4532_3030u64;
-    pkt[5..13].copy_from_slice(&stamp.to_be_bytes());
+    let stamp_bytes = stamp.to_be_bytes();
+    pkt[5..13].copy_from_slice(&stamp_bytes);
     let t0 = Instant::now();
-    sock.send_to(&pkt, (ip, ctrl_port)).ok()?;
+    sock.send_to(&pkt, target).ok()?;
     let mut buf = [0u8; 64];
-    let (n, _) = sock.recv_from(&mut buf).ok()?;
-    if n >= 13
-        && buf[0..4] == CTRL_MAGIC
-        && buf[4] == CtrlOp::ProbeAck as u8
-        && buf[5..13] == stamp.to_be_bytes()
-    {
-        return Some(t0.elapsed().as_millis().max(1) as u32);
+    loop {
+        let elapsed = t0.elapsed();
+        if elapsed >= timeout {
+            return None;
+        }
+        let _ = sock.set_read_timeout(Some(timeout.saturating_sub(elapsed)));
+        let (n, _) = sock.recv_from(&mut buf).ok()?;
+        if n >= 13
+            && buf[0..4] == CTRL_MAGIC
+            && buf[4] == CtrlOp::ProbeAck as u8
+            && buf[5..13] == stamp_bytes
+        {
+            return Some(t0.elapsed().as_millis().max(1) as u32);
+        }
     }
-    None
+}
+
+/// Probes host reachability and steady-state round-trip latency via `CtrlOp::ProbeReq`.
+///
+/// Cold VPN / WireGuard tunnels (e.g., Tailscale peer wake-up or initial DERP relay) often
+/// inflate the very first UDP packet by 150–250 ms. When the initial probe succeeds, up to
+/// two brief follow-up probes are sent and the minimum observed RTT is returned.
+pub fn probe_host_rtt(ip: Ipv4Addr, video_port: u16, timeout: Duration) -> Option<u32> {
+    let ctrl_port = video_port.saturating_add(1);
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    let target = (ip, ctrl_port);
+    let base_stamp = 0x5052_4F42_4532_3030u64;
+
+    let first_ms = probe_host_rtt_once(&sock, target, base_stamp, timeout)?;
+    let mut best_ms = first_ms;
+
+    // Follow-up samples filter out one-shot cellular DRX jitter and cold VPN handshake spikes.
+    let extra_probes: u64 = if first_ms > 60 { 2 } else { 1 };
+    let follow_timeout = timeout.min(Duration::from_millis(240));
+    for idx in 1..=extra_probes {
+        std::thread::sleep(Duration::from_millis(12));
+        if let Some(ms) = probe_host_rtt_once(&sock, target, base_stamp + idx, follow_timeout) {
+            best_ms = best_ms.min(ms);
+        }
+    }
+    Some(best_ms)
 }
 
 /// Prefers direct LAN IP if reachable within 120 ms, otherwise uses primary host IP.
@@ -866,6 +900,24 @@ fn run_control_loop(
                     }
                 }
             }
+            CtrlOp::Disconnect => {
+                if let Some(nonce) = current_nonce {
+                    if body.len() >= 16 && body[0..16] == nonce {
+                        let replaced = body.get(16).copied() == Some(1);
+                        let msg = if replaced {
+                            "다른 기기에서 연결되어 세션이 전환되었습니다.".to_owned()
+                        } else {
+                            "호스트에서 연결이 종료되었습니다.".to_owned()
+                        };
+                        state.telemetry.connected.store(false, Ordering::Relaxed);
+                        state.telemetry.reconnecting.store(false, Ordering::Relaxed);
+                        *state.session.lock().unwrap() = None;
+                        *state.telemetry.status_line.lock().unwrap() = msg;
+                        state.running.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1257,5 +1309,124 @@ mod tests {
         kw.ack_and_resync(502, &nonce, &tx);
         assert!(kw.pending.is_empty());
         assert_eq!(kw.seq, 502);
+    }
+
+    #[test]
+    fn probe_host_rtt_filters_cold_first_packet_spike() {
+        let ctrl = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let ctrl_port = ctrl.local_addr().unwrap().port();
+        let video_port = ctrl_port - 1;
+
+        let responder = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            for idx in 0..3 {
+                let Ok((n, peer)) = ctrl.recv_from(&mut buf) else {
+                    break;
+                };
+                if idx == 0 {
+                    // Simulate cold WireGuard / DERP handshake spike on first packet.
+                    std::thread::sleep(Duration::from_millis(85));
+                }
+                if n >= 13 && buf[0..4] == CTRL_MAGIC && buf[4] == CtrlOp::ProbeReq as u8 {
+                    let mut reply = buf[..n].to_vec();
+                    reply[4] = CtrlOp::ProbeAck as u8;
+                    let _ = ctrl.send_to(&reply, peer);
+                }
+            }
+        });
+
+        let rtt = probe_host_rtt(Ipv4Addr::LOCALHOST, video_port, Duration::from_millis(400))
+            .expect("probe should succeed");
+        let _ = responder.join();
+        assert!(
+            rtt < 50,
+            "expected steady-state follow-up RTT (<50ms), got {rtt}ms"
+        );
+    }
+
+    #[test]
+    fn host_disconnect_replaced_stops_viewer_without_ping_pong_reconnect() {
+        let ctrl = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let ctrl_port = ctrl.local_addr().unwrap().port();
+        let video_port = ctrl_port - 1;
+        let nonce = [0x42u8; 16];
+
+        let host_mock = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut hello_count = 0u32;
+            let deadline = Instant::now() + Duration::from_millis(900);
+            while Instant::now() < deadline {
+                let _ = ctrl.set_read_timeout(Some(Duration::from_millis(80)));
+                let Ok((n, peer)) = ctrl.recv_from(&mut buf) else {
+                    continue;
+                };
+                if let Some((CtrlOp::HelloReq, _)) = parse_ctrl_header(&buf[..n]) {
+                    hello_count += 1;
+                    if hello_count == 1 {
+                        let ack = HelloAck {
+                            session_id: 777,
+                            codec: VideoCodec::H264,
+                            width: 1920,
+                            height: 1080,
+                            fps: 30,
+                            monitor_count: 1,
+                            monitor_idx: 0,
+                            nonce,
+                            encoder_name: "mock".into(),
+                        };
+                        let _ = ctrl.send_to(&ack.encode(), peer);
+                        std::thread::sleep(Duration::from_millis(40));
+                        // Host notifies displaced viewer that another device took over.
+                        let disc = encode_simple_ctrl(CtrlOp::Disconnect, &nonce, &[1]);
+                        let _ = ctrl.send_to(&disc, peer);
+                    }
+                }
+            }
+            hello_count
+        });
+
+        let opts = CoreViewerOptions {
+            host_name: "mock".into(),
+            host_ip: Ipv4Addr::LOCALHOST,
+            lan_ip: None,
+            video_port,
+            codec: CodecChoice::H264,
+            preferred_auto_codec: VideoCodec::H264,
+            fps: 30,
+            bitrate_mbps: 5,
+            fec_percent: 0,
+            req_width: 0,
+            req_height: 0,
+            privacy_curtain: false,
+            lock_on_disconnect: false,
+            audio_enabled: false,
+            auth_psk: String::new(),
+            headless_bench_secs: None,
+            targets: Vec::new(),
+            current_target_idx: None,
+            previous_target_idx: None,
+            window_state: None,
+            push_clipboard_on_connect: false,
+            bridged_clipboard_text: None,
+        };
+        let sess = ViewerCoreSession::start(opts).unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while sess.state.running.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !sess.state.running.load(Ordering::Acquire),
+            "viewer must stop auto-reconnecting once host signals replacement"
+        );
+        let status = sess.state.telemetry.status_line.lock().unwrap().clone();
+        assert!(
+            status.contains("다른 기기"),
+            "expected replacement message, got: {status}"
+        );
+        let hello_count = host_mock.join().unwrap();
+        assert_eq!(hello_count, 1, "displaced viewer must never re-send HelloReq");
+        let _ = sess.shutdown_for_switch();
     }
 }

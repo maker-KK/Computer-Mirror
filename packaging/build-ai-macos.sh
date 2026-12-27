@@ -14,6 +14,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 swiftc -O -parse-as-library \
   -target arm64-apple-macos13.0 \
   -framework AppKit \
+  -framework ApplicationServices \
+  -framework ImageIO \
+  -framework UniformTypeIdentifiers \
   -framework SwiftUI \
   -framework Speech \
   -framework AVFoundation \

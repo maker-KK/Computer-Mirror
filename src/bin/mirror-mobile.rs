@@ -769,11 +769,17 @@ fn main() -> io::Result<()> {
         .or_else(|| Some("local-accurate".into()))
         .filter(|s| !s.trim().is_empty() && s.trim() != "none");
     let llm_reasoning_effort = arg_val(&args, "--llm-reasoning-effort")
-        .unwrap_or_else(|| "low".into());
-    let llm_reasoning_budget = arg_val(&args, "--llm-reasoning-budget")
-        .and_then(|s| s.parse::<u32>().ok())
-        .or(Some(320))
-        .filter(|&b| b > 0);
+        .unwrap_or_else(|| "none".into());
+    let llm_reasoning_budget = if llm_reasoning_effort == "none" {
+        arg_val(&args, "--llm-reasoning-budget")
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&b| b > 0)
+    } else {
+        arg_val(&args, "--llm-reasoning-budget")
+            .and_then(|s| s.parse::<u32>().ok())
+            .or(Some(256))
+            .filter(|&b| b > 0)
+    };
     let llm_key_file = arg_val(&args, "--llm-key-file")
         .or_else(|| env::var("CM_LLM_API_KEY_FILE").ok())
         .map(PathBuf::from)

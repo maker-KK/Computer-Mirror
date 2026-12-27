@@ -816,6 +816,11 @@ fn run_session(
                                     linux_log(&format!(
                                         "[linux-host] New viewer {sender} replacing previous session"
                                     ));
+                                    let displaced_pkt =
+                                        encode_simple_ctrl(CtrlOp::Disconnect, &nonce, &[1]);
+                                    for _ in 0..3 {
+                                        let _ = ctrl_sock.send_to(&displaced_pkt, peer_ctrl);
+                                    }
                                     ctrl_alive.store(false, Ordering::Release);
                                     break;
                                 }

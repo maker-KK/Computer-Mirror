@@ -14,6 +14,7 @@
 //! - Zero external crate dependencies.
 
 use crate::agent_ipc::{key_name_to_events, norm_f64_to_u16, unicode_text_to_events};
+use crate::instant_cmd::{check_action_safety, try_resolve, InstantContext, InstantResolution};
 use crate::mobile_ws::{base64_encode, json_escape, parse_json, JsonVal};
 use crate::viewer_core::ViewerCoreState;
 use std::fs;
@@ -68,6 +69,13 @@ pub struct ParsedAiAction {
     pub action: String,
     pub x: f64,
     pub y: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub dx: i32,
+    pub dy: i32,
+    pub duration_ms: u32,
+    pub button: String,
+    pub label: String,
     pub element_id: Option<u32>,
     pub double: bool,
     pub text: String,
@@ -81,6 +89,10 @@ pub struct ParsedAiAction {
     pub path: String,
     pub delta: i16,
     pub message: String,
+    pub plan: Vec<String>,
+    pub completed: Vec<String>,
+    pub next_step: String,
+    pub batch: Vec<ParsedAiAction>,
 }
 
 impl ParsedAiAction {
@@ -90,6 +102,13 @@ impl ParsedAiAction {
             action: "done".into(),
             x: 0.5,
             y: 0.5,
+            x2: 0.5,
+            y2: 0.5,
+            dx: 0,
+            dy: 0,
+            duration_ms: 0,
+            button: String::new(),
+            label: String::new(),
             element_id: None,
             double: false,
             text: String::new(),
@@ -103,6 +122,10 @@ impl ParsedAiAction {
             path: String::new(),
             delta: 0,
             message,
+            plan: Vec::new(),
+            completed: Vec::new(),
+            next_step: String::new(),
+            batch: Vec::new(),
         }
     }
 
@@ -115,6 +138,73 @@ impl ParsedAiAction {
         a
     }
 }
+
+/// Korean-first full-duplex classification for speech arriving while an AI task is already running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplexIntent {
+    Stop,
+    QueueNext,
+    LiveSteer,
+}
+
+pub fn classify_duplex_intent(text: &str) -> DuplexIntent {
+    let clean = text.trim().to_ascii_lowercase();
+    let compact: String = clean
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '.' | '!' | '?' | ',' | '。' | '！'))
+        .collect();
+    const STOP_EXACT: &[&str] = &[
+        "멈춰", "멈춰줘", "정지", "스톱", "그만", "그만해", "취소", "취소해", "중단", "중단해",
+        "stop", "cancel", "abort", "halt",
+    ];
+    if STOP_EXACT.iter().any(|w| compact == *w || compact.starts_with(w) && compact.len() <= w.len() + 3) {
+        return DuplexIntent::Stop;
+    }
+    const QUEUE_PREFIXES: &[&str] = &[
+        "그리고", "그다음", "그 다음", "끝나면", "끝나고", "다 되면", "다되면", "이어서",
+        "다음에", "다음으로", "순차", "나중에", "다 하고", "하고 나서",
+        "then ", "after that", "next ", "once done", "and then",
+    ];
+    if QUEUE_PREFIXES.iter().any(|p| clean.starts_with(p)) {
+        return DuplexIntent::QueueNext;
+    }
+    DuplexIntent::LiveSteer
+}
+
+pub fn is_korean_planning_task(task: &str, step: usize) -> bool {
+    if step >= 2 {
+        return true;
+    }
+    let low = task.to_ascii_lowercase();
+    const HINTS: &[&str] = &[
+        "그리고", "그다음", "그 다음", "찾아서", "비교", "정리", "분석", "설명해", "알려줘",
+        "요약", "확인하고", "열어서", "저장하고", "보내줘", "복사해서", "설치", "디버깅",
+        "then", "compare", "summarize", "explain", "analyze", "search and", "find and",
+    ];
+    HINTS.iter().any(|k| low.contains(k))
+}
+
+pub fn is_korean_explain_request(task: &str) -> bool {
+    let low = task.to_ascii_lowercase();
+    const KWS: &[&str] = &[
+        "설명", "뭐야", "무엇", "무슨", "알려줘", "요약", "해설", "어떤 기능", "뭐하는",
+        "explain", "what is", "what does", "summarize", "describe",
+    ];
+    KWS.iter().any(|k| low.contains(k))
+}
+
+pub fn is_lazy_explain_reply(reply: &str) -> bool {
+    let s = reply.trim();
+    if s.chars().count() < 24 {
+        return true;
+    }
+    const LAZY: &[&str] = &[
+        "설명했습니다", "설명해 드렸습니다", "확인했습니다", "완료했습니다", "요약했습니다",
+    ];
+    LAZY.iter().any(|p| s.contains(p)) && s.chars().count() < 40
+}
+
+pub const CM_STEP_JSON_SCHEMA: &str = r#"{"type":"object","properties":{"thought":{"type":"string"},"action":{"type":"string","enum":["click_element","inspect_ui","focus_window","search_files","open_path","open_url","open_app","clipboard_read","clipboard_write","see_screen","click","double_click","right_click","move","drag","type","key","key_sequence","key_down","key_up","key_hold","mouse_down","mouse_up","mouse_hold","mouse_move_relative","release_all","scroll","wait","annotate","callout","done"]},"plan":{"type":"array","items":{"type":"string"}},"completed":{"type":"array","items":{"type":"string"}},"next_step":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"dx":{"type":"integer"},"dy":{"type":"integer"},"duration_ms":{"type":"integer"},"button":{"type":"string"},"element_id":{"type":"integer"},"double":{"type":"boolean"},"text":{"type":"string"},"key":{"type":"string"},"keys":{"type":"array","items":{"type":"string"}},"title":{"type":"string"},"url":{"type":"string"},"app":{"type":"string"},"query":{"type":"string"},"folder":{"type":"string"},"path":{"type":"string"},"delta":{"type":"integer"},"label":{"type":"string"},"message":{"type":"string"},"actions":{"type":"array","items":{"type":"object","properties":{"action":{"type":"string"},"act":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"dx":{"type":"integer"},"dy":{"type":"integer"},"duration_ms":{"type":"integer"},"ms":{"type":"integer"},"button":{"type":"string"},"key":{"type":"string"},"text":{"type":"string"},"element_id":{"type":"integer"},"label":{"type":"string"}},"required":["action"]}}},"required":["action"]}"#;
 
 // --- Live H.264 Annex-B -> JPEG Transcoder (ffmpeg pipe) ---
 
@@ -401,26 +491,42 @@ impl AiController {
         } else {
             self.cfg.llm_reasoning_effort.as_str()
         };
+        let fast_budget = if self.cfg.llm_reasoning_effort == "none" {
+            None
+        } else {
+            self.cfg.llm_reasoning_budget.or(Some(160))
+        };
         let fast_ep = (
             self.cfg.llm_url.as_str(),
             self.cfg.llm_model.as_str(),
             self.cfg.llm_reasoning_effort.as_str(),
-            self.cfg.llm_reasoning_budget.or(Some(256)),
+            fast_budget,
+            if self.cfg.llm_reasoning_effort == "none" {
+                max_tokens.min(240)
+            } else {
+                max_tokens
+            },
         );
         let smart_ep = match (
             self.cfg.llm_smart_url.as_deref(),
             self.cfg.llm_smart_model.as_deref(),
         ) {
-            (Some(u), Some(m)) if !u.is_empty() && !m.is_empty() => Some((u, m, "low", Some(256u32))),
+            (Some(u), Some(m)) if !u.is_empty() && !m.is_empty() => {
+                Some((u, m, "low", Some(160u32), max_tokens))
+            }
             _ => None,
         };
         let accurate_ep = match (
             self.cfg.llm_fallback_url.as_deref(),
             self.cfg.llm_fallback_model.as_deref(),
         ) {
-            (Some(u), Some(m)) if !u.is_empty() && !m.is_empty() => {
-                Some((u, m, eff, self.cfg.llm_reasoning_budget.map(|b| b.max(384)).or(Some(384))))
-            }
+            (Some(u), Some(m)) if !u.is_empty() && !m.is_empty() => Some((
+                u,
+                m,
+                eff,
+                self.cfg.llm_reasoning_budget.map(|b| b.max(320)).or(Some(320)),
+                max_tokens,
+            )),
             _ => None,
         };
 
@@ -428,10 +534,10 @@ impl AiController {
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_else(|| "fast".into());
 
-        let mut chain: Vec<(&str, &str, &str, Option<u32>)> = Vec::with_capacity(3);
+        let mut chain: Vec<(&str, &str, &str, Option<u32>, u32)> = Vec::with_capacity(3);
         fn push_unique<'a>(
-            list: &mut Vec<(&'a str, &'a str, &'a str, Option<u32>)>,
-            ep: (&'a str, &'a str, &'a str, Option<u32>),
+            list: &mut Vec<(&'a str, &'a str, &'a str, Option<u32>, u32)>,
+            ep: (&'a str, &'a str, &'a str, Option<u32>, u32),
         ) {
             if !ep.0.is_empty() && !ep.1.is_empty() && !list.iter().any(|x| x.0 == ep.0) {
                 list.push(ep);
@@ -473,14 +579,14 @@ impl AiController {
         let mut last_err = String::new();
         let mut success: Option<(String, String)> = None;
 
-        for (idx, (url, model, effort, budget)) in chain.iter().enumerate() {
+        for (idx, (url, model, effort, budget, ep_max_tokens)) in chain.iter().enumerate() {
             let body = build_chat_body(
                 model,
                 sys,
                 history,
                 user_prompt,
                 img_clean,
-                max_tokens,
+                *ep_max_tokens,
                 effort,
                 *budget,
             );
@@ -621,6 +727,65 @@ impl AiController {
             json_escape(task)
         ));
 
+        // Skyfall-inspired Zero-LLM Instant Command Layer (0 ms, no screenshot needed!)
+        let inst_ctx = InstantContext {
+            target_os: "Windows",
+            is_local_win: false,
+            open_windows: &[],
+            uia_elements: &[],
+            last_scroll_delta: None,
+        };
+        match try_resolve(task, &inst_ctx) {
+            InstantResolution::StopRequested => {
+                if let Some(ref v) = viewer {
+                    v.release_all();
+                }
+                return Ok("음성 정지 명령을 처리했습니다.".into());
+            }
+            InstantResolution::Blocked(reason) => return Err(reason),
+            InstantResolution::Actions(acts) => {
+                for (i, act) in acts.iter().enumerate() {
+                    if self.stop_flag.load(Ordering::Acquire) {
+                        return Ok("사용자가 즉시 정지했습니다.".into());
+                    }
+                    let step_num = i + 1;
+                    let step_msg = format!(
+                        "{{\"type\":\"ai_step\",\"engine\":\"instant-rule\",\"step\":{step_num},\"dry_run\":{dry_run},\"llm_ms\":0,\"action\":\"{}\",\"x\":{:.4},\"y\":{:.4},\"thought\":\"{}\",\"text\":\"{}\",\"key\":\"{}\",\"message\":\"{}\"}}",
+                        json_escape(&act.action),
+                        act.x,
+                        act.y,
+                        json_escape(&act.thought),
+                        json_escape(&act.text),
+                        json_escape(&act.key),
+                        json_escape(&act.message),
+                    );
+                    (self.broadcast)(&step_msg);
+                    last_summary = if !act.thought.is_empty() {
+                        act.thought.clone()
+                    } else {
+                        act.action.clone()
+                    };
+                    if dry_run {
+                        break;
+                    }
+                    let Some(ref v) = viewer else {
+                        return Err("원격 호스트가 연결되어 있지 않아 실행할 수 없습니다.".into());
+                    };
+                    check_action_safety(act)?;
+                    execute_action_via_viewer(v, act);
+                    if i + 1 < acts.len() {
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                }
+                (self.broadcast)(&format!(
+                    "{{\"type\":\"ai_status\",\"state\":\"done\",\"engine\":\"instant-rule\",\"dry_run\":{dry_run},\"message\":\"{}\"}}",
+                    json_escape(&last_summary)
+                ));
+                return Ok(last_summary);
+            }
+            InstantResolution::NeedsModel => {}
+        }
+
         for step in 1..=max_steps {
             if self.stop_flag.load(Ordering::Acquire) {
                 return Ok("사용자가 즉시 정지했습니다.".into());
@@ -675,12 +840,18 @@ impl AiController {
             let Some(ref v) = viewer else {
                 return Err("원격 호스트가 연결되어 있지 않아 실행할 수 없습니다.".into());
             };
+            check_action_safety(&act)?;
             execute_action_via_viewer(v, &act);
             history_note = format!(
                 "executed {} at ({:.2}, {:.2}): {}",
                 act.action, act.x, act.y, act.thought
             );
-            thread::sleep(Duration::from_millis(450));
+            let settle_ms = if matches!(act.action.as_str(), "key" | "hotkey" | "press" | "scroll" | "type") {
+                200
+            } else {
+                380
+            };
+            thread::sleep(Duration::from_millis(settle_ms));
         }
 
         (self.broadcast)(&format!(
@@ -878,8 +1049,51 @@ pub fn execute_action_via_viewer(viewer: &ViewerCoreState, act: &ParsedAiAction)
                 thread::sleep(Duration::from_millis(55));
             }
         }
+        "key_hold" => {
+            if let Some(evs) = key_name_to_events(&act.key) {
+                let hold_ms = act.duration_ms.clamp(20, 5000) as u64;
+                let downs: Vec<_> = evs.iter().copied().filter(|e| e.is_down()).collect();
+                let ups: Vec<_> = evs.iter().copied().filter(|e| !e.is_down()).collect();
+                for ev in downs {
+                    viewer.send_key(ev);
+                }
+                thread::sleep(Duration::from_millis(hold_ms));
+                for ev in ups {
+                    viewer.send_key(ev);
+                }
+            }
+        }
+        "mouse_hold" => {
+            let btn_mask = if act.button.eq_ignore_ascii_case("right") { 2 } else { 1 };
+            let hold_ms = act.duration_ms.clamp(20, 5000) as u64;
+            viewer.send_mouse(x, y, btn_mask, 0, 0);
+            thread::sleep(Duration::from_millis(hold_ms));
+            viewer.send_mouse(x, y, 0, 0, 0);
+        }
+        "drag" => {
+            let x2 = norm_f64_to_u16(act.x2);
+            let y2 = norm_f64_to_u16(act.y2);
+            let dur_ms = if act.duration_ms == 0 { 350 } else { act.duration_ms.clamp(40, 5000) };
+            let steps = (dur_ms / 15).clamp(4, 60);
+            let step_sleep = (dur_ms / steps).max(8) as u64;
+            viewer.send_mouse(x, y, 0, 0, 0);
+            thread::sleep(Duration::from_millis(16));
+            viewer.send_mouse(x, y, 1, 0, 0);
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let cx = norm_f64_to_u16(act.x + (act.x2 - act.x) * t);
+                let cy = norm_f64_to_u16(act.y + (act.y2 - act.y) * t);
+                viewer.send_mouse(cx, cy, 1, 0, 0);
+                thread::sleep(Duration::from_millis(step_sleep));
+            }
+            viewer.send_mouse(x2, y2, 0, 0, 0);
+        }
+        "release_all" => {
+            viewer.release_all();
+        }
         "wait" => {
-            thread::sleep(Duration::from_millis(600));
+            let ms = if act.duration_ms == 0 { 500 } else { act.duration_ms.clamp(40, 1200) };
+            thread::sleep(Duration::from_millis(ms as u64));
         }
         _ => {}
     }
@@ -908,12 +1122,46 @@ pub fn normalize_ai_coords(raw_x: f64, raw_y: f64) -> (f64, f64) {
     ((raw_x / w).clamp(0.0, 1.0), (raw_y / h).clamp(0.0, 1.0))
 }
 
-pub fn parse_ai_action(raw: &str) -> Option<ParsedAiAction> {
-    let candidate = extract_json_object_slice(raw)?;
-    let v = parse_json(candidate)?;
+fn parse_element_id_val(v: &JsonVal) -> Option<u32> {
+    for k in ["element_id", "id", "target"] {
+        if let Some(n) = v.get_f64(k) {
+            let r = n.round();
+            if (1.0..=10_000.0).contains(&r) {
+                return Some(r as u32);
+            }
+        }
+        if let Some(s) = v.get_str(k) {
+            let digits = s.trim().trim_start_matches('#').trim();
+            if let Ok(n) = digits.parse::<u32>() {
+                if (1..=10_000).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_string_list(v: &JsonVal, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = v.get(key).and_then(JsonVal::as_arr) {
+        for item in arr {
+            if let JsonVal::Str(s) = item {
+                let t = s.trim();
+                if !t.is_empty() {
+                    out.push(t.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_single_action_obj(v: &JsonVal, outer_msg: Option<&str>) -> ParsedAiAction {
     let action = v
         .get_str("action")
         .or_else(|| v.get_str("tool"))
+        .or_else(|| v.get_str("act"))
         .unwrap_or("done")
         .trim()
         .to_ascii_lowercase();
@@ -921,23 +1169,28 @@ pub fn parse_ai_action(raw: &str) -> Option<ParsedAiAction> {
         v.get_f64("x").unwrap_or(0.5),
         v.get_f64("y").unwrap_or(0.5),
     );
-    let element_id = v
-        .get_f64("element_id")
-        .or_else(|| v.get_f64("id"))
-        .and_then(|n| {
-            let r = n.round();
-            if r >= 1.0 && r <= 10_000.0 {
-                Some(r as u32)
-            } else {
-                None
-            }
-        });
+    let (x2, y2) = normalize_ai_coords(
+        v.get_f64("x2").unwrap_or(x),
+        v.get_f64("y2").unwrap_or(y),
+    );
+    let dx = v.get_f64("dx").unwrap_or(0.0).round().clamp(-5000.0, 5000.0) as i32;
+    let dy = v.get_f64("dy").unwrap_or(0.0).round().clamp(-5000.0, 5000.0) as i32;
+    let duration_ms = v
+        .get_f64("duration_ms")
+        .or_else(|| v.get_f64("ms"))
+        .unwrap_or(0.0)
+        .round()
+        .clamp(0.0, 5000.0) as u32;
+    let button = v.get_str("button").unwrap_or("").trim().to_ascii_lowercase();
+    let label = v.get_str("label").unwrap_or("").trim().to_owned();
+    let element_id = parse_element_id_val(v);
     let double = v.get_bool("double").unwrap_or(false);
     let delta = v.get_f64("delta").unwrap_or(0.0).round().clamp(-1200.0, 1200.0) as i16;
     let thought = v
         .get_str("thought")
         .filter(|s| !s.trim().is_empty())
         .or_else(|| v.get_str("reason"))
+        .or(outer_msg)
         .unwrap_or("")
         .trim()
         .to_owned();
@@ -945,6 +1198,7 @@ pub fn parse_ai_action(raw: &str) -> Option<ParsedAiAction> {
         .get_str("message")
         .filter(|s| !s.trim().is_empty())
         .or_else(|| v.get_str("reply"))
+        .or(outer_msg)
         .unwrap_or("")
         .trim()
         .to_owned();
@@ -972,11 +1226,18 @@ pub fn parse_ai_action(raw: &str) -> Option<ParsedAiAction> {
             }
         }
     }
-    Some(ParsedAiAction {
+    ParsedAiAction {
         thought,
         action,
         x,
         y,
+        x2,
+        y2,
+        dx,
+        dy,
+        duration_ms,
+        button,
+        label,
         element_id,
         double,
         text,
@@ -990,7 +1251,69 @@ pub fn parse_ai_action(raw: &str) -> Option<ParsedAiAction> {
         path: v.get_str("path").unwrap_or("").trim().to_owned(),
         delta,
         message,
-    })
+        plan: parse_string_list(v, "plan"),
+        completed: parse_string_list(v, "completed"),
+        next_step: v.get_str("next_step").unwrap_or("").trim().to_owned(),
+        batch: Vec::new(),
+    }
+}
+
+pub fn parse_ai_action(raw: &str) -> Option<ParsedAiAction> {
+    let candidate = extract_json_object_slice(raw)?;
+    let root = parse_json(candidate)?;
+    let outer_msg = root.get_str("message").or_else(|| root.get_str("reply"));
+    let root_plan = parse_string_list(&root, "plan");
+    let root_completed = parse_string_list(&root, "completed");
+    let root_next = root.get_str("next_step").unwrap_or("").trim().to_owned();
+
+    let mut parsed_batch: Vec<ParsedAiAction> = Vec::new();
+    if let Some(arr) = root.get("actions").and_then(JsonVal::as_arr) {
+        for item in arr.iter().take(12) {
+            if item.get_str("action").is_some()
+                || item.get_str("tool").is_some()
+                || item.get_str("act").is_some()
+            {
+                parsed_batch.push(parse_single_action_obj(item, None));
+            }
+        }
+    }
+
+    let mut act = if root.get_str("action").is_none()
+        && root.get_str("tool").is_none()
+        && root.get_str("act").is_none()
+        && !parsed_batch.is_empty()
+    {
+        let mut first = parsed_batch[0].clone();
+        if first.message.is_empty() {
+            if let Some(om) = outer_msg {
+                first.message = om.trim().to_owned();
+            }
+        }
+        if first.thought.is_empty() {
+            if let Some(th) = root.get_str("thought").or_else(|| root.get_str("reason")) {
+                first.thought = th.trim().to_owned();
+            }
+        }
+        first
+    } else {
+        parse_single_action_obj(&root, outer_msg)
+    };
+
+    if act.plan.is_empty() {
+        act.plan = root_plan;
+    }
+    if act.completed.is_empty() {
+        act.completed = root_completed;
+    }
+    if act.next_step.is_empty() {
+        act.next_step = root_next;
+    }
+    if parsed_batch.len() > 1
+        || (root.get_str("action").is_none() && !parsed_batch.is_empty())
+    {
+        act.batch = parsed_batch;
+    }
+    Some(act)
 }
 
 fn extract_json_object_slice(raw: &str) -> Option<&str> {
@@ -1111,6 +1434,31 @@ pub fn build_chat_body(
     reasoning_effort: &str,
     reasoning_budget: Option<u32>,
 ) -> String {
+    build_chat_body_ex(
+        model,
+        sys,
+        history,
+        user_prompt,
+        image_b64,
+        max_tokens,
+        reasoning_effort,
+        reasoning_budget,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_chat_body_ex(
+    model: &str,
+    sys: &str,
+    history: &[ChatTurn],
+    user_prompt: &str,
+    image_b64: Option<&str>,
+    max_tokens: u32,
+    reasoning_effort: &str,
+    reasoning_budget: Option<u32>,
+    json_schema: Option<&str>,
+) -> String {
     let effort = if reasoning_effort.trim().is_empty() {
         "low"
     } else {
@@ -1118,6 +1466,17 @@ pub fn build_chat_body(
     };
     let budget_kv = match reasoning_budget {
         Some(b) if b > 0 && effort != "none" => format!(",\"reasoning_budget_tokens\":{b}"),
+        _ => String::new(),
+    };
+    let template_kv = if effort == "none" {
+        ",\"chat_template_kwargs\":{\"enable_thinking\":false}"
+    } else {
+        ""
+    };
+    let format_kv = match json_schema {
+        Some(schema) if !schema.trim().is_empty() => format!(
+            ",\"response_format\":{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"cm_step\",\"schema\":{schema}}}}}"
+        ),
         _ => String::new(),
     };
 
@@ -1156,7 +1515,7 @@ pub fn build_chat_body(
     }
 
     format!(
-        "{{\"model\":\"{}\",\"max_tokens\":{max_tokens},\"temperature\":0.1,\"reasoning_effort\":\"{}\"{budget_kv},\"messages\":[{msgs}]}}",
+        "{{\"model\":\"{}\",\"max_tokens\":{max_tokens},\"temperature\":0.1,\"reasoning_effort\":\"{}\"{budget_kv}{template_kv}{format_kv},\"messages\":[{msgs}]}}",
         json_escape(model),
         json_escape(effort),
     )
@@ -1215,6 +1574,43 @@ mod tests {
     }
 
     #[test]
+    fn structured_schema_enable_thinking_and_duplex_classifier() {
+        let body = build_chat_body_ex(
+            "Qwen4-35B-A3B-Strata-MTP",
+            "sys",
+            &[],
+            "계산기 열어줘",
+            None,
+            420,
+            "none",
+            None,
+            Some(CM_STEP_JSON_SCHEMA),
+        );
+        assert!(body.contains("\"enable_thinking\":false"));
+        assert!(body.contains("\"response_format\":{\"type\":\"json_schema\""));
+
+        assert_eq!(classify_duplex_intent("멈춰!"), DuplexIntent::Stop);
+        assert_eq!(classify_duplex_intent("stop"), DuplexIntent::Stop);
+        assert_eq!(classify_duplex_intent("그리고 메모장 열어줘"), DuplexIntent::QueueNext);
+        assert_eq!(classify_duplex_intent("끝나면 브라우저 닫아"), DuplexIntent::QueueNext);
+        assert_eq!(classify_duplex_intent("아니 왼쪽 버튼 눌러"), DuplexIntent::LiveSteer);
+
+        assert!(is_korean_explain_request("이 버튼 뭐야?"));
+        assert!(is_lazy_explain_reply("설명했습니다."));
+        assert!(!is_lazy_explain_reply("이 버튼은 현재 선택된 문서를 PDF 형식으로 즉시 내보내는 기능입니다."));
+
+        let batch_json = r#"{"plan":["드래그","확인"],"completed":["창 열기"],"next_step":"저장","actions":[{"act":"key_down","key":"w"},{"act":"mouse_move_relative","dx":200,"dy":-40,"duration_ms":150},{"act":"key_up","key":"w"}]}"#;
+        let parsed = parse_ai_action(batch_json).unwrap();
+        assert_eq!(parsed.plan, vec!["드래그", "확인"]);
+        assert_eq!(parsed.completed, vec!["창 열기"]);
+        assert_eq!(parsed.next_step, "저장");
+        assert_eq!(parsed.batch.len(), 3);
+        assert_eq!(parsed.batch[1].dx, 200);
+        assert_eq!(parsed.batch[1].dy, -40);
+        assert_eq!(parsed.batch[1].duration_ms, 150);
+    }
+
+    #[test]
     fn parse_fenced_json_action_and_clamps_coords() {
         let raw = "```json\n{\"thought\":\"검색창 클릭\",\"action\":\"click\",\"x\":0.95,\"y\":-0.2,\"text\":\"\",\"key\":\"\",\"delta\":0,\"message\":\"클릭합니다\"}\n```";
         let act = parse_ai_action(raw).unwrap();
@@ -1255,6 +1651,18 @@ mod tests {
         let act5 = parse_ai_action(clip_act).unwrap();
         assert_eq!(act5.action, "clipboard_write");
         assert_eq!(act5.text, "복사 텍스트");
+
+        // Qwen4 effort=none format variants: string `#2` target & `actions` array wrapper
+        let qwen_hash = "{\"action\":\"click_element\",\"target\":\"#2\"}";
+        let act6 = parse_ai_action(qwen_hash).unwrap();
+        assert_eq!(act6.action, "click_element");
+        assert_eq!(act6.element_id, Some(2));
+
+        let qwen_arr = "{\"actions\":[{\"action\":\"click_element\",\"element_id\":\"#3\"}],\"message\":\"새로고침 클릭\"}";
+        let act7 = parse_ai_action(qwen_arr).unwrap();
+        assert_eq!(act7.action, "click_element");
+        assert_eq!(act7.element_id, Some(3));
+        assert_eq!(act7.message, "새로고침 클릭");
     }
 
     #[test]

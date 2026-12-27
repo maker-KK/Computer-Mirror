@@ -1735,6 +1735,24 @@ fn control_loop(
                     }
                 }
             }
+            CtrlOp::Disconnect => {
+                if let Some(nonce) = current_nonce {
+                    if body.len() >= 16 && body[0..16] == nonce {
+                        let replaced = body.get(16).copied() == Some(1);
+                        let msg = if replaced {
+                            "다른 기기에서 연결되어 세션이 전환되었습니다 (재연결하려면 호스트를 다시 선택하세요)".to_owned()
+                        } else {
+                            "호스트에서 연결이 종료되었습니다".to_owned()
+                        };
+                        shared.telemetry.connected.store(false, Ordering::Relaxed);
+                        shared.telemetry.reconnecting.store(false, Ordering::Relaxed);
+                        *shared.session.lock().unwrap() = None;
+                        *shared.telemetry.status_line.lock().unwrap() = msg;
+                        conn_running.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+            }
             _ => {}
         }
     }

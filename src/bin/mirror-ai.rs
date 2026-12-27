@@ -19,15 +19,23 @@ use computer_mirror::desktop_ai::{
     config_dir, desktop_system_prompt, transcribe_pcm16_via_zgx_asr, zgx_asr_configured,
     DesktopVisionClient, DesktopVisionConfig, ViewerBridgeClient, DESKTOP_AI_DEFAULT_PORT,
 };
+use computer_mirror::instant_cmd::{
+    check_action_safety, try_resolve, InstantContext, InstantResolution,
+};
 use computer_mirror::mobile_ai::{
-    execute_action_via_viewer, parse_ai_action, ChatTurn, JpegTranscoder, ParsedAiAction,
+    classify_duplex_intent, execute_action_via_viewer, is_korean_explain_request,
+    is_korean_planning_task, is_lazy_explain_reply, parse_ai_action, ChatTurn, DuplexIntent,
+    JpegTranscoder, ParsedAiAction,
 };
 use computer_mirror::mobile_ws::{
     is_cross_site_request, json_escape, parse_json, read_http_request, read_ws_frame, write_http_response,
     write_json_response, write_ws_pong, write_ws_text, ws_accept_key, HttpRequest, WsFrame,
 };
+use computer_mirror::overlay_win::{AnnotatedCapture, OverlayManager};
 use computer_mirror::protocol::{fnv1a_64, VideoCodec};
 use computer_mirror::viewer_core::{CoreViewerOptions, ViewerCoreSession, ViewerCoreState};
+use computer_mirror::voiceprint::AdaptiveVoiceprintLock;
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -55,15 +63,27 @@ struct RemoteSession {
     pump_stop: Arc<AtomicBool>,
 }
 
+struct QueuedTask {
+    prompt: String,
+    profile: String,
+    dry_run: bool,
+}
+
 struct DesktopAppState {
     #[cfg_attr(not(windows), allow(dead_code))] // only used to open the Edge app window
     port: u16,
     session_token: String,
     app_cfg: AppConfig,
     vision: Arc<DesktopVisionClient>,
+    voiceprint: Arc<AdaptiveVoiceprintLock>,
+    overlay: OverlayManager,
     mode: Mutex<String>,         // "local" | "viewer" | "remote:<id>"
     profile: Mutex<String>,      // "smart" | "fast" | "accurate"
     conversation: Mutex<Vec<ChatTurn>>,
+    live_steering: Mutex<Vec<String>>,
+    turn_queue: Mutex<VecDeque<QueuedTask>>,
+    pending_annotated: Mutex<Option<AnnotatedCapture>>,
+    last_scroll_delta: Mutex<Option<i16>>,
     running: AtomicBool,
     stop_flag: AtomicBool,
     remote: Mutex<Option<RemoteSession>>,
@@ -297,6 +317,9 @@ impl DesktopAppState {
 
     fn stop_immediately(&self) {
         self.stop_flag.store(true, Ordering::Release);
+        self.turn_queue.lock().unwrap().clear();
+        self.live_steering.lock().unwrap().clear();
+        self.overlay.clear();
         #[cfg(windows)]
         {
             computer_mirror::desktop_ai::local_win::stop_local_tts();
@@ -346,9 +369,11 @@ impl DesktopAppState {
 
         let zgx_asr = zgx_asr_configured();
         let chat_turns = self.conversation.lock().unwrap().len();
+        let vp_json = self.voiceprint.status_json();
+        let has_annotated = self.pending_annotated.lock().unwrap().is_some();
 
         format!(
-            "{{\"ok\":true,\"mode\":\"{}\",\"profile\":\"{}\",\"running\":{running},\"local_llm\":{local_llm},\"has_pin\":{has_pin},\"zgx_asr\":{zgx_asr},\"chat_turns\":{chat_turns},\"gateway_url\":\"{}\",\"asr_endpoint\":\"{}\",\"viewer_bridge\":{bridge_json},\"targets\":{targets}}}",
+            "{{\"ok\":true,\"mode\":\"{}\",\"profile\":\"{}\",\"running\":{running},\"local_llm\":{local_llm},\"has_pin\":{has_pin},\"zgx_asr\":{zgx_asr},\"chat_turns\":{chat_turns},\"has_annotated\":{has_annotated},\"voiceprint\":{vp_json},\"gateway_url\":\"{}\",\"asr_endpoint\":\"{}\",\"viewer_bridge\":{bridge_json},\"targets\":{targets}}}",
             json_escape(&mode),
             json_escape(&profile),
             json_escape(&cfg.gateway_url),
@@ -624,14 +649,28 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
         }
         ("POST", "/api/stt") => {
             let lang = req.query_param("lang").unwrap_or_else(|| "ko".into());
+            // 1. Adaptive 3-zone CAM++ voiceprint gate (runs locally in ~20-50ms CPU, bypasses <0.55s stops)
+            let vp = app.voiceprint.evaluate_pcm16(&req.body);
+            if !vp.pass {
+                return write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &format!(
+                        "{{\"ok\":true,\"text\":\"\",\"blocked_by_voiceprint\":true,\"ms\":{},{}}}",
+                        vp.ms,
+                        vp.to_json_fields()
+                    ),
+                );
+            }
             let endpoint = app.vision.cfg.lock().unwrap().asr_endpoint.clone();
             match transcribe_pcm16_via_zgx_asr(&endpoint, &req.body, &lang) {
                 Ok((text, ms)) => write_json_response(
                     &mut stream,
                     "200 OK",
                     &format!(
-                        "{{\"ok\":true,\"text\":\"{}\",\"ms\":{ms},\"engine\":\"qwen3-asr\"}}",
-                        json_escape(&text)
+                        "{{\"ok\":true,\"text\":\"{}\",\"ms\":{ms},\"engine\":\"qwen3-asr\",{}}}",
+                        json_escape(&text),
+                        vp.to_json_fields()
                     ),
                 ),
                 Err(e) => write_json_response(
@@ -640,6 +679,41 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
                     &format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
                 ),
             }
+        }
+        ("GET", "/api/voiceprint/status") => {
+            write_json_response(&mut stream, "200 OK", &app.voiceprint.status_json())
+        }
+        ("POST", "/api/voiceprint/toggle") => {
+            let body = String::from_utf8_lossy(&req.body);
+            if let Some(en) = parse_json(&body).and_then(|v| v.get_bool("enabled")) {
+                app.voiceprint.set_enabled(en);
+            }
+            write_json_response(&mut stream, "200 OK", &app.voiceprint.status_json())
+        }
+        ("POST", "/api/voiceprint/reset") => {
+            app.voiceprint.reset();
+            write_json_response(&mut stream, "200 OK", &app.voiceprint.status_json())
+        }
+        ("POST", "/api/overlay/draw") => {
+            app.overlay.start_draw_mode();
+            write_json_response(&mut stream, "200 OK", "{\"ok\":true,\"started\":true}")
+        }
+        ("POST", "/api/overlay/callout") => {
+            let body = String::from_utf8_lossy(&req.body);
+            if let Some(v) = parse_json(&body) {
+                let x = v.get_f64("x").unwrap_or(0.5);
+                let y = v.get_f64("y").unwrap_or(0.5);
+                let title = v.get_str("title").unwrap_or("안내");
+                let text = v.get_str("text").unwrap_or("");
+                let dur = v.get_f64("duration_ms").unwrap_or(9000.0) as u32;
+                app.overlay.show_callout(x, y, title, text, dur);
+            }
+            write_json_response(&mut stream, "200 OK", "{\"ok\":true}")
+        }
+        ("POST", "/api/overlay/clear") => {
+            *app.pending_annotated.lock().unwrap() = None;
+            app.overlay.clear();
+            write_json_response(&mut stream, "200 OK", "{\"ok\":true}")
         }
         ("POST", "/api/manual/click") => {
             let body = String::from_utf8_lossy(&req.body);
@@ -714,23 +788,92 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
                 .as_ref()
                 .and_then(|v| v.get_bool("dry_run"))
                 .unwrap_or(false);
+            let utt_id = parsed
+                .as_ref()
+                .and_then(|v| v.get_str("utt_id").map(str::to_owned))
+                .unwrap_or_default();
+
+            // Full-Duplex 3-way routing when a task is ALREADY running:
+            // Stop -> barge-in halt | QueueNext -> chained turn_queue | LiveSteer -> step+1 steering!
+            if app.running.load(Ordering::Acquire) {
+                match classify_duplex_intent(&prompt) {
+                    DuplexIntent::Stop => {
+                        app.stop_immediately();
+                        app.broadcast(&format!(
+                            "{{\"type\":\"ai_interrupted\",\"text\":\"{}\"}}",
+                            json_escape(&prompt)
+                        ));
+                        return write_json_response(
+                            &mut stream,
+                            "200 OK",
+                            "{\"ok\":true,\"routed\":\"stop\"}",
+                        );
+                    }
+                    DuplexIntent::QueueNext => {
+                        app.voiceprint.confirm_owner(&utt_id);
+                        let qlen = {
+                            let mut q = app.turn_queue.lock().unwrap();
+                            q.push_back(QueuedTask {
+                                prompt: prompt.clone(),
+                                profile,
+                                dry_run,
+                            });
+                            q.len()
+                        };
+                        app.broadcast(&format!(
+                            "{{\"type\":\"ai_queued\",\"text\":\"{}\",\"queue_len\":{qlen}}}",
+                            json_escape(&prompt)
+                        ));
+                        return write_json_response(
+                            &mut stream,
+                            "200 OK",
+                            &format!("{{\"ok\":true,\"routed\":\"queued\",\"queue_len\":{qlen}}}"),
+                        );
+                    }
+                    DuplexIntent::LiveSteer => {
+                        app.voiceprint.confirm_owner(&utt_id);
+                        {
+                            let mut s = app.live_steering.lock().unwrap();
+                            s.push(prompt.clone());
+                            while s.len() > 4 {
+                                s.remove(0);
+                            }
+                        }
+                        app.broadcast(&format!(
+                            "{{\"type\":\"ai_steering\",\"text\":\"{}\"}}",
+                            json_escape(&prompt)
+                        ));
+                        return write_json_response(
+                            &mut stream,
+                            "200 OK",
+                            "{\"ok\":true,\"routed\":\"steering\"}",
+                        );
+                    }
+                }
+            }
 
             if app
                 .running
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
+                app.turn_queue.lock().unwrap().push_back(QueuedTask {
+                    prompt,
+                    profile,
+                    dry_run,
+                });
                 return write_json_response(
                     &mut stream,
-                    "409 Conflict",
-                    "{\"ok\":false,\"error\":\"이미 AI 작업이 실행 중입니다. 먼저 STOP을 눌러 주세요.\"}",
+                    "200 OK",
+                    "{\"ok\":true,\"routed\":\"queued\"}",
                 );
             }
+            app.voiceprint.confirm_owner(&utt_id);
             app.stop_flag.store(false, Ordering::Release);
 
             let app_bg = app.clone();
             thread::spawn(move || {
-                run_ai_loop(app_bg, prompt, profile, dry_run);
+                run_ai_loop_chain(app_bg, prompt, profile, dry_run);
             });
             write_json_response(&mut stream, "200 OK", "{\"ok\":true,\"started\":true}")
         }
@@ -755,6 +898,47 @@ fn task_prefers_initial_vision(task: &str, uia_elem_count: usize) -> bool {
     VISUAL_HINTS.iter().any(|k| t.contains(k))
 }
 
+fn wait_for_fresh_remote_frame(app: &DesktopAppState, prev_seq: u64, timeout_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if app.stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some((seq, _)) = app.transcoder.latest_jpeg() {
+            if seq > prev_seq {
+                return;
+            }
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn run_ai_loop_chain(app: Arc<DesktopAppState>, first_task: String, first_profile: String, first_dry: bool) {
+    let mut cur = Some(QueuedTask {
+        prompt: first_task,
+        profile: first_profile,
+        dry_run: first_dry,
+    });
+    while let Some(t) = cur {
+        if app.stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        run_ai_loop(app.clone(), t.prompt, t.profile, t.dry_run);
+        if app.stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        cur = app.turn_queue.lock().unwrap().pop_front();
+        if cur.is_some() {
+            app.running.store(true, Ordering::Release);
+            app.broadcast("{\"type\":\"state_changed\"}");
+        }
+    }
+    app.running.store(false, Ordering::Release);
+}
+
 fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run: bool) {
     let max_steps = if dry_run { 1 } else { MAX_LIVE_STEPS };
     let mut step_history = String::new();
@@ -762,7 +946,13 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
     let mut final_msg = String::new();
     let mut prev_img_hash: Option<u64> = None;
     let mut prev_action_sig = String::new();
+    let mut consecutive_stuck: usize = 0;
     let mut force_vision = false;
+    let mut ledger_plan: Vec<String> = Vec::new();
+    let mut ledger_completed: Vec<String> = Vec::new();
+    let mut ledger_next_step = String::new();
+    let mut last_frame_seq: u64 = app.transcoder.latest_jpeg().map(|(s, _)| s).unwrap_or(0);
+    let mut last_screenshot: Option<Vec<u8>> = None;
 
     let conv_snapshot: Vec<ChatTurn> = app.conversation.lock().unwrap().clone();
 
@@ -772,8 +962,34 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             return;
         }
 
+        // Full-Duplex live steering injection: drain any mid-flight user corrections before step+1!
+        let steer_notes: Vec<String> = app.live_steering.lock().unwrap().drain(..).collect();
+        if !steer_notes.is_empty() {
+            for sn in &steer_notes {
+                step_history.push_str(&format!(
+                    "- [실시간 사용자 방향 수정 — 최우선 반영]: {sn}\n"
+                ));
+            }
+            force_vision = true;
+        }
+
         let mode = app.mode.lock().unwrap().clone();
         let is_local_win = cfg!(windows) && mode == "local";
+
+        // Consume pending Alt+D red-pen annotated screenshot on Step 1 if present!
+        let annotated_step1 = if step == 1 {
+            app.pending_annotated.lock().unwrap().take()
+        } else {
+            None
+        };
+        if annotated_step1.is_some() {
+            force_vision = true;
+        }
+
+        // Fresh-frame sync on Step >= 2 for remote streaming targets so we never act on a stale frame.
+        if step >= 2 && mode.starts_with("remote:") {
+            wait_for_fresh_remote_frame(&app, last_frame_seq, 900);
+        }
 
         let open_windows: Vec<String> = if is_local_win {
             #[cfg(windows)]
@@ -788,42 +1004,172 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             Vec::new()
         };
 
-        let (uia_summary, uia_count): (Option<String>, usize) = if is_local_win {
-            #[cfg(windows)]
-            {
-                match computer_mirror::desktop_ai::local_win::inspect_active_window_uia(None) {
-                    Ok(snap) => {
-                        let cnt = snap.elements.len();
-                        (Some(snap.format_for_prompt()), cnt)
+        let (uia_summary, uia_count, uia_pairs): (Option<String>, usize, Vec<(u32, String)>) =
+            if is_local_win {
+                #[cfg(windows)]
+                {
+                    match computer_mirror::desktop_ai::local_win::inspect_active_window_uia(None) {
+                        Ok(snap) => {
+                            let cnt = snap.elements.len();
+                            let pairs: Vec<(u32, String)> = snap
+                                .elements
+                                .iter()
+                                .map(|e| (e.id, e.name.clone()))
+                                .collect();
+                            (Some(snap.format_for_prompt()), cnt, pairs)
+                        }
+                        Err(_) => (None, 0, Vec::new()),
                     }
-                    Err(_) => (None, 0),
                 }
+                #[cfg(not(windows))]
+                {
+                    (None, 0, Vec::new())
+                }
+            } else {
+                (None, 0, Vec::new())
+            };
+
+        // Skyfall-inspired Zero-LLM Instant Layer on Step 1 (0 ms, skips screenshot + LLM!)
+        if step == 1 {
+            let target_os_hint: String = if is_local_win {
+                "Windows".into()
+            } else if mode == "viewer" {
+                ViewerBridgeClient::discover()
+                    .map(|b| b.host_os)
+                    .unwrap_or_else(|| "Windows".into())
+            } else if let Some(hid) = mode.strip_prefix("remote:") {
+                app.app_cfg
+                    .targets
+                    .iter()
+                    .find(|t| t.id == hid)
+                    .map(|t| t.os.clone())
+                    .unwrap_or_else(|| "Windows".into())
+            } else {
+                std::env::consts::OS.into()
+            };
+            let last_scroll = *app.last_scroll_delta.lock().unwrap();
+            let inst_ctx = InstantContext {
+                target_os: &target_os_hint,
+                is_local_win,
+                open_windows: &open_windows,
+                uia_elements: &uia_pairs,
+                last_scroll_delta: last_scroll,
+            };
+            match try_resolve(&task, &inst_ctx) {
+                InstantResolution::StopRequested => {
+                    app.stop_immediately();
+                    app.running.store(false, Ordering::Release);
+                    return;
+                }
+                InstantResolution::Blocked(reason) => {
+                    app.broadcast(&format!(
+                        "{{\"type\":\"ai_error\",\"error\":\"{}\"}}",
+                        json_escape(&reason)
+                    ));
+                    app.running.store(false, Ordering::Release);
+                    return;
+                }
+                InstantResolution::Actions(acts) => {
+                    let mut last_inst_msg = String::new();
+                    for (idx, act) in acts.iter().enumerate() {
+                        if app.stop_flag.load(Ordering::Acquire) {
+                            app.running.store(false, Ordering::Release);
+                            return;
+                        }
+                        if act.action == "scroll" && act.delta != 0 {
+                            *app.last_scroll_delta.lock().unwrap() = Some(act.delta);
+                        }
+                        let mut resolved_xy: Option<(f64, f64)> = None;
+                        let summary = if dry_run {
+                            format!("[미리보기 · 즉시규칙] {} {}", act.action, act.thought)
+                        } else {
+                            if let Err(reason) = check_action_safety(act) {
+                                app.broadcast(&format!(
+                                    "{{\"type\":\"ai_error\",\"error\":\"{}\"}}",
+                                    json_escape(&reason)
+                                ));
+                                app.running.store(false, Ordering::Release);
+                                return;
+                            }
+                            match app.execute_action_on_target(act) {
+                                Ok((s, xy)) => {
+                                    resolved_xy = xy;
+                                    s
+                                }
+                                Err(e) => {
+                                    app.broadcast(&format!(
+                                        "{{\"type\":\"ai_error\",\"error\":\"{}\"}}",
+                                        json_escape(&e)
+                                    ));
+                                    app.running.store(false, Ordering::Release);
+                                    return;
+                                }
+                            }
+                        };
+                        let (dx, dy) = resolved_xy.unwrap_or((act.x, act.y));
+                        app.broadcast(&format!(
+                            "{{\"type\":\"ai_step\",\"step\":{},\"action\":\"{}\",\"x\":{:.4},\"y\":{:.4},\"thought\":\"{}\",\"message\":\"{}\",\"summary\":\"{}\",\"model\":\"instant-rule\",\"llm_ms\":0,\"vision\":false}}",
+                            idx + 1,
+                            json_escape(&act.action),
+                            dx,
+                            dy,
+                            json_escape(&act.thought),
+                            json_escape(&summary),
+                            json_escape(&summary),
+                        ));
+                        last_inst_msg = if !act.thought.is_empty() {
+                            act.thought.clone()
+                        } else {
+                            summary
+                        };
+                        if dry_run {
+                            break;
+                        }
+                        if idx + 1 < acts.len() {
+                            thread::sleep(Duration::from_millis(120));
+                        }
+                    }
+                    final_msg = last_inst_msg;
+                    break;
+                }
+                InstantResolution::NeedsModel => {}
             }
-            #[cfg(not(windows))]
-            {
-                (None, 0)
-            }
-        } else {
-            (None, 0)
-        };
+        }
 
         let attach_screenshot = !is_local_win
             || force_vision
             || (step == 1 && task_prefers_initial_vision(&task, uia_count));
 
+        let mut annotated_hint = String::new();
         let (jpg_opt, target_os, hud_hint): (Option<Vec<u8>>, String, Option<String>) =
-            if attach_screenshot {
+            if let Some(ann) = annotated_step1 {
+                let gx = (ann.center_x * 1000.0).round() as i32;
+                let gy = (ann.center_y * 1000.0).round() as i32;
+                annotated_hint = format!(
+                    "\n[빨간 펜 표시 좌표] 사용자가 화면의 ({gx},{gy}) 주변을 빨간 펜으로 직접 동그라미 쳐서 가리켰습니다. 이 영역을 기준으로 분석하고, 설명 요청이면 callout 액션(x:{gx}, y:{gy}) 또는 done.message로 60~160자 한국어 핵심 설명을 남기세요."
+                );
+                prev_img_hash = Some(fnv1a_64(&ann.jpeg));
+                last_screenshot = Some(ann.jpeg.clone());
+                (Some(ann.jpeg), "Windows".into(), Some("빨간 펜으로 표시된 영역의 실제 텍스트·아이콘을 확인하세요.".into()))
+            } else if attach_screenshot {
                 match app.capture_current_snapshot() {
                     Ok((jpg, os, hud)) => {
+                        if mode.starts_with("remote:") {
+                            last_frame_seq = app.transcoder.latest_jpeg().map(|(s, _)| s).unwrap_or(last_frame_seq);
+                        }
                         let cur_hash = fnv1a_64(&jpg);
                         if let Some(ph) = prev_img_hash {
                             if ph == cur_hash {
+                                consecutive_stuck += 1;
                                 step_history.push_str(
                                     "- ⚠️ 직전 행동 후 화면 변화가 없었습니다. click_element·focus_window·다른 접근을 시도하세요.\n",
                                 );
+                            } else {
+                                consecutive_stuck = 0;
                             }
                         }
                         prev_img_hash = Some(cur_hash);
+                        last_screenshot = Some(jpg.clone());
                         (Some(jpg), os, hud)
                     }
                     Err(e) => {
@@ -850,20 +1196,35 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             uia_summary.as_deref(),
             jpg_opt.is_some(),
         );
+        let ledger_line = if !ledger_plan.is_empty() || !ledger_completed.is_empty() || !ledger_next_step.is_empty() {
+            format!(
+                "\nSTATE_LEDGER: plan={:?} completed={:?} next_step=\"{}\"",
+                ledger_plan, ledger_completed, ledger_next_step
+            )
+        } else {
+            String::new()
+        };
+        let stuck_line = if consecutive_stuck >= 2 {
+            "\n[STUCK_WARNING]: 같은 화면/행동이 반복되고 있습니다! 동일한 클릭·명령을 절대 반복하지 말고 focus_window·drag·단축키 등 다른 전략으로 즉시 전환하세요."
+        } else {
+            ""
+        };
         let user_prompt = if step_history.is_empty() {
-            format!("사용자 요청: {task}\n가장 빠르고 정확한 1단계 행동을 JSON으로 반환하세요.")
+            format!("사용자 요청: {task}{annotated_hint}{ledger_line}\n가장 빠르고 정확한 1단계 행동(또는 callout/done)을 JSON으로 반환하세요.")
         } else {
             format!(
-                "사용자 요청: {task}\n[이번 작업 진행 기록]\n{step_history}\n위 도구 결과를 반영해 다음 1단계 행동(또는 완료 시 done)을 JSON으로 반환하세요."
+                "사용자 요청: {task}{annotated_hint}{ledger_line}{stuck_line}\n[이번 작업 진행 기록]\n{step_history}\n위 도구 결과를 반영해 다음 1단계 행동(또는 모든 단계 완료 시 done)을 JSON으로 반환하세요."
             )
         };
 
-        let (raw_content, used_model, llm_ms) = match app.vision.plan_step_ex(
+        let complex_plan = is_korean_planning_task(&task, step) || !steer_notes.is_empty() || consecutive_stuck > 0;
+        let (raw_content, used_model, llm_ms) = match app.vision.plan_step_structured(
             &sys_prompt,
             &conv_snapshot,
             &user_prompt,
             jpg_opt.as_deref(),
             &profile,
+            complex_plan,
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -883,6 +1244,16 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
 
         let act = parse_ai_action(&raw_content)
             .unwrap_or_else(|| ParsedAiAction::done(raw_content.clone()));
+
+        if !act.plan.is_empty() {
+            ledger_plan = act.plan.clone();
+        }
+        if !act.completed.is_empty() {
+            ledger_completed = act.completed.clone();
+        }
+        if !act.next_step.is_empty() || act.action == "done" {
+            ledger_next_step = act.next_step.clone();
+        }
 
         if act.action == "see_screen" {
             force_vision = true;
@@ -924,27 +1295,179 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                     act.thought.as_str()
                 }
             )
+        } else if act.action == "callout" {
+            let body_txt = if !act.message.is_empty() {
+                act.message.clone()
+            } else {
+                act.thought.clone()
+            };
+            let title_txt = if !act.label.is_empty() {
+                act.label.clone()
+            } else {
+                "화면 설명".into()
+            };
+            app.overlay.show_callout(act.x, act.y, &title_txt, &body_txt, 10_000);
+            app.broadcast(&format!(
+                "{{\"type\":\"ai_callout\",\"x\":{:.4},\"y\":{:.4},\"label\":\"{}\",\"text\":\"{}\"}}",
+                act.x,
+                act.y,
+                json_escape(&title_txt),
+                json_escape(&body_txt)
+            ));
+            body_txt
+        } else if act.action == "annotate" {
+            let lbl = if !act.label.is_empty() {
+                act.label.clone()
+            } else {
+                act.thought.clone()
+            };
+            app.overlay.show_annotate(act.x, act.y, &lbl, 4_000);
+            lbl
         } else if act.action == "done" || act.action == "finish" {
-            if !act.message.is_empty() {
+            let raw_done = if !act.message.is_empty() {
                 act.message.clone()
             } else if !act.thought.is_empty() {
                 act.thought.clone()
             } else {
                 "완료했습니다.".into()
-            }
-        } else {
-            match app.execute_action_on_target(&act) {
-                Ok((s, xy)) => {
-                    resolved_xy = xy;
-                    s
+            };
+            // Anti-Fake-Explain Guard: if user asked to explain and LLM returned empty filler, force 1 real visual readout!
+            if is_korean_explain_request(&task) && is_lazy_explain_reply(&raw_done) {
+                if let Some(ref scr) = last_screenshot {
+                    let explain_sys = "당신은 화면 내용을 근거로 정확하게 설명하는 한국어 비전 도우미입니다. JSON이나 코드펜스 없이 실제 보이는 텍스트·아이콘·기능을 2~4문장(60~160자)으로 핵심만 설명하세요. '설명했습니다' 같은 빈 말 금지.";
+                    let explain_usr = format!("사용자 질문: {task}\n화면 내용을 근거로 지금 바로 핵심 설명을 작성해 주세요.");
+                    if let Ok((grounded, _, _)) = app.vision.plan_step_structured(
+                        explain_sys,
+                        &[],
+                        &explain_usr,
+                        Some(scr),
+                        &profile,
+                        false,
+                    ) {
+                        let clean_g = grounded.trim().to_owned();
+                        if clean_g.chars().count() >= 20 {
+                            app.overlay.show_callout(act.x, act.y, "화면 해설", &clean_g, 11_000);
+                            clean_g
+                        } else {
+                            raw_done
+                        }
+                    } else {
+                        raw_done
+                    }
+                } else {
+                    raw_done
                 }
-                Err(e) => {
+            } else {
+                raw_done
+            }
+        } else if !act.batch.is_empty() {
+            for b in &act.batch {
+                if let Err(reason) = check_action_safety(b) {
                     app.broadcast(&format!(
                         "{{\"type\":\"ai_error\",\"error\":\"{}\"}}",
-                        json_escape(&e)
+                        json_escape(&reason)
                     ));
                     app.running.store(false, Ordering::Release);
                     return;
+                }
+            }
+            let has_gesture = act.batch.iter().any(|b| computer_mirror::gestures::is_gesture_action(&b.action));
+            if is_local_win && has_gesture {
+                #[cfg(windows)]
+                {
+                    match computer_mirror::desktop_ai::local_win::execute_local_gesture_batch(&act.batch, &app.stop_flag) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            app.broadcast(&format!(
+                                "{{\"type\":\"ai_error\",\"error\":\"{}\"}}",
+                                json_escape(&e)
+                            ));
+                            app.running.store(false, Ordering::Release);
+                            return;
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    "미지원 OS".into()
+                }
+            } else {
+                let mut logs = Vec::new();
+                for b in &act.batch {
+                    if app.stop_flag.load(Ordering::Acquire) {
+                        app.running.store(false, Ordering::Release);
+                        return;
+                    }
+                    match app.execute_action_on_target(b) {
+                        Ok((s, xy)) => {
+                            if xy.is_some() {
+                                resolved_xy = xy;
+                            }
+                            logs.push(s);
+                        }
+                        Err(e) => {
+                            app.broadcast(&format!(
+                                "{{\"type\":\"ai_error\",\"error\":\"{}\"}}",
+                                json_escape(&e)
+                            ));
+                            app.running.store(false, Ordering::Release);
+                            return;
+                        }
+                    }
+                }
+                logs.join(" → ")
+            }
+        } else {
+            if let Err(reason) = check_action_safety(&act) {
+                app.broadcast(&format!(
+                    "{{\"type\":\"ai_error\",\"error\":\"{}\"}}",
+                    json_escape(&reason)
+                ));
+                app.running.store(false, Ordering::Release);
+                return;
+            }
+            if act.action == "scroll" && act.delta != 0 {
+                *app.last_scroll_delta.lock().unwrap() = Some(act.delta);
+            }
+            if is_local_win && computer_mirror::gestures::is_gesture_action(&act.action) {
+                #[cfg(windows)]
+                {
+                    match computer_mirror::desktop_ai::local_win::execute_local_gesture_batch(
+                        std::slice::from_ref(&act),
+                        &app.stop_flag,
+                    ) {
+                        Ok(s) => {
+                            resolved_xy = Some((act.x, act.y));
+                            s
+                        }
+                        Err(e) => {
+                            app.broadcast(&format!(
+                                "{{\"type\":\"ai_error\",\"error\":\"{}\"}}",
+                                json_escape(&e)
+                            ));
+                            app.running.store(false, Ordering::Release);
+                            return;
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    "미지원 OS".into()
+                }
+            } else {
+                match app.execute_action_on_target(&act) {
+                    Ok((s, xy)) => {
+                        resolved_xy = xy;
+                        s
+                    }
+                    Err(e) => {
+                        app.broadcast(&format!(
+                            "{{\"type\":\"ai_error\",\"error\":\"{}\"}}",
+                            json_escape(&e)
+                        ));
+                        app.running.store(false, Ordering::Release);
+                        return;
+                    }
                 }
             }
         };
@@ -963,7 +1486,7 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
         ));
 
         final_msg = summary.clone();
-        if dry_run || act.action == "done" || act.action == "finish" {
+        if dry_run || act.action == "done" || act.action == "finish" || act.action == "callout" {
             break;
         }
         if matches!(
@@ -974,14 +1497,16 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             memory_notes.push(format!("[{}] {}", act.action, short_note));
         }
         step_history.push_str(&format!("- Step {step} ({}): {summary}\n", act.action));
-        // Instant continuation for pure read/query tools; short settle delay for GUI clicks/keys
+        // Instant continuation for pure read/query tools; tighter settle delay for fast voice UX
         let pause_ms = if matches!(
             act.action.as_str(),
             "search_files" | "clipboard_read" | "clipboard_write" | "inspect_ui"
         ) {
             40
+        } else if matches!(act.action.as_str(), "key" | "hotkey" | "press" | "scroll" | "type") {
+            160
         } else {
-            340
+            300
         };
         thread::sleep(Duration::from_millis(pause_ms));
     }
@@ -1118,14 +1643,39 @@ fn main() -> io::Result<()> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let pending_ann_shared: Arc<Mutex<Option<AnnotatedCapture>>> = Arc::new(Mutex::new(None));
+    let app_weak: Arc<Mutex<Option<std::sync::Weak<DesktopAppState>>>> = Arc::new(Mutex::new(None));
+    let cb_ann = pending_ann_shared.clone();
+    let cb_weak = app_weak.clone();
+    let overlay = OverlayManager::start(!headless, move |cap| {
+        let cx = cap.center_x;
+        let cy = cap.center_y;
+        *cb_ann.lock().unwrap() = Some(cap);
+        if let Some(w) = cb_weak.lock().unwrap().as_ref() {
+            if let Some(a) = w.upgrade() {
+                *a.pending_annotated.lock().unwrap() = cb_ann.lock().unwrap().take();
+                a.broadcast(&format!(
+                    "{{\"type\":\"annotated_ready\",\"x\":{cx:.4},\"y\":{cy:.4}}}"
+                ));
+                #[cfg(windows)]
+                focus_edge_app_window();
+            }
+        }
+    });
     let app = Arc::new(DesktopAppState {
         port,
         session_token: session_token.clone(),
         app_cfg: AppConfig::load(None),
         vision: Arc::new(DesktopVisionClient::new(vcfg)),
+        voiceprint: Arc::new(AdaptiveVoiceprintLock::load_default()),
+        overlay,
         mode: Mutex::new(initial_mode),
         profile: Mutex::new(initial_profile),
         conversation: Mutex::new(Vec::new()),
+        live_steering: Mutex::new(Vec::new()),
+        turn_queue: Mutex::new(VecDeque::new()),
+        pending_annotated: Mutex::new(None),
+        last_scroll_delta: Mutex::new(None),
         running: AtomicBool::new(false),
         stop_flag: AtomicBool::new(false),
         remote: Mutex::new(None),
@@ -1135,6 +1685,7 @@ fn main() -> io::Result<()> {
         had_ws_client: AtomicBool::new(false),
         last_ws_disconnect: Mutex::new(None),
     });
+    *app_weak.lock().unwrap() = Some(Arc::downgrade(&app));
 
     // Save ephemeral token path only when --headless for automated local verification
     if headless {

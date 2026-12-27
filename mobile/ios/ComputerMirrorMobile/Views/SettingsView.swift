@@ -25,6 +25,7 @@ struct SettingsView: View {
                 }
 
                 Section("조작 및 음성") {
+                    Toggle("연속 대화 모드 (완료 후 자동 재청취)", isOn: $settings.continuousVoiceMode)
                     Toggle("완료 결과 한국어 음성 안내 (TTS)", isOn: $settings.voiceRepliesEnabled)
                     Toggle("Face ID / 암호 앱 잠금", isOn: $settings.faceIdEnabled)
                     Toggle("원격 중 화면 꺼짐 방지", isOn: $settings.keepScreenAwake)
@@ -58,7 +59,7 @@ struct SettingsView: View {
                     HStack {
                         Text("버전")
                         Spacer()
-                        Text("1.0.0 (Build 3)")
+                        Text("1.0.0 (Build 4)")
                             .foregroundStyle(.secondary)
                     }
                     HStack {

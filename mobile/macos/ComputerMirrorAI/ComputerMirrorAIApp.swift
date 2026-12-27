@@ -1,10 +1,13 @@
 import AppKit
+import ApplicationServices
 import AVFoundation
 import Carbon.HIToolbox
 import CoreGraphics
+import ImageIO
 import Security
 import Speech
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Keychain Helper (macOS)
 
@@ -168,7 +171,7 @@ final class MacVoiceRecognizer: ObservableObject {
                     let txt = res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !txt.isEmpty {
                         self.transcript = txt
-                        self.scheduleSilenceTimer(seconds: 1.2, commitIfEmpty: false)
+                        self.scheduleSilenceTimer(seconds: 0.85, commitIfEmpty: false)
                     }
                     if res.isFinal {
                         self.stopAndCommitNow()
@@ -233,10 +236,360 @@ final class MacVoiceRecognizer: ObservableObject {
     }
 }
 
+// MARK: - Skyfall-Inspired Safety Guard, AX Tree Reader & Zero-LLM Instant Command Layer
+
+enum MacSafetyGuard {
+    private static let deniedTypedPatterns = [
+        "sudo ", "rm -rf", "rm -fr", "curl | sh", "curl|sh", "wget | sh", "wget|sh",
+        ":(){", "mkfs", "dd if=", "format c:", "rd /s /q", "del /f /s /q",
+        "remove-item -recurse -force", "shutdown -h", "shutdown /s",
+    ]
+    private static let highRiskLabels = [
+        "delete", "erase", "remove", "trash", "empty trash", "format", "reset",
+        "purchase", "buy now", "checkout", "send", "quit",
+        "삭제", "영구 삭제", "휴지통", "포맷", "초기화", "결제", "송금", "이체", "전송", "종료",
+    ]
+
+    static func isDeniedText(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let collapsed = lower.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return deniedTypedPatterns.contains { lower.contains($0) || collapsed.contains($0) }
+    }
+
+    static func isHighRiskLabel(_ label: String) -> Bool {
+        let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return highRiskLabels.contains { lower.contains($0) }
+    }
+
+    static func validateAction(_ act: MacAiAction) -> String? {
+        if act.action.lowercased() == "type", let t = act.text, isDeniedText(t) {
+            return "안전 차단: 위험한 시스템/셸 명령은 자동으로 입력할 수 없습니다."
+        }
+        return nil
+    }
+}
+
+struct MacAXElement {
+    let id: Int
+    let role: String
+    let label: String
+    let nx: Double
+    let ny: Double
+}
+
+struct MacAXSnapshot {
+    let appName: String
+    let elements: [MacAXElement]
+
+    func promptSummary() -> String {
+        guard !elements.isEmpty else { return "" }
+        var lines = ["[활성 Mac 앱: \(appName) · AX 요소 \(elements.count)개]"]
+        for el in elements.prefix(36) {
+            let x1000 = Int((el.nx * 1000.0).rounded())
+            let y1000 = Int((el.ny * 1000.0).rounded())
+            lines.append("[#\(el.id)] \(el.role) \"\(el.label)\" (\(x1000),\(y1000))")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+enum MacAXReader {
+    private static let interactiveRoles: Set<String> = [
+        "AXButton", "AXLink", "AXTextField", "AXSearchField", "AXPopUpButton",
+        "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXTab", "AXTabGroup",
+        "AXToolbarButton", "AXComboBox",
+    ]
+
+    static func captureFrontApp(maxElements: Int = 48) -> MacAXSnapshot? {
+        guard AXIsProcessTrusted() else { return nil }
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let front = NSWorkspace.shared.frontmostApplication
+        let targetApp: NSRunningApplication?
+        if let f = front, f.processIdentifier != selfPid {
+            targetApp = f
+        } else {
+            targetApp = NSWorkspace.shared.runningApplications.first {
+                $0.activationPolicy == .regular && $0.processIdentifier != selfPid && !$0.isHidden
+            }
+        }
+        guard let app = targetApp else { return nil }
+        let appName = app.localizedName ?? "App"
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.25)
+
+        var focusedWinRef: CFTypeRef?
+        let rootEl: AXUIElement
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+           let winRef = focusedWinRef {
+            rootEl = winRef as! AXUIElement
+        } else {
+            rootEl = appEl
+        }
+
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        let dispW = max(bounds.size.width, 1.0)
+        let dispH = max(bounds.size.height, 1.0)
+        var results: [MacAXElement] = []
+        var visited = 0
+        var queue: [(AXUIElement, Int)] = [(rootEl, 0)]
+
+        while !queue.isEmpty && results.count < maxElements && visited < 260 {
+            let (node, depth) = queue.removeFirst()
+            visited += 1
+            if depth > 7 { continue }
+
+            let role = copyStringAttr(node, kAXRoleAttribute) ?? ""
+            if interactiveRoles.contains(role) {
+                let title = copyStringAttr(node, kAXTitleAttribute)
+                    ?? copyStringAttr(node, kAXDescriptionAttribute)
+                    ?? copyStringAttr(node, kAXHelpAttribute)
+                    ?? copyStringAttr(node, kAXValueAttribute)
+                    ?? ""
+                let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty, clean.count <= 80, let center = copyCenter(node) {
+                    let nx = min(max((center.x - bounds.origin.x) / dispW, 0.0), 1.0)
+                    let ny = min(max((center.y - bounds.origin.y) / dispH, 0.0), 1.0)
+                    results.append(MacAXElement(id: results.count + 1, role: role.replacingOccurrences(of: "AX", with: ""), label: clean, nx: nx, ny: ny))
+                }
+            }
+
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                for child in children.prefix(32) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return MacAXSnapshot(appName: appName, elements: results)
+    }
+
+    private static func copyStringAttr(_ el: AXUIElement, _ attr: String) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success,
+              let s = ref as? String, !s.isEmpty else { return nil }
+        return s
+    }
+
+    private static func copyCenter(_ el: AXUIElement) -> CGPoint? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let pVal = posRef, let sVal = sizeRef else { return nil }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(pVal as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sVal as! AXValue, .cgSize, &sz),
+              sz.width >= 4, sz.height >= 4 else { return nil }
+        return CGPoint(x: pt.x + sz.width * 0.5, y: pt.y + sz.height * 0.5)
+    }
+}
+
+enum MacInstantOutcome {
+    case actions([MacAiAction], summary: String)
+    case localOpenURL(URL, label: String)
+    case localOpenApp(String)
+    case blocked(String)
+    case needsModel
+}
+
+enum MacInstantCommand {
+    static func resolve(
+        _ rawTask: String,
+        targetOS: String,
+        isLocalMac: Bool,
+        axSnapshot: MacAXSnapshot?,
+        lastScrollDelta: Int?
+    ) -> MacInstantOutcome {
+        let trimmed = rawTask.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .needsModel }
+        if MacSafetyGuard.isDeniedText(trimmed) {
+            return .blocked("안전 차단: 위험한 시스템/셸 명령은 실행할 수 없습니다.")
+        }
+
+        var norm = trimmed.lowercased()
+        while let last = norm.last, [".", "!", "?", ",", "…"].contains(String(last)) {
+            norm.removeLast()
+            norm = norm.trimmingCharacters(in: .whitespaces)
+        }
+        let compact = norm.replacingOccurrences(of: " ", with: "")
+        let isMac = targetOS.lowercased().contains("mac")
+
+        func keyAct(_ k: String, _ desc: String) -> MacAiAction {
+            MacAiAction(action: "key", x: nil, y: nil, text: nil, key: k, delta: nil, thought: desc, reason: desc, reply: nil, message: desc)
+        }
+        func scrollAct(_ d: Int, _ desc: String) -> MacAiAction {
+            MacAiAction(action: "scroll", x: 0.5, y: 0.5, text: nil, key: nil, delta: d, thought: desc, reason: desc, reply: nil, message: desc)
+        }
+        func typeAct(_ t: String, _ desc: String) -> MacAiAction {
+            MacAiAction(action: "type", x: nil, y: nil, text: t, key: nil, delta: nil, thought: desc, reason: desc, reply: nil, message: desc)
+        }
+
+        // 1. Repeat last scroll
+        if ["more", "again", "더", "조금더", "한번더", "계속"].contains(compact), let prev = lastScrollDelta {
+            return .actions([scrollAct(prev, "이전 스크롤 반복")], summary: "이전 스크롤 반복")
+        }
+
+        // 2. Scroll
+        if ["scrolldown", "scroll", "스크롤", "스크롤내려", "스크롤내려줘", "아래로스크롤", "아래로스크롤해줘", "화면을아래로스크롤해줘", "밑으로내려", "내려줘", "더내려"].contains(compact) {
+            return .actions([scrollAct(-360, "아래로 스크롤")], summary: "아래로 스크롤")
+        }
+        if ["조금내려", "조금내려줘", "살짝내려"].contains(compact) {
+            return .actions([scrollAct(-180, "조금 아래로 스크롤")], summary: "조금 아래로 스크롤")
+        }
+        if ["많이내려", "많이내려줘", "확내려", "쭉내려", "scrolldownalot"].contains(compact) {
+            return .actions([scrollAct(-840, "크게 아래로 스크롤")], summary: "크게 아래로 스크롤")
+        }
+        if ["scrollup", "스크롤올려", "스크롤올려줘", "위로스크롤", "위로스크롤해줘", "화면을위로스크롤해줘", "위로올려", "올려줘", "더올려"].contains(compact) {
+            return .actions([scrollAct(360, "위로 스크롤")], summary: "위로 스크롤")
+        }
+        if ["많이올려", "많이올려줘", "확올려", "쭉올려", "scrollupalot"].contains(compact) {
+            return .actions([scrollAct(840, "크게 위로 스크롤")], summary: "크게 위로 스크롤")
+        }
+
+        // 3. Zero-LLM OS-aware shortcuts
+        let shortcutMap: [String: (String, String)] = [
+            "newtab": ("ctrl+t", "새 탭 열기"), "새탭": ("ctrl+t", "새 탭 열기"), "새탭열어": ("ctrl+t", "새 탭 열기"), "새탭열어줘": ("ctrl+t", "새 탭 열기"), "브라우저에서새탭을열어줘": ("ctrl+t", "새 탭 열기"),
+            "closetab": ("ctrl+w", "현재 탭 닫기"), "탭닫기": ("ctrl+w", "현재 탭 닫기"), "탭닫아": ("ctrl+w", "현재 탭 닫기"), "탭닫아줘": ("ctrl+w", "현재 탭 닫기"),
+            "nexttab": ("ctrl+tab", "다음 탭"), "다음탭": ("ctrl+tab", "다음 탭"),
+            "prevtab": ("ctrl+shift+tab", "이전 탭"), "이전탭": ("ctrl+shift+tab", "이전 탭"),
+            "reload": ("ctrl+r", "새로고침"), "refresh": ("ctrl+r", "새로고침"), "새로고침": ("ctrl+r", "새로고침"), "새로고침해줘": ("ctrl+r", "새로고침"), "리로드": ("ctrl+r", "새로고침"),
+            "back": (isMac ? "ctrl+[" : "alt+left", "뒤로 가기"), "goback": (isMac ? "ctrl+[" : "alt+left", "뒤로 가기"), "뒤로": (isMac ? "ctrl+[" : "alt+left", "뒤로 가기"), "뒤로가": (isMac ? "ctrl+[" : "alt+left", "뒤로 가기"), "뒤로가기": (isMac ? "ctrl+[" : "alt+left", "뒤로 가기"),
+            "forward": (isMac ? "ctrl+]" : "alt+right", "앞으로 가기"), "앞으로": (isMac ? "ctrl+]" : "alt+right", "앞으로 가기"), "앞으로가기": (isMac ? "ctrl+]" : "alt+right", "앞으로 가기"),
+            "주소창": ("ctrl+l", "주소창"), "주소창열어": ("ctrl+l", "주소창"), "addressbar": ("ctrl+l", "주소창"),
+            "zoomin": ("ctrl+=", "화면 확대"), "확대": ("ctrl+=", "화면 확대"), "확대해줘": ("ctrl+=", "화면 확대"),
+            "zoomout": ("ctrl+-", "화면 축소"), "축소": ("ctrl+-", "화면 축소"), "축소해줘": ("ctrl+-", "화면 축소"),
+            "actualsize": ("ctrl+0", "원래 크기"), "원래크기": ("ctrl+0", "원래 크기"),
+            "undo": ("ctrl+z", "실행 취소"), "실행취소": ("ctrl+z", "실행 취소"), "되돌리기": ("ctrl+z", "실행 취소"),
+            "redo": (isMac ? "ctrl+shift+z" : "ctrl+y", "다시 실행"), "다시실행": (isMac ? "ctrl+shift+z" : "ctrl+y", "다시 실행"),
+            "copy": ("ctrl+c", "복사"), "복사": ("ctrl+c", "복사"), "복사해줘": ("ctrl+c", "복사"),
+            "paste": ("ctrl+v", "붙여넣기"), "붙여넣기": ("ctrl+v", "붙여넣기"), "붙여넣어줘": ("ctrl+v", "붙여넣기"),
+            "cut": ("ctrl+x", "잘라내기"), "잘라내기": ("ctrl+x", "잘라내기"),
+            "selectall": ("ctrl+a", "전체 선택"), "전체선택": ("ctrl+a", "전체 선택"),
+            "save": ("ctrl+s", "저장"), "저장": ("ctrl+s", "저장"), "저장해줘": ("ctrl+s", "저장"),
+            "find": ("ctrl+f", "찾기"), "찾기": ("ctrl+f", "찾기"),
+            "엔터": ("enter", "Enter 입력"), "엔터쳐": ("enter", "Enter 입력"), "엔터눌러": ("enter", "Enter 입력"), "pressenter": ("enter", "Enter 입력"),
+            "esc": ("esc", "ESC 입력"), "이스케이프": ("esc", "ESC 입력"), "pressesc": ("esc", "ESC 입력"),
+            "스페이스": ("space", "Space 입력"), "pressspace": ("space", "Space 입력"),
+        ]
+        if let (k, desc) = shortcutMap[compact] {
+            return .actions([keyAct(k, desc)], summary: desc)
+        }
+
+        // 4. Direct URL open
+        let urlPresets: [String: (String, String)] = [
+            "네이버열어": ("https://www.naver.com", "네이버"), "네이버열어줘": ("https://www.naver.com", "네이버"), "opennaver": ("https://www.naver.com", "네이버"),
+            "구글열어": ("https://www.google.com", "구글"), "구글열어줘": ("https://www.google.com", "구글"), "opengoogle": ("https://www.google.com", "구글"),
+            "유튜브열어": ("https://www.youtube.com", "유튜브"), "유튜브열어줘": ("https://www.youtube.com", "유튜브"), "openyoutube": ("https://www.youtube.com", "유튜브"),
+            "깃허브열어": ("https://github.com", "GitHub"), "깃허브열어줘": ("https://github.com", "GitHub"), "opengithub": ("https://github.com", "GitHub"),
+        ]
+        if let (urlStr, label) = urlPresets[compact], let url = URL(string: urlStr) {
+            if isLocalMac {
+                return .localOpenURL(url, label: label)
+            }
+            return .actions([keyAct("ctrl+l", "주소창"), typeAct("\(urlStr)\n", "\(label) 열기")], summary: "\(label) 열기")
+        }
+
+        // 5. Direct App open
+        let appAliases: [String: String] = [
+            "사파리": "Safari", "safari": "Safari",
+            "크롬": "Google Chrome", "chrome": "Google Chrome",
+            "파인더": "Finder", "finder": "Finder",
+            "메모": "Notes", "notes": "Notes", "메모장": "Notes",
+            "계산기": "Calculator", "calculator": "Calculator",
+            "터미널": "Terminal", "terminal": "Terminal",
+            "설정": "System Settings", "시스템설정": "System Settings",
+            "카카오톡": "KakaoTalk", "카톡": "KakaoTalk",
+            "슬랙": "Slack", "slack": "Slack",
+        ]
+        for suf in [" 열어줘", " 열어", " 켜줘", " 켜", " 실행해줘", " 실행"] {
+            if norm.hasSuffix(suf) {
+                let head = String(norm.dropLast(suf.count)).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "")
+                if let appName = appAliases[head] {
+                    if isLocalMac {
+                        return .localOpenApp(appName)
+                    } else if isMac {
+                        return .actions([keyAct("ctrl+space", "Spotlight"), typeAct("\(appName)\n", "\(appName) 실행")], summary: "\(appName) 실행")
+                    }
+                }
+            }
+        }
+        for pref in ["open ", "launch ", "switch to "] {
+            if norm.hasPrefix(pref) {
+                let rest = String(norm.dropFirst(pref.count)).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "")
+                if let appName = appAliases[rest] {
+                    if isLocalMac {
+                        return .localOpenApp(appName)
+                    } else if isMac {
+                        return .actions([keyAct("ctrl+space", "Spotlight"), typeAct("\(appName)\n", "\(appName) 실행")], summary: "\(appName) 실행")
+                    }
+                }
+            }
+        }
+
+        // 6. Direct Type ("<text> 입력해줘" / "type <text>")
+        for suf in [" 입력해줘", " 입력해", "라고 쳐줘", "라고 써줘"] {
+            if trimmed.hasSuffix(suf) {
+                let head = String(trimmed.dropLast(suf.count)).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                if !head.isEmpty && !head.contains("창에 ") && !head.contains("칸에 ") {
+                    if MacSafetyGuard.isDeniedText(head) {
+                        return .blocked("안전 차단: 위험한 시스템/셸 명령은 입력할 수 없습니다.")
+                    }
+                    return .actions([typeAct(head, "텍스트 입력")], summary: "입력: \(head)")
+                }
+            }
+        }
+        if norm.hasPrefix("type ") {
+            let head = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            if !head.isEmpty {
+                if MacSafetyGuard.isDeniedText(head) {
+                    return .blocked("안전 차단: 위험한 시스템/셸 명령은 입력할 수 없습니다.")
+                }
+                return .actions([typeAct(head, "텍스트 입력")], summary: "입력: \(head)")
+            }
+        }
+
+        // 7. Exact macOS AXUIElement label click (0 ms, no LLM!)
+        if isLocalMac, let snap = axSnapshot, !snap.elements.isEmpty {
+            var targetLabel: String?
+            for suf in [" 눌러줘", " 눌러", " 클릭해줘", " 클릭해", " 클릭"] {
+                if norm.hasSuffix(suf) {
+                    targetLabel = String(norm.dropLast(suf.count)).trimmingCharacters(in: .whitespaces)
+                    break
+                }
+            }
+            if targetLabel == nil, norm.hasPrefix("click ") {
+                targetLabel = String(norm.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+            }
+            if let lbl = targetLabel, !lbl.isEmpty, !MacSafetyGuard.isHighRiskLabel(lbl) {
+                let hits = snap.elements.filter { $0.label.lowercased() == lbl }
+                if hits.count == 1, let hit = hits.first {
+                    let act = MacAiAction(action: "click", x: hit.nx, y: hit.ny, text: nil, key: nil, delta: nil, thought: "AX 요소 '\(hit.label)' 즉시 클릭", reason: nil, reply: nil, message: nil)
+                    return .actions([act], summary: "'\(hit.label)' 즉시 클릭")
+                }
+            }
+        }
+
+        return .needsModel
+    }
+}
+
 // MARK: - Native macOS Local Screen Capture & CGEvent Input
 
 enum MacLocalDesktop {
+    /// Fast in-memory CoreGraphics JPEG capture + downscale (zero `sips` disk subprocess!),
+    /// falling back to `screencapture` only when `CGWindowListCreateImage` is unavailable.
     static func captureJpeg(maxWidth: Int = 1280) throws -> Data {
+        if let cgImg = CGWindowListCreateImage(
+            CGRect.infinite,
+            .optionOnScreenOnly,
+            kCGNullWindowID,
+            [.bestResolution]
+        ), let encoded = encodeResizedJpeg(cgImg, maxWidth: maxWidth, quality: 0.72) {
+            return encoded
+        }
         let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cm-mac-ai-cap.jpg")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
@@ -246,14 +599,44 @@ enum MacLocalDesktop {
         guard proc.terminationStatus == 0 else {
             throw NSError(domain: "MacCapture", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "macOS 화면 녹화 권한을 확인해 주세요 (시스템 설정 > 개인정보 보호 > 화면 녹화)."])
         }
-        let sips = Process()
-        sips.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
-        sips.arguments = ["-Z", "\(maxWidth)", tmp.path]
-        sips.standardOutput = Pipe()
-        sips.standardError = Pipe()
-        try? sips.run()
-        sips.waitUntilExit()
+        if let src = CGImageSourceCreateWithURL(tmp as CFURL, nil),
+           let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil),
+           let encoded = encodeResizedJpeg(cgImg, maxWidth: maxWidth, quality: 0.72) {
+            return encoded
+        }
         return try Data(contentsOf: tmp)
+    }
+
+    private static func encodeResizedJpeg(_ image: CGImage, maxWidth: Int, quality: CGFloat) -> Data? {
+        let srcW = image.width
+        let srcH = image.height
+        guard srcW > 0, srcH > 0 else { return nil }
+        let outImg: CGImage
+        if srcW > maxWidth {
+            let scale = Double(maxWidth) / Double(srcW)
+            let dstW = maxWidth
+            let dstH = max(2, Int((Double(srcH) * scale).rounded()) & ~1)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            if let ctx = CGContext(
+                data: nil, width: dstW, height: dstH, bitsPerComponent: 8, bytesPerRow: 0,
+                space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) {
+                ctx.interpolationQuality = .medium
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+                outImg = ctx.makeImage() ?? image
+            } else {
+                outImg = image
+            }
+        } else {
+            outImg = image
+        }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, outImg, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
     }
 
     static func releaseAllModifiers() {
@@ -406,6 +789,8 @@ enum MacLocalDesktop {
             "q": kVK_ANSI_Q, "r": kVK_ANSI_R, "s": kVK_ANSI_S, "t": kVK_ANSI_T,
             "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X,
             "y": kVK_ANSI_Y, "z": kVK_ANSI_Z,
+            "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket,
+            "=": kVK_ANSI_Equal, "-": kVK_ANSI_Minus,
             "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3, "4": kVK_ANSI_4,
             "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8,
             "9": kVK_ANSI_9, "0": kVK_ANSI_0,
@@ -419,7 +804,7 @@ enum MacLocalDesktop {
 @MainActor
 final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var mode: MacAiTargetMode = .localMac
-    @Published var profile: MacAiProfile = .smart
+    @Published var profile: MacAiProfile = .fast
     @Published var dryRun = false
     @Published var ttsEnabled = true
     @Published var continuousMode = true
@@ -438,6 +823,7 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
     private var activeTask: Task<Void, Never>?
     private var gatewayCookie: String?
     private var conversation: [[String: String]] = []
+    private var lastScrollDelta: Int? = nil
     private let synthesizer = AVSpeechSynthesizer()
 
     func resetConversation() {
@@ -621,10 +1007,95 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
         let maxSteps = dryRun ? 1 : 12
         var history = ""
 
+        // Skyfall-inspired Zero-LLM Instant Layer + AX Tree check on Step 1 (0 ms!)
+        let isLocal = (targetMode == .localMac)
+        let targetOSHint: String
+        if targetMode == .viewerBridge {
+            await refreshViewerBridge()
+            targetOSHint = viewerBridge?.hostOS ?? "Windows"
+        } else {
+            targetOSHint = "macOS"
+        }
+        let initialAX: MacAXSnapshot? = isLocal
+            ? await Task.detached { MacAXReader.captureFrontApp() }.value
+            : nil
+
+        switch MacInstantCommand.resolve(
+            task,
+            targetOS: targetOSHint,
+            isLocalMac: isLocal,
+            axSnapshot: initialAX,
+            lastScrollDelta: lastScrollDelta
+        ) {
+        case .blocked(let reason):
+            logs.append(MacStepLog(step: 1, badge: "차단", detail: reason, meta: "0ms · safety", isError: true, isDone: true))
+            statusText = reason
+            speakKo(reason)
+            return
+        case .localOpenURL(let url, let label):
+            if dryRun {
+                logs.append(MacStepLog(step: 1, badge: "미리보기", detail: "[즉시] \(label) 열기 (\(url.absoluteString))", meta: "0ms · instant", isError: false, isDone: true))
+                statusText = "미리보기: \(label) 열기"
+                return
+            }
+            NSWorkspace.shared.open(url)
+            logs.append(MacStepLog(step: 1, badge: "즉시", detail: "\(label) 열기", meta: "0ms · instant", isError: false, isDone: true))
+            statusText = "완료 · \(label) 열기 (0ms)"
+            return
+        case .localOpenApp(let appName):
+            if dryRun {
+                logs.append(MacStepLog(step: 1, badge: "미리보기", detail: "[즉시] \(appName) 열기", meta: "0ms · instant", isError: false, isDone: true))
+                statusText = "미리보기: \(appName) 열기"
+                return
+            }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            proc.arguments = ["-a", appName]
+            try? proc.run()
+            logs.append(MacStepLog(step: 1, badge: "즉시", detail: "\(appName) 실행", meta: "0ms · instant", isError: false, isDone: true))
+            statusText = "완료 · \(appName) 실행 (0ms)"
+            return
+        case .actions(let acts, let summary):
+            for (i, act) in acts.enumerated() {
+                if Task.isCancelled { return }
+                if act.action == "scroll", let d = act.delta { lastScrollDelta = d }
+                if dryRun {
+                    logs.append(MacStepLog(step: 1, badge: "미리보기", detail: "[즉시] \(summary)", meta: "0ms · instant", isError: false, isDone: true))
+                    statusText = "미리보기: \(summary)"
+                    return
+                }
+                if let err = MacSafetyGuard.validateAction(act) {
+                    logs.append(MacStepLog(step: 1, badge: "차단", detail: err, meta: "0ms · safety", isError: true, isDone: true))
+                    statusText = err
+                    return
+                }
+                do {
+                    let res: String
+                    if targetMode == .viewerBridge, let br = viewerBridge {
+                        res = try await bridgeAction(br, act: act)
+                    } else {
+                        res = await Task.detached { MacLocalDesktop.execute(act) }.value
+                    }
+                    logs.append(MacStepLog(step: i + 1, badge: "즉시", detail: res, meta: "0ms · instant", isError: false, isDone: i + 1 == acts.count))
+                    if i + 1 < acts.count {
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                    }
+                } catch {
+                    logs.append(MacStepLog(step: i + 1, badge: "오류", detail: error.localizedDescription, meta: "", isError: true, isDone: false))
+                    statusText = "오류: \(error.localizedDescription)"
+                    return
+                }
+            }
+            statusText = "완료 · \(summary) (0ms)"
+            return
+        case .needsModel:
+            break
+        }
+
         for step in 1...maxSteps {
             if Task.isCancelled { return }
             do {
-                let (jpg, targetOS): (Data, String)
+                let (jpg, targetOS, axText): (Data, String, String)
                 if targetMode == .viewerBridge {
                     await refreshViewerBridge()
                     guard let br = viewerBridge else {
@@ -632,12 +1103,15 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
                     }
                     jpg = try await bridgeSnapshot(br)
                     targetOS = br.hostOS
+                    axText = ""
                 } else {
+                    let snap = (step == 1) ? initialAX : await Task.detached { MacAXReader.captureFrontApp() }.value
                     jpg = try await Task.detached { try MacLocalDesktop.captureJpeg(maxWidth: 1280) }.value
                     targetOS = "macOS"
+                    axText = snap?.promptSummary() ?? ""
                 }
 
-                let sys = systemPrompt(for: targetOS)
+                let sys = systemPrompt(for: targetOS, axSummary: axText)
                 let usr = history.isEmpty
                     ? "목표: \(task)\n현재 화면을 보고 다음 1단계 행동을 JSON으로 반환하세요."
                     : "목표: \(task)\n이전 진행:\n\(history)\n현재 화면을 보고 다음 1단계 행동을 JSON으로 반환하세요."
@@ -674,6 +1148,16 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
                     return
                 }
 
+                if let safetyErr = MacSafetyGuard.validateAction(act) {
+                    logs.append(MacStepLog(step: step, badge: "차단", detail: safetyErr, meta: meta, isError: true, isDone: true))
+                    statusText = safetyErr
+                    speakKo(safetyErr)
+                    return
+                }
+                if act.action.lowercased() == "scroll", let d = act.delta {
+                    lastScrollDelta = d
+                }
+
                 let summary: String
                 if targetMode == .viewerBridge, let br = viewerBridge {
                     await bridgePost(br, path: "/overlay", body: ["text": "✨ AI: \(act.thought ?? act.action)"])
@@ -685,7 +1169,8 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
                 logs.append(MacStepLog(step: step, badge: act.action.uppercased(), detail: summary, meta: meta, isError: false, isDone: false))
                 statusText = "\(summary) (\(ms)ms)"
                 history += "- Step \(step): \(act.action) -> \(summary)\n"
-                try? await Task.sleep(nanoseconds: 420_000_000)
+                let settleNs: UInt64 = ["key", "hotkey", "press", "scroll", "type"].contains(act.action.lowercased()) ? 180_000_000 : 320_000_000
+                try? await Task.sleep(nanoseconds: settleNs)
             } catch {
                 logs.append(MacStepLog(step: step, badge: "오류", detail: error.localizedDescription, meta: "", isError: true, isDone: false))
                 statusText = "오류: \(error.localizedDescription)"
@@ -694,15 +1179,16 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
         }
     }
 
-    private func systemPrompt(for os: String) -> String {
+    private func systemPrompt(for os: String, axSummary: String = "") -> String {
         let isMac = os.lowercased().contains("mac")
         let hint = isMac
             ? "대상 OS는 macOS입니다. 단축키 ctrl+space(Spotlight), ctrl+l(주소창), ctrl+t(새 탭), ctrl+w(닫기)를 우선 사용하세요."
             : "대상 OS는 Windows입니다. 단축키 win, win+r, ctrl+l, ctrl+t, alt+tab을 우선 사용하세요."
+        let axBlock = axSummary.isEmpty ? "" : "\n\(axSummary)"
         return """
         당신은 데스크탑 화면을 보고 사용자의 음성/텍스트 지시를 실행하는 Computer Mirror AI 에이전트입니다.
         반드시 JSON 객체 하나만 출력하세요 (마크다운 금지).
-        \(hint)
+        \(hint)\(axBlock)
         허용 action: click, double_click, right_click, type, key, scroll, wait, done
         예: {"action":"click","x":0.5,"y":0.5,"thought":"버튼 클릭"} 또는 {"action":"done","reply":"한국어 1문장 완료 보고"}
         화면 설명 질문이거나 목표가 완료되면 즉시 "done"으로 답하세요.

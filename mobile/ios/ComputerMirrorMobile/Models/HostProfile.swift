@@ -113,6 +113,7 @@ final class AppSettings {
     private static let trackpadKey = "cm_mobile_trackpad_v1"
     private static let hapticsKey = "cm_mobile_haptics_v1"
     private static let voiceRepliesKey = "cm_mobile_voice_replies_v1"
+    private static let continuousVoiceKey = "cm_mobile_continuous_voice_v1"
 
     var hosts: [HostProfile] {
         didSet { saveHosts() }
@@ -150,6 +151,10 @@ final class AppSettings {
         didSet { UserDefaults.standard.set(voiceRepliesEnabled, forKey: Self.voiceRepliesKey) }
     }
 
+    var continuousVoiceMode: Bool {
+        didSet { UserDefaults.standard.set(continuousVoiceMode, forKey: Self.continuousVoiceKey) }
+    }
+
     init() {
         let defaults = UserDefaults.standard
         if let raw = defaults.data(forKey: Self.hostsKey),
@@ -168,6 +173,7 @@ final class AppSettings {
         self.defaultTrackpadMode = defaults.object(forKey: Self.trackpadKey) as? Bool ?? true
         self.hapticsEnabled = defaults.object(forKey: Self.hapticsKey) as? Bool ?? true
         self.voiceRepliesEnabled = defaults.object(forKey: Self.voiceRepliesKey) as? Bool ?? true
+        self.continuousVoiceMode = defaults.object(forKey: Self.continuousVoiceKey) as? Bool ?? true
     }
 
     private func saveHosts() {

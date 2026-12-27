@@ -15,7 +15,26 @@ struct ComputerMirrorMobileApp: App {
                         authenticate()
                     }
                 } else {
+                    #if DEBUG
+                    if ProcessInfo.processInfo.arguments.contains("-CMDemoLandscape"),
+                       let demoHost = settings.hosts.first {
+                        RemoteSessionView(initialHost: demoHost, settings: settings)
+                            .onAppear {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                    if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+                                        scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
+                                    }
+                                }
+                            }
+                    } else if ProcessInfo.processInfo.arguments.contains("-CMDemoSession"),
+                       let demoHost = settings.hosts.first {
+                        RemoteSessionView(initialHost: demoHost, settings: settings)
+                    } else {
+                        HostListView(settings: settings)
+                    }
+                    #else
                     HostListView(settings: settings)
+                    #endif
                 }
             }
             .preferredColorScheme(.dark)
