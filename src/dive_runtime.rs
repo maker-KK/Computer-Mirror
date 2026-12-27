@@ -222,8 +222,13 @@ impl DesktopAppState {
 
     fn options_snapshot(&self) -> DiveOptionsSnapshot {
         let cfg = self.vision.cfg.lock().unwrap().clone();
+        let display_url = if !self.vision.local_llm_available() && !cfg.gateway_url.trim().is_empty() {
+            cfg.gateway_url.clone()
+        } else {
+            cfg.local_smart_url
+        };
         DiveOptionsSnapshot {
-            llm_url: cfg.local_smart_url,
+            llm_url: display_url,
             llm_model: cfg.local_smart_model,
             fast_budget: cfg.fast_reasoning_budget,
             complex_budget: cfg.complex_reasoning_budget,
@@ -704,8 +709,16 @@ fn load_saved_desktop_settings(cfg: &mut DesktopVisionConfig) -> LoadedDiveExtra
     let mut language = None;
     let mut tts_enabled = false;
     let mut owner_only = None;
-    let path = config_dir().join("desktop-ai.json");
-    if let Ok(raw) = fs::read_to_string(path) {
+    let mut candidates = vec![config_dir().join("desktop-ai.json")];
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("desktop-ai.json"));
+        }
+    }
+    let raw_opt = candidates
+        .into_iter()
+        .find_map(|p| fs::read_to_string(p).ok());
+    if let Some(raw) = raw_opt {
         if let Some(v) = parse_json(&raw) {
             if let Some(u) = v.get_str("gateway_url") {
                 if !u.trim().is_empty() {
@@ -2914,9 +2927,13 @@ fn start_dive_runtime_core(
                         let key_file = cfg.local_api_key_file.clone();
                         if !snap.llm_url.trim().is_empty() {
                             let u = snap.llm_url.trim().to_owned();
-                            cfg.local_smart_url = u.clone();
-                            cfg.local_fast_url = u.clone();
-                            cfg.local_accurate_url = u;
+                            if u.starts_with("https://") && !u.contains("/v1/chat/completions") {
+                                cfg.gateway_url = u.trim_end_matches('/').to_owned();
+                            } else {
+                                cfg.local_smart_url = u.clone();
+                                cfg.local_fast_url = u.clone();
+                                cfg.local_accurate_url = u;
+                            }
                         }
                         if !snap.llm_model.trim().is_empty() {
                             let m = snap.llm_model.trim().to_owned();

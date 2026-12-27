@@ -707,8 +707,9 @@ impl JsonVal {
 }
 
 pub fn parse_json(input: &str) -> Option<JsonVal> {
+    let clean = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut p = JsonParser {
-        bytes: input.as_bytes(),
+        bytes: clean.as_bytes(),
         pos: 0,
     };
     let val = p.parse_value(0)?;
@@ -952,6 +953,14 @@ mod tests {
         assert_eq!(inner.get_str("thought"), Some("한글 테스트"));
         assert_eq!(inner.get_str("action"), Some("click"));
         assert!((inner.get_f64("x").unwrap() - 0.42).abs() < 1e-6);
+
+        // Windows PowerShell UTF-8 BOM must not break JSON config files
+        let bom_raw = "\u{feff}{\"gateway_url\":\"https://example.ts.net:8475\",\"profile\":\"smart\"}";
+        let bom_val = parse_json(bom_raw).expect("BOM-prefixed JSON must parse");
+        assert_eq!(
+            bom_val.get_str("gateway_url"),
+            Some("https://example.ts.net:8475")
+        );
     }
 
     #[test]

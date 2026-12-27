@@ -800,33 +800,41 @@ pub struct LlmPreset {
     pub model: String,
 }
 
-/// Loads user-defined local LLM presets from `%APPDATA%\ComputerMirror\llm-presets.json`.
+/// Loads user-defined local LLM presets from `%APPDATA%\ComputerMirror\llm-presets.json`
+/// (falling back to `<exe_dir>\llm-presets.json` for portable installs).
 /// Keeps the public repository free of personal ports or model paths.
 pub fn load_llm_presets() -> Vec<LlmPreset> {
-    let path = config_dir().join("llm-presets.json");
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Some(JsonVal::Arr(items)) = parse_json(&raw) {
-            let mut out = Vec::new();
-            for item in items {
-                let Some(url) = item.get_str("url").map(str::trim).filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let Some(model) = item.get_str("model").map(str::trim).filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let name = item
-                    .get_str("name")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(model);
-                out.push(LlmPreset {
-                    name: name.to_owned(),
-                    url: url.to_owned(),
-                    model: model.to_owned(),
-                });
-            }
-            if !out.is_empty() {
-                return out;
+    let mut candidates = vec![config_dir().join("llm-presets.json")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("llm-presets.json"));
+        }
+    }
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Some(JsonVal::Arr(items)) = parse_json(&raw) {
+                let mut out = Vec::new();
+                for item in items {
+                    let Some(url) = item.get_str("url").map(str::trim).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let Some(model) = item.get_str("model").map(str::trim).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let name = item
+                        .get_str("name")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(model);
+                    out.push(LlmPreset {
+                        name: name.to_owned(),
+                        url: url.to_owned(),
+                        model: model.to_owned(),
+                    });
+                }
+                if !out.is_empty() {
+                    return out;
+                }
             }
         }
     }
@@ -1304,7 +1312,19 @@ impl DesktopVisionClient {
 // ============================================================================
 
 pub fn asr_token_path() -> PathBuf {
-    config_dir().join("asr-token.txt")
+    let primary = config_dir().join("asr-token.txt");
+    if primary.exists() {
+        return primary;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let portable = dir.join("asr-token.txt");
+            if portable.exists() {
+                return portable;
+            }
+        }
+    }
+    primary
 }
 
 pub fn asr_endpoint_configured(ep: &str) -> bool {
