@@ -17,6 +17,11 @@ Computer Mirror v2.0 is designed for **private encrypted overlay networks (Tails
   - In Windows Service mode (`--service` / `--session-worker`), TCP file transfers are **fail-closed**: access is refused while the host is on the `Winlogon` lock screen or has no logged-on user, and all filesystem operations execute under the active interactive user's impersonated token (`ImpersonateLoggedOnUser`), never as `NT AUTHORITY\SYSTEM`.
   - UNC paths (`\\server\share`), Win32 device namespaces (`\\.\`, `\\?\`), relative paths, `..` traversal, and symlink/NTFS junction escapes are blocked.
 
+- **Mobile/AI gateway (`mirror-mobile`)**:
+  - The VPN proxy adds the owner header to *every* request from the owner's devices, so that header alone is not proof of intent. Browser requests from another site (`Origin` not matching `Host`, or `Sec-Fetch-Site: cross-site`/`same-site`) are refused with `403`.
+  - The owner header is honored only when `Host` is an IP address, a single-label name, or a `*.ts.net` name. Behind a proxy with any other domain, sign in with the PIN.
+  - `mobile-pin.txt` is created readable by its owner only (Unix). A file without a PIN of 6 or more digits is replaced with a new PIN.
+
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability in Computer Mirror, please report it privately via **GitHub Security Advisories** ("Security" → "Report a vulnerability" on the repository) rather than opening a public issue.

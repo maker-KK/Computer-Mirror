@@ -464,7 +464,9 @@ mod tests {
             if idx % 10 == 0 {
                 continue;
             }
-            out.extend(rx.push(p, Duration::from_millis(50)));
+            // This checks loss recovery, not the deadline. With the live 50 ms budget an
+            // unoptimized build on a busy machine expired the frame and failed at random.
+            out.extend(rx.push(p, Duration::from_secs(30)));
         }
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].data, keyframe);

@@ -272,6 +272,54 @@ impl HttpRequest {
     }
 }
 
+/// Host name without port, lower-cased. `[::1]:80` becomes `[::1]`.
+fn host_name(authority: &str) -> String {
+    let a = authority.trim().to_ascii_lowercase();
+    if a.starts_with('[') {
+        return a.split_inclusive(']').next().unwrap_or("").to_owned();
+    }
+    a.split(':').next().unwrap_or("").to_owned()
+}
+
+/// True when a browser sent this request on behalf of a page from another site.
+///
+/// The VPN proxy adds the owner header to every request from the owner's devices, including
+/// ones a malicious page triggers, and browsers do not apply CORS to WebSockets. Without this
+/// check any page the owner opened could drive the mouse and keyboard. Native apps send
+/// neither `Origin` nor `Sec-Fetch-Site`, so they are unaffected.
+pub fn is_cross_site_request(req: &HttpRequest) -> bool {
+    if let Some(site) = req.header("sec-fetch-site") {
+        if site != "same-origin" && site != "none" {
+            return true;
+        }
+    }
+    let Some(origin) = req.header("origin") else {
+        return false;
+    };
+    let Some((_scheme, origin_authority)) = origin.split_once("://") else {
+        return true; // "null" and other opaque origins
+    };
+    // Names only: a TLS-terminating proxy may legitimately change the port and scheme.
+    let origin_host = host_name(origin_authority);
+    let host = req.header("host").map(host_name).unwrap_or_default();
+    origin_host.is_empty() || origin_host != host
+}
+
+/// True when `Host` names this machine or a private-VPN name, not a public domain.
+///
+/// A public domain re-pointed at 127.0.0.1 (DNS rebinding) reaches the gateway without the
+/// proxy and can then forge the owner header, so the header only counts on private names.
+fn has_private_host(req: &HttpRequest) -> bool {
+    let host = req.header("host").map(host_name).unwrap_or_default();
+    if host.is_empty() {
+        return false;
+    }
+    host.starts_with('[')
+        || host.parse::<std::net::Ipv4Addr>().is_ok()
+        || !host.contains('.')
+        || host.ends_with(".ts.net")
+}
+
 pub fn url_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -425,16 +473,17 @@ impl AuthStore {
             if trimmed.len() >= 6 && trimmed.chars().all(|c| c.is_ascii_digit()) {
                 trimmed.to_owned()
             } else {
-                generate_6digit_pin()?
+                // Save the replacement: a PIN kept only in memory is one nobody can type.
+                eprintln!(
+                    "[mirror-mobile] {} did not hold a PIN of 6 or more digits; wrote a new one",
+                    pin_file.display()
+                );
+                create_pin_file(pin_file)?
             }
         } else {
-            let generated = generate_6digit_pin()?;
-            if let Some(parent) = pin_file.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::write(pin_file, format!("{generated}\n"))?;
-            generated
+            create_pin_file(pin_file)?
         };
+        restrict_to_owner(pin_file);
         Ok(Self::from_pin(pin, pin_file.to_path_buf()))
     }
 
@@ -463,6 +512,9 @@ impl AuthStore {
         let Some(expected) = self.trusted_tailscale_login.as_deref() else {
             return false;
         };
+        if !has_private_host(req) || is_cross_site_request(req) {
+            return false;
+        }
         let Some(got) = req.header("tailscale-user-login") else {
             return false;
         };
@@ -546,6 +598,34 @@ impl AuthStore {
             }
         }
         false
+    }
+}
+
+fn create_pin_file(pin_file: &Path) -> io::Result<String> {
+    let pin = generate_6digit_pin()?;
+    if let Some(parent) = pin_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(pin_file)?.write_all(format!("{pin}\n").as_bytes())?;
+    Ok(pin)
+}
+
+/// The PIN controls this computer, so other local accounts must not read it. On Windows the
+/// default location is inside the user's own %APPDATA%, which already limits access.
+fn restrict_to_owner(_pin_file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(_pin_file, fs::Permissions::from_mode(0o600)) {
+            eprintln!("[mirror-mobile] could not restrict {}: {e}", _pin_file.display());
+        }
     }
 }
 
@@ -894,6 +974,7 @@ mod tests {
         ts_store.set_trusted_tailscale_login(Some("owner@example.com".into()));
         let mut ok_hdrs = HashMap::new();
         ok_hdrs.insert("tailscale-user-login".into(), "OWNER@example.com".into());
+        ok_hdrs.insert("host".into(), "surface.tail1234.ts.net".into());
         let ok_req = HttpRequest {
             method: "GET".into(),
             path: "/api/status".into(),
@@ -905,6 +986,7 @@ mod tests {
 
         let mut bad_hdrs = HashMap::new();
         bad_hdrs.insert("tailscale-user-login".into(), "other@example.com".into());
+        bad_hdrs.insert("host".into(), "surface.tail1234.ts.net".into());
         let bad_req = HttpRequest {
             method: "GET".into(),
             path: "/api/status".into(),
@@ -913,5 +995,76 @@ mod tests {
             body: Vec::new(),
         };
         assert!(!ts_store.is_request_authorized(&bad_req));
+    }
+
+    fn owner_request(extra: &[(&str, &str)]) -> HttpRequest {
+        let mut headers = HashMap::new();
+        headers.insert("host".to_owned(), "surface.tail1234.ts.net".to_owned());
+        headers.insert("tailscale-user-login".to_owned(), "owner@example.com".to_owned());
+        for (k, v) in extra {
+            headers.insert((*k).to_owned(), (*v).to_owned());
+        }
+        HttpRequest {
+            method: "GET".into(),
+            path: "/ws".into(),
+            query: String::new(),
+            headers,
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn owner_header_does_not_authorize_other_sites() {
+        let mut store = AuthStore::from_pin("654321".into(), PathBuf::from("unused.txt"));
+        store.set_trusted_tailscale_login(Some("owner@example.com".into()));
+
+        for ok in [
+            vec![], // native iOS/macOS client
+            vec![("origin", "https://surface.tail1234.ts.net")],
+            vec![("origin", "https://surface.tail1234.ts.net:8443"), ("host", "surface.tail1234.ts.net")],
+            vec![("sec-fetch-site", "same-origin")],
+            vec![("sec-fetch-site", "none")],
+            vec![("host", "127.0.0.1:48765"), ("origin", "http://127.0.0.1:48765")],
+            vec![("host", "[::1]:48765"), ("origin", "http://[::1]:48765")],
+            vec![("host", "surface")],
+        ] {
+            assert!(store.is_request_authorized(&owner_request(&ok)), "{ok:?}");
+        }
+        for bad in [
+            vec![("origin", "https://evil.example")],
+            vec![("origin", "https://surface.tail1234.ts.net.evil.example")],
+            vec![("origin", "https://other.tail1234.ts.net")],
+            vec![("origin", "null")],
+            vec![("sec-fetch-site", "cross-site")],
+            vec![("sec-fetch-site", "same-site")],
+            // DNS rebinding: same-origin for the browser, but not a private name.
+            vec![("host", "evil.example:48765"), ("origin", "http://evil.example:48765")],
+            vec![("host", "")],
+        ] {
+            assert!(!store.is_request_authorized(&owner_request(&bad)), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn unusable_pin_file_is_replaced_with_one_the_owner_can_read() {
+        let dir = std::env::temp_dir().join(format!("cm-pin-{}", std::process::id()));
+        let file = dir.join("mobile-pin.txt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, "my pin\n").unwrap();
+
+        let store = AuthStore::load_or_create(&file).unwrap();
+        let saved = fs::read_to_string(&file).unwrap();
+        assert!(store.verify_pin_and_issue_session(&saved).is_ok());
+
+        // A valid PIN is kept as it is.
+        fs::write(&file, "12345678\n").unwrap();
+        let kept = AuthStore::load_or_create(&file).unwrap();
+        assert!(kept.verify_pin_and_issue_session("12345678").is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
