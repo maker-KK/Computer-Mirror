@@ -162,7 +162,11 @@ fn run_rescue_cli(args: &[String]) -> i32 {
             }
         }
         Err(e) => {
-            eprintln!("[rescue] {host_name} ({ip}) {} 실패: {e}", op.label_ko());
+            if computer_mirror::i18n::is_korean() {
+                eprintln!("[rescue] {host_name} ({ip}) {} 실패: {e}", op.label());
+            } else {
+                eprintln!("[rescue] {host_name} ({ip}) {} failed: {e}", op.label());
+            }
             1
         }
     }
@@ -348,7 +352,12 @@ fn main() {
                 {
                     Some(i) => i,
                     None => {
-                        launcher::error(&format!("설정에 '{}' 대상 호스트가 없습니다.", wanted));
+                        let msg = if computer_mirror::i18n::is_korean() {
+                            format!("설정에 '{}' 대상 호스트가 없습니다.", wanted)
+                        } else {
+                            format!("Target host '{}' was not found in configuration.", wanted)
+                        };
+                        launcher::error(&msg);
                         return;
                     }
                 }
@@ -417,7 +426,12 @@ fn main() {
                     eprintln!("{e}");
                     std::process::exit(1);
                 } else {
-                    launcher::error(&format!("연결 오류가 발생했습니다.\n{e}"));
+                    let msg = if computer_mirror::i18n::is_korean() {
+                        format!("연결 오류가 발생했습니다.\n{e}")
+                    } else {
+                        format!("Connection error.\n{e}")
+                    };
+                    launcher::error(&msg);
                 }
             }
         }

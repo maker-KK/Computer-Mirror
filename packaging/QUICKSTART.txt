@@ -20,7 +20,8 @@ Any supported platform can act as EITHER a Host OR a Viewer (full 4x4 compatibil
     libxfixes3 libpulse0 libsdl2-2.0-0 libpipewire-0.3-0 libdbus-1-3 (optional: zenity).
 
 [2. Viewer Setup (Windows · macOS · Ubuntu)]
-- Windows: Launch `ComputerMirror.exe` -> click `+ 호스트 추가 (Add Host)` -> enter Host IP (+ optional PSK).
+- Windows: Launch `ComputerMirror.exe` -> click `+ Add Host` -> enter Host IP (+ optional PSK).
+- Language: Auto-detected from your OS (English default, Korean on Korean OS). Override via `[viewer] language = "en" | "ko" | "auto"` in `computer-mirror.toml` or `CM_LANG=en|ko`.
 - macOS:   Open `Computer Mirror Viewer.app` -> pick a host or click `+ Add Host`.
 - Ubuntu:  Run `./ComputerMirror` (native GTK zenity launcher or CLI prompt; or `--host <IP>`).
 - Drag & Drop files/folders directly onto the viewer window on Windows, macOS, or Ubuntu to upload!
@@ -38,7 +39,7 @@ Any supported platform can act as EITHER a Host OR a Viewer (full 4x4 compatibil
 
 [4. Out-of-Band Rescue & Remote Reboot]
 - Click the `⚡` button next to any host card in the Windows Launcher, or use the top toolbar
-  `⚡ 원격 복구 / 재부팅` submenu during a live session (and `Remote Rescue` in the Ubuntu launcher).
+  `⚡ Remote Rescue / Reboot` submenu during a live session (and `Remote Rescue` in the Ubuntu launcher).
 - CLI (Windows / macOS / Ubuntu):
     ComputerMirror --rescue status|restart|reboot|force-reboot --target <id> (or --host <ip>)
 - Remote OS reboot is opt-in (`allow_remote_reboot = true`) and fails closed unless `auth_psk` /

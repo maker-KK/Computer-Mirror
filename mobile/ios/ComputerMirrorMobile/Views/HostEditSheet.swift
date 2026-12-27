@@ -20,47 +20,51 @@ struct HostEditSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("기본 정보") {
-                    TextField("이름 (예: Surface)", text: $name)
+                Section(L10n.tr("General", "기본 정보")) {
+                    TextField(L10n.tr("Name (e.g. Desktop PC)", "이름 (예: Desktop PC)"), text: $name)
                     Picker("OS", selection: $os) {
                         ForEach(HostOS.allCases) { item in
                             Text(item.label).tag(item)
                         }
                     }
-                    TextField("Tailscale / 사설 IPv4", text: $ip)
+                    TextField(L10n.tr("Tailscale / Private IPv4", "Tailscale / 사설 IPv4"), text: $ip)
                         .keyboardType(.decimalPad)
                         .autocorrectionDisabled()
-                    TextField("LAN 보조 IPv4 (선택)", text: $lanIp)
+                    TextField(L10n.tr("Secondary LAN IPv4 (optional)", "LAN 보조 IPv4 (선택)"), text: $lanIp)
                         .keyboardType(.decimalPad)
                         .autocorrectionDisabled()
-                    TextField("비디오 UDP 포트 (기본 48760)", text: $port)
+                    TextField(L10n.tr("Video UDP Port (default 48760)", "비디오 UDP 포트 (기본 48760)"), text: $port)
                         .keyboardType(.numberPad)
                 }
 
-                Section("스트림 품질") {
-                    Picker("코덱", selection: $codec) {
+                Section(L10n.tr("Stream Quality", "스트림 품질")) {
+                    Picker(L10n.tr("Codec", "코덱"), selection: $codec) {
                         ForEach(CodecOption.allCases) { item in
                             Text(item.label).tag(item)
                         }
                     }
-                    Stepper("프레임: \(fps) fps", value: $fps, in: 15...120, step: 15)
-                    Stepper("비트레이트: \(bitrateMbps) Mbps", value: $bitrateMbps, in: 4...40, step: 1)
-                    Stepper("FEC 복구율: \(fecPercent)%", value: $fecPercent, in: 0...40, step: 5)
+                    Stepper(L10n.tr("Frame Rate: \(fps) fps", "프레임: \(fps) fps"), value: $fps, in: 15...120, step: 15)
+                    Stepper(L10n.tr("Bitrate: \(bitrateMbps) Mbps", "비트레이트: \(bitrateMbps) Mbps"), value: $bitrateMbps, in: 4...40, step: 1)
+                    Stepper(L10n.tr("FEC Parity: \(fecPercent)%", "FEC 복구율: \(fecPercent)%"), value: $fecPercent, in: 0...40, step: 5)
                 }
 
-                Section("보안 (Keychain 저장)") {
-                    SecureField("호스트 PSK 비밀번호 (선택)", text: $psk)
+                Section(L10n.tr("Security (Saved in Keychain)", "보안 (Keychain 저장)")) {
+                    SecureField(L10n.tr("Host PSK Password (optional)", "호스트 PSK 비밀번호 (선택)"), text: $psk)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
             }
-            .navigationTitle(existing == nil ? "호스트 추가" : "호스트 편집")
+            .navigationTitle(
+                existing == nil
+                    ? L10n.tr("Add Host", "호스트 추가")
+                    : L10n.tr("Edit Host", "호스트 편집")
+            )
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("취소") { dismiss() }
+                    Button(L10n.tr("Cancel", "취소")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("저장") {
+                    Button(L10n.tr("Save", "저장")) {
                         let id = existing?.id ?? UUID().uuidString.lowercased()
                         let cleanLan = lanIp.trimmingCharacters(in: .whitespacesAndNewlines)
                         let profile = HostProfile(

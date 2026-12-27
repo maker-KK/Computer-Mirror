@@ -205,7 +205,10 @@ impl HostUiController {
             curtain_hwnd: AtomicU64::new(0),
             taskbar_created_msg: taskbar_msg,
             bind_label: bind_label.clone(),
-            status_text: Mutex::new(format!("대기 중 ({bind_label})")),
+            status_text: Mutex::new(format!(
+                "{} ({bind_label})",
+                crate::i18n::tr("Idle", "대기 중")
+            )),
         });
 
         let ui_ctrl = ctrl.clone();
@@ -377,7 +380,10 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctrl: &HostUiController) {
         } else {
             MF_UNCHECKED
         };
-    let p_label = wide("원격 중 화면 검게 가리기 (긴급 해제: Ctrl+Alt+Shift+P)");
+    let p_label = wide(crate::i18n::tr(
+        "Black out host screen during remote session (Emergency dismiss: Ctrl+Alt+Shift+P)",
+        "원격 중 화면 검게 가리기 (긴급 해제: Ctrl+Alt+Shift+P)",
+    ));
     AppendMenuW(menu, p_flags, CMD_TRAY_PRIVACY as usize, p_label.as_ptr());
 
     let l_flags = MF_STRING
@@ -386,7 +392,10 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctrl: &HostUiController) {
         } else {
             MF_UNCHECKED
         };
-    let l_label = wide("원격 종료 시 Windows 자동 잠금");
+    let l_label = wide(crate::i18n::tr(
+        "Auto-lock Windows on remote disconnect",
+        "원격 종료 시 Windows 자동 잠금",
+    ));
     AppendMenuW(menu, l_flags, CMD_TRAY_LOCK as usize, l_label.as_ptr());
 
     let a_flags = MF_STRING
@@ -395,15 +404,18 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctrl: &HostUiController) {
         } else {
             MF_UNCHECKED
         };
-    let a_label = wide("원격 오디오 스트리밍 (48kHz 스테레오)");
+    let a_label = wide(crate::i18n::tr(
+        "Remote audio streaming (48 kHz stereo)",
+        "원격 오디오 스트리밍 (48kHz 스테레오)",
+    ));
     AppendMenuW(menu, a_flags, CMD_TRAY_AUDIO as usize, a_label.as_ptr());
 
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    let recv_label = wide("받은 파일 폴더 열기");
+    let recv_label = wide(crate::i18n::tr("Open received files folder", "받은 파일 폴더 열기"));
     AppendMenuW(menu, MF_STRING, CMD_TRAY_OPEN_RECV as usize, recv_label.as_ptr());
-    let log_label = wide("호스트 로그 열기");
+    let log_label = wide(crate::i18n::tr("Open host log", "호스트 로그 열기"));
     AppendMenuW(menu, MF_STRING, CMD_TRAY_OPEN_LOG as usize, log_label.as_ptr());
-    let exit_label = wide("Computer Mirror 호스트 종료");
+    let exit_label = wide(crate::i18n::tr("Quit Computer Mirror Host", "Computer Mirror 호스트 종료"));
     AppendMenuW(menu, MF_STRING, CMD_TRAY_EXIT as usize, exit_label.as_ptr());
 
     let mut pt = POINT::default();

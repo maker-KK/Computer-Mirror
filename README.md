@@ -19,6 +19,7 @@ Built directly on native OS GPU & media pipelines (**DXGI + Direct3D 11 + Media 
 - **3-Profile OpenAI-Compatible Local LLM Routing:** Switch between `smart`, `fast`, and `accurate` local LLM/VLM endpoints via CLI flags or environment variables (`CM_LLM_SMART_URL`, `CM_LLM_FAST_URL`, `CM_LLM_ACCURATE_URL`, `CM_LLM_API_KEY_FILE`, `CM_GATEWAY_URL`, `CM_ASR_ENDPOINT`).
 - **State-Tracked Safe `STOP` Kill-Switch:** Tracks the exact mouse button bitmask and keys held by the agent so hitting `STOP` never fires phantom `MOUSEEVENTF_RIGHTUP` / `WM_CONTEXTMENU` popups.
 - **Zero-PIN Private-VPN Owner Auto-Auth:** `mirror-mobile` verifies the identity header injected by your private VPN HTTPS reverse proxy against the local owner account (staying fail-closed HTTP 401 on unauthenticated access, with optional 6-digit PIN fallback).
+- **English & Korean Localization (`en` / `ko`):** Automatic OS locale detection across Windows, macOS, Ubuntu, Web, and iOS — uses Korean on Korean OS locales and defaults to English on all other systems. Override anytime via `[viewer] language = "auto" | "en" | "ko"` in `computer-mirror.toml`, `CM_LANG=en|ko`, or the in-app language switchers (Windows Launcher pill, Desktop AI Settings, Mobile Web toggle, iOS Settings, and macOS AI Settings). Voice STT/TTS (`en-US` / `ko-KR`) and AI system prompts automatically follow the active language.
 - **Native Mobile & Desktop Companions:** Includes `mirror-ai` (Windows/macOS/WebView), `mobile/macos/ComputerMirrorAI` (SwiftUI macOS app), and `mobile/ios/ComputerMirrorMobile` (native SwiftUI + Metal + Rust C-ABI `cm-ios-core` iOS app).
 
 ---
@@ -118,7 +119,7 @@ powershell -ExecutionPolicy Bypass -File packaging/build-windows.ps1 -Arch x64 -
   ```powershell
   powershell -ExecutionPolicy Bypass -File packaging/install-windows-service.ps1
   ```
-- **Viewer:** Launch `ComputerMirror.exe` and click **`+ 호스트 추가 (Add Host)`** to register any Windows, macOS, or Ubuntu host.
+- **Viewer:** Launch `ComputerMirror.exe` and click **`+ Add Host`** (or switch `EN` / `한국어` in the top-right pill) to register any Windows, macOS, or Ubuntu host.
 
 ### 2. macOS (Apple Silicon & Intel, macOS 13.0+)
 
@@ -183,6 +184,18 @@ Configuration is loaded from the first existing `computer-mirror.toml`:
 3. Windows Service config: `%ProgramData%\ComputerMirror\computer-mirror.toml` (ACL restricted to `SYSTEM` & `Administrators`)
 
 See [packaging/computer-mirror.example.toml](packaging/computer-mirror.example.toml) for all options and [SECURITY.md](SECURITY.md) for the complete security model.
+
+### Language Selection (English & Korean)
+
+Computer Mirror automatically follows your OS display language (Korean on Korean OS locales; English by default on all other locales). You can also switch languages explicitly:
+
+- **Config file (`computer-mirror.toml`):** Set `language = "auto"`, `"en"`, or `"ko"` under `[viewer]`.
+- **Environment variable:** Set `CM_LANG=en` or `CM_LANG=ko` (or `COMPUTER_MIRROR_LANG`).
+- **In-App Controls:**
+  - **Windows Launcher:** Click the top-right `EN` / `한국어` pill.
+  - **Desktop AI (`mirror-ai`):** Open **Settings → Language**.
+  - **Mobile Web (`mirror-mobile`):** Tap the `EN` / `한국어` button in the top bar or login card.
+  - **iOS (`ComputerMirrorMobile`) & macOS (`ComputerMirrorAI`):** Open **Settings → Language** (`Auto / English / 한국어`).
 
 > **Security Tip:** On multi-user machines, configure your shared PSK via `COMPUTER_MIRROR_PSK` or a restricted `computer-mirror.toml` rather than `--psk` on the command line (CLI arguments are visible in local process listings). Always run over **Tailscale / WireGuard** across untrusted networks.
 

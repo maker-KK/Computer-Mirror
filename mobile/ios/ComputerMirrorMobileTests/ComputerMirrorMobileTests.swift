@@ -45,9 +45,9 @@ final class ComputerMirrorMobileTests: XCTestCase {
     func testHostProfileCodableDefaults() throws {
         let encoded = try JSONEncoder().encode(HostProfile.defaults)
         let decoded = try JSONDecoder().decode([HostProfile].self, from: encoded)
-        XCTAssertEqual(decoded.count, 3)
-        XCTAssertEqual(decoded[0].ip, "100.64.0.10")
-        XCTAssertEqual(decoded[1].os, .linux)
+        XCTAssertEqual(decoded, HostProfile.defaults)
+        XCTAssertGreaterThanOrEqual(decoded.count, 3)
+        XCTAssertTrue(decoded.contains(where: { $0.os == .linux }))
     }
 
     func testHidKeyMapperCoversCommonKeys() {
@@ -91,5 +91,37 @@ final class ComputerMirrorMobileTests: XCTestCase {
         let qwen = AiAgentController.parseActionJson("{\"action\":\"click\",\"x\":450,\"y\":730}")
         XCTAssertEqual(qwen?.x ?? -1, 0.45, accuracy: 0.001)
         XCTAssertEqual(qwen?.y ?? -1, 0.73, accuracy: 0.001)
+    }
+
+    func testLocalizationEnglishKoreanAndBilingualVoice() {
+        XCTAssertEqual(L10n.resolve(.auto, preferredLanguages: ["en-US"]), .en)
+        XCTAssertEqual(L10n.resolve(.auto, preferredLanguages: ["ja-JP"]), .en)
+        XCTAssertEqual(L10n.resolve(.auto, preferredLanguages: ["ko-KR"]), .ko)
+        XCTAssertEqual(L10n.resolve(.en, preferredLanguages: ["ko-KR"]), .en)
+        XCTAssertEqual(L10n.resolve(.ko, preferredLanguages: ["en-US"]), .ko)
+        XCTAssertEqual(ResolvedLanguage.en.speechLocaleId, "en-US")
+        XCTAssertEqual(ResolvedLanguage.ko.speechLocaleId, "ko-KR")
+
+        // Bilingual voice stop commands
+        XCTAssertTrue(SpeechRecognizer.isVoiceStopCommand("mute mic"))
+        XCTAssertTrue(SpeechRecognizer.isVoiceStopCommand("stop listening"))
+        XCTAssertTrue(SpeechRecognizer.isVoiceStopCommand("마이크 꺼"))
+
+        // English & Korean system prompts
+        let enMac = AiAgentController.systemPrompt(for: .macos, isKorean: false)
+        XCTAssertTrue(enMac.contains("ctrl+space"))
+        XCTAssertTrue(enMac.contains("English"))
+        let koMac = AiAgentController.systemPrompt(for: .macos, isKorean: true)
+        XCTAssertTrue(koMac.contains("ctrl+space"))
+        XCTAssertTrue(koMac.contains("한국어"))
+
+        // Syncing language to Rust core updates error text cleanly
+        L10n.shared.sync(setting: .en)
+        let enErr = MirrorSessionController.validateSessionStart(ip: "bad-ip") ?? ""
+        XCTAssertTrue(enErr.contains("Invalid IPv4"), "unexpected en err: \(enErr)")
+        L10n.shared.sync(setting: .ko)
+        let koErr = MirrorSessionController.validateSessionStart(ip: "bad-ip") ?? ""
+        XCTAssertTrue(koErr.contains("IPv4"), "unexpected ko err: \(koErr)")
+        L10n.shared.sync(setting: .auto)
     }
 }

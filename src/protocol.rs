@@ -348,21 +348,33 @@ pub fn verify_hello_request(
     replay: Option<&mut crate::auth::ReplayGuard>,
 ) -> Result<HelloRequest, &'static str> {
     let Some((req, proof_opt)) = HelloRequest::decode_with_auth(pkt) else {
-        return Err("잘못된 핸드셰이크 패킷입니다.");
+        return Err(crate::i18n::tr(
+            "Invalid handshake packet.",
+            "잘못된 핸드셰이크 패킷입니다.",
+        ));
     };
     if psk.is_empty() {
         return Ok(req);
     }
     let Some(proof) = proof_opt else {
-        return Err("이 호스트는 비밀번호(PSK) 인증이 필요합니다. 호스트 편집에서 비밀번호를 입력해 주세요.");
+        return Err(crate::i18n::tr(
+            "This host requires a password (PSK). Enter the password in Edit Host.",
+            "이 호스트는 비밀번호(PSK) 인증이 필요합니다. 호스트 편집에서 비밀번호를 입력해 주세요.",
+        ));
     };
     let hdr20: [u8; 20] = pkt[0..20].try_into().unwrap();
     if !crate::auth::verify_hello(psk, &hdr20, &proof, crate::auth::unix_timestamp_secs()) {
-        return Err("호스트 비밀번호(PSK)가 일치하지 않거나 시스템 시계 오차가 너무 큽니다.");
+        return Err(crate::i18n::tr(
+            "Host password (PSK) mismatch or system clock skew is too large.",
+            "호스트 비밀번호(PSK)가 일치하지 않거나 시스템 시계 오차가 너무 큽니다.",
+        ));
     }
     if let Some(guard) = replay {
         if !guard.check_and_record(proof.salt) {
-            return Err("중복된 인증 요청(리플레이)이 거부되었습니다.");
+            return Err(crate::i18n::tr(
+                "Duplicate authentication request (replay) rejected.",
+                "중복된 인증 요청(리플레이)이 거부되었습니다.",
+            ));
         }
     }
     Ok(req)

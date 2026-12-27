@@ -28,6 +28,7 @@ audio_enabled = true              # 48 kHz stereo system audio streaming (WASAPI
 audio_codec = "pcm"               # pcm (lossless 48 kHz 16-bit) or adpcm (384 kbps low-bandwidth)
 
 [viewer]
+language = "auto"                 # UI & Voice/AI language: auto (OS locale, English default), en, ko (override: CM_LANG)
 allow_tearing = true              # D3D11 Flip-Discard immediate presentation (0 VSync wait)
 show_hud = true                   # Toggle live telemetry HUD with Ctrl+Shift+O
 show_toolbar = true               # Toggle top toolbar with F10 / Ctrl+Shift+B

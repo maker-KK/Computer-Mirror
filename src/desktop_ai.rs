@@ -38,6 +38,69 @@ pub const DESKTOP_AI_DEFAULT_PORT: u16 = 48770;
 /// via `desktop_dynamic_context_block` so local KV prefix caches hit 85%+ across turns!
 pub fn desktop_static_system_prompt(target_os: &str, hud_hint: Option<&str>) -> String {
     let os_lower = target_os.to_ascii_lowercase();
+    if !crate::i18n::is_korean() {
+        let os_hint = if os_lower.contains("mac") || os_lower.contains("darwin") {
+            "\
+Target OS is macOS. The remote control protocol maps \"ctrl\" automatically to macOS Command(⌘).
+Prefer keyboard shortcuts over pixel clicking:
+- Launch app: {\"action\":\"key\",\"key\":\"ctrl+space\"} (Spotlight) -> next step {\"action\":\"type\",\"text\":\"Chrome\\n\"}
+- Browser address bar: \"ctrl+l\", new tab: \"ctrl+t\", close tab: \"ctrl+w\", switch window: \"ctrl+tab\", copy/paste: \"ctrl+c\"/\"ctrl+v\""
+        } else if os_lower.contains("linux") || os_lower.contains("ubuntu") {
+            "\
+Target OS is Ubuntu Linux. Prefer keyboard shortcuts over pixel clicking:
+- Browser address bar: \"ctrl+l\", new tab: \"ctrl+t\", close tab: \"ctrl+w\", switch window: \"alt+tab\""
+        } else {
+            "\
+Target OS is Windows. Follow Skydive principles to choose the fastest, most accurate tool:
+1. Numbered tags [1], [2], ... drawn on the screenshot match [Active Window UI Elements] 1:1. Always prefer click_element(element_id) over guessing coordinates!
+2. If the requested app, game, or window is already in [Open Windows], switch to it immediately with focus_window!
+3. To find or open files, use search_files -> open_path instead of clicking File Explorer!
+4. Use clipboard_read / clipboard_write for clipboard tasks!
+5. Use open_url for websites and open_app (with Start Menu search) for launching apps!"
+        };
+
+        let hud_line = match hud_hint {
+            Some(h) if !h.trim().is_empty() => format!("\nNote: {h}"),
+            _ => String::new(),
+        };
+
+        return format!(
+            "\
+You are the Computer Mirror Dive AI agent controlling the user's PC quickly and accurately with full voice and multi-turn conversation awareness.
+Output EXACTLY ONE JSON object and nothing else (no markdown code fences or extra prose).
+{os_hint}{hud_line}
+Allowed actions:
+- \"click_element\": {{\"action\":\"click_element\",\"element_id\":3,\"double\":false,\"thought\":\"...\"}} (exact click on numbered UI element — highest priority!)
+- \"inspect_ui\": {{\"action\":\"inspect_ui\",\"title\":\"optional window title substring\",\"thought\":\"...\"}} (refresh UI element tree)
+- \"focus_window\": {{\"action\":\"focus_window\",\"title\":\"window title substring\",\"thought\":\"...\"}} (switch immediately to an already open window)
+- \"search_files\": {{\"action\":\"search_files\",\"query\":\"query (empty for recent files)\",\"folder\":\"downloads|desktop|documents|onedrive|all\",\"thought\":\"...\"}} (fast file search)
+- \"open_path\": {{\"action\":\"open_path\",\"path\":\"C:\\\\Users\\\\...\",\"thought\":\"...\"}} (open found file or folder)
+- \"open_url\": {{\"action\":\"open_url\",\"url\":\"https://...\",\"thought\":\"...\"}} (open URL directly)
+- \"open_app\": {{\"action\":\"open_app\",\"app\":\"chrome|msedge|notepad|calc|explorer|excel|...\",\"thought\":\"...\"}} (launch app via Start Menu search)
+- \"clipboard_read\": {{\"action\":\"clipboard_read\",\"thought\":\"...\"}}
+- \"clipboard_write\": {{\"action\":\"clipboard_write\",\"text\":\"text to copy\",\"thought\":\"...\"}}
+- \"see_screen\": {{\"action\":\"see_screen\",\"thought\":\"Checking the screen directly\"}} (request fresh screenshot when visual context is needed)
+- \"click\" / \"double_click\" / \"right_click\": {{\"action\":\"click\",\"x\":500,\"y\":500,\"thought\":\"...\"}}
+- \"drag\": {{\"action\":\"drag\",\"x\":200,\"y\":300,\"x2\":700,\"y2\":300,\"duration_ms\":350,\"thought\":\"...\"}}
+- \"key_hold\" / \"mouse_hold\" / \"mouse_move_relative\": {{\"action\":\"key_hold\",\"key\":\"w\",\"duration_ms\":600,\"thought\":\"...\"}} / {{\"action\":\"mouse_move_relative\",\"dx\":300,\"dy\":0,\"duration_ms\":150,\"thought\":\"...\"}} (auto-released on focus loss)
+- \"actions\" batch: chain timed holds/moves/drags in one turn (total <= 16s): {{\"actions\":[{{\"act\":\"key_down\",\"key\":\"w\"}},{{\"act\":\"wait\",\"ms\":500}},{{\"act\":\"key_up\",\"key\":\"w\"}}]}}
+- \"callout\" / \"annotate\": {{\"action\":\"callout\",\"x\":500,\"y\":400,\"label\":\"Key button\",\"message\":\"Concise 1-3 sentence grounded English explanation\",\"thought\":\"...\"}}
+- \"type\": {{\"action\":\"type\",\"text\":\"text to type (use \\n for Enter)\",\"thought\":\"...\"}}
+- \"key\": {{\"action\":\"key\",\"key\":\"left|right|up|down|space|enter|esc|ctrl+l|ctrl+t|win+r\",\"thought\":\"...\"}}
+- \"key_sequence\": {{\"action\":\"key_sequence\",\"keys\":[\"left\",\"left\",\"up\",\"space\"],\"thought\":\"...\"}}
+- \"scroll\": {{\"action\":\"scroll\",\"x\":500,\"y\":500,\"delta\":-360,\"thought\":\"...\"}}
+- \"wait\": {{\"action\":\"wait\",\"duration_ms\":400,\"thought\":\"...\"}}
+- \"done\": {{\"action\":\"done\",\"message\":\"Natural 1-2 sentence English report for the user\"}}
+Multi-step ledger (optional): for multi-step tasks maintain \"plan\" (2-4 goals), \"completed\", and \"next_step\", returning \"done\" only when all steps are finished on screen.
+Explanation rule: for \"what is this / explain / summarize\" questions, give a concrete, grounded 1-3 sentence English explanation of actual visible text/icons/features in callout or done.message — never empty filler like \"Done\".
+Coordinate rule: x, y for click etc. are integer coordinates normalized from top-left (0, 0) to bottom-right (1000, 1000) targeting the center of the button/icon; keep thought brief.
+Safety rule: if an app is already in [Open Windows], use focus_window instead of open_app. Only close a window (alt+f4/close) at most once when that requested app is actively focused; never close unrelated apps.
+Conversation rule:
+- Follow references to previous turns (\"open that\", \"the first file\", \"the one next to it\").
+- Reply in English (or match the user's language if they write in Korean). When finished or answering a question, immediately return \"done\" with a non-empty \"message\"."
+        );
+    }
+
     let os_hint = if os_lower.contains("mac") || os_lower.contains("darwin") {
         "\
 대상 OS는 macOS입니다. 원격 제어 프로토콜에서 \"ctrl\" 키가 macOS Command(⌘)로 자동 매핑됩니다.
@@ -109,7 +172,7 @@ pub fn desktop_dynamic_context_block(
 ) -> String {
     let mut out = String::new();
     if !open_windows.is_empty() {
-        out.push_str("\n[열려 있는 창 목록]");
+        out.push_str(crate::i18n::tr("\n[Open Windows]", "\n[열려 있는 창 목록]"));
         for w in open_windows.iter().take(12) {
             out.push_str("\n- ");
             out.push_str(w);
@@ -123,12 +186,21 @@ pub fn desktop_dynamic_context_block(
     }
     if has_screenshot {
         if has_som {
-            out.push_str("\n[화면 상태] 최신 실시간 스크린샷(Set-of-Mark 번호표 표시됨)이 첨부되어 있습니다. 보이는 번호표를 클릭하려면 click_element(element_id)를 최우선 사용하세요.");
+            out.push_str(crate::i18n::tr(
+                "\n[Screen State] Live screenshot attached (with Set-of-Mark numbered tags). Prefer click_element(element_id) for any visible tag.",
+                "\n[화면 상태] 최신 실시간 스크린샷(Set-of-Mark 번호표 표시됨)이 첨부되어 있습니다. 보이는 번호표를 클릭하려면 click_element(element_id)를 최우선 사용하세요.",
+            ));
         } else {
-            out.push_str("\n[화면 상태] 최신 실시간 스크린샷이 첨부되어 있습니다.");
+            out.push_str(crate::i18n::tr(
+                "\n[Screen State] Live screenshot is attached.",
+                "\n[화면 상태] 최신 실시간 스크린샷이 첨부되어 있습니다.",
+            ));
         }
     } else {
-        out.push_str("\n[화면 상태] 빠른 UIA 텍스트 모드입니다(스크린샷 미첨부). 게임·그림·캔버스·시각 확인이나 UI 요소 목록에 없는 버튼을 눌러야 하면 즉시 {\"action\":\"see_screen\",\"thought\":\"화면을 확인하겠습니다\"}를 반환해 실시간 화면을 요청하세요.");
+        out.push_str(crate::i18n::tr(
+            "\n[Screen State] Fast UIA text mode (no screenshot attached). For games, canvas, visual inspection, or buttons missing from the UI list, return {\"action\":\"see_screen\",\"thought\":\"Checking the screen\"} to request a live screenshot.",
+            "\n[화면 상태] 빠른 UIA 텍스트 모드입니다(스크린샷 미첨부). 게임·그림·캔버스·시각 확인이나 UI 요소 목록에 없는 버튼을 눌러야 하면 즉시 {\"action\":\"see_screen\",\"thought\":\"화면을 확인하겠습니다\"}를 반환해 실시간 화면을 요청하세요.",
+        ));
     }
     out
 }
@@ -469,8 +541,12 @@ impl ViewerBridgeClient {
     pub fn snapshot_jpeg_sized(&self, max_width: u32) -> Result<Vec<u8>, String> {
         let mw = max_width.clamp(640, 1920);
         let path = format!("/snapshot.jpg?max_width={mw}");
-        loopback_http_request(self.port, "GET", &path, &self.token, None, 4000)
-            .map_err(|e| format!("뷰어 화면 스냅샷 오류: {e}"))
+        loopback_http_request(self.port, "GET", &path, &self.token, None, 4000).map_err(|e| {
+            format!(
+                "{}: {e}",
+                crate::i18n::tr("Viewer screen snapshot error", "뷰어 화면 스냅샷 오류")
+            )
+        })
     }
 
     pub fn snapshot_jpeg(&self) -> Result<Vec<u8>, String> {
@@ -487,7 +563,12 @@ impl ViewerBridgeClient {
             Some(payload.as_bytes()),
             3000,
         )
-        .map_err(|e| format!("뷰어 입력 실행 오류: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                crate::i18n::tr("Viewer input execution error", "뷰어 입력 실행 오류")
+            )
+        })?;
         let s = String::from_utf8_lossy(&resp);
         Ok(parse_json(&s)
             .and_then(|v| v.get_str("summary").map(str::to_owned))
@@ -1030,7 +1111,10 @@ impl DesktopVisionClient {
                             let llm_ms = t0.elapsed().as_millis();
                             return Ok((trimmed.to_owned(), model.clone(), llm_ms));
                         } else {
-                            last_local_err = Some(format!("{model}: 빈 응답 또는 파싱 불가"));
+                            last_local_err = Some(format!(
+                                "{model}: {}",
+                                crate::i18n::tr("empty or unparseable response", "빈 응답 또는 파싱 불가")
+                            ));
                         }
                     }
                     Err(e) => {
@@ -1040,14 +1124,21 @@ impl DesktopVisionClient {
             }
             if cfg.gateway_url.trim().is_empty() {
                 if let Some(err) = last_local_err {
-                    return Err(format!("로컬 LLM 오류 ({err})"));
+                    return Err(format!(
+                        "{} ({err})",
+                        crate::i18n::tr("Local LLM error", "로컬 LLM 오류")
+                    ));
                 }
             }
         }
 
         // 2. Remote HTTPS Gateway fallback (zero-PIN over private VPN; optional PIN fallback if 401).
         if cfg.gateway_url.trim().is_empty() {
-            return Err("로컬 LLM 서버가 실행 중이 아니며 원격 게이트웨이 URL도 설정되지 않았습니다. 설정에서 게이트웨이 URL을 입력하거나 로컬 OpenAI 호환 서버를 실행하세요.".to_owned());
+            return Err(crate::i18n::tr(
+                "No local LLM server is running and no remote gateway URL is configured. Enter a gateway URL in Settings or start a local OpenAI-compatible server.",
+                "로컬 LLM 서버가 실행 중이 아니며 원격 게이트웨이 URL도 설정되지 않았습니다. 설정에서 게이트웨이 URL을 입력하거나 로컬 OpenAI 호환 서버를 실행하세요.",
+            )
+            .to_owned());
         }
         self.call_remote_gateway(
             &cfg.gateway_url,
@@ -1115,7 +1206,11 @@ impl DesktopVisionClient {
                 }
             } else {
                 if pin.trim().is_empty() {
-                    return Err("Tailscale 자동 인증이 거부되었습니다. 같은 Tailscale 계정에 로그인되어 있는지 확인하거나 설정에서 PIN을 입력해 주세요.".into());
+                    return Err(crate::i18n::tr(
+                        "Tailscale auto-auth was rejected. Verify you are signed into the same Tailscale account or enter the PIN in Settings.",
+                        "Tailscale 자동 인증이 거부되었습니다. 같은 Tailscale 계정에 로그인되어 있는지 확인하거나 설정에서 PIN을 입력해 주세요.",
+                    )
+                    .into());
                 }
                 let cookie = self.ensure_gateway_cookie(base, pin, true)?;
                 https_post_json(
@@ -1130,13 +1225,22 @@ impl DesktopVisionClient {
                 continue;
             }
             if !(200..=299).contains(&status) {
-                return Err(format!("게이트웨이 비전 오류 (HTTP {status}): {}", &resp_body[..resp_body.len().min(180)]));
+                return Err(format!(
+                    "{} (HTTP {status}): {}",
+                    crate::i18n::tr("Gateway vision error", "게이트웨이 비전 오류"),
+                    &resp_body[..resp_body.len().min(180)]
+                ));
             }
-            let parsed = parse_json(&resp_body)
-                .ok_or_else(|| "게이트웨이 응답 JSON 파싱 실패".to_owned())?;
+            let parsed = parse_json(&resp_body).ok_or_else(|| {
+                crate::i18n::tr("Failed to parse gateway JSON response", "게이트웨이 응답 JSON 파싱 실패")
+                    .to_owned()
+            })?;
             let content = parsed
                 .get_str("content")
-                .ok_or_else(|| "게이트웨이 응답에 content 없음".to_owned())?
+                .ok_or_else(|| {
+                    crate::i18n::tr("Gateway response missing content", "게이트웨이 응답에 content 없음")
+                        .to_owned()
+                })?
                 .trim()
                 .to_owned();
             let model = parsed
@@ -1149,7 +1253,7 @@ impl DesktopVisionClient {
                 .unwrap_or_else(|| t0.elapsed().as_millis());
             return Ok((content, model, ms));
         }
-        Err("게이트웨이 인증 실패".into())
+        Err(crate::i18n::tr("Gateway authentication failed", "게이트웨이 인증 실패").into())
     }
 
     fn ensure_gateway_cookie(
@@ -1174,7 +1278,10 @@ impl DesktopVisionClient {
             10_000,
         )?;
         if !(200..=299).contains(&status) {
-            return Err(format!("게이트웨이 6자리 PIN 로그인 실패 (HTTP {status}): {resp_body}"));
+            return Err(format!(
+                "{} (HTTP {status}): {resp_body}",
+                crate::i18n::tr("Gateway 6-digit PIN login failed", "게이트웨이 6자리 PIN 로그인 실패")
+            ));
         }
         let cookie = headers
             .iter()
@@ -1183,7 +1290,10 @@ impl DesktopVisionClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .ok_or_else(|| "게이트웨이 세션 쿠키 수신 실패".to_owned())?;
+            .ok_or_else(|| {
+                crate::i18n::tr("Failed to receive gateway session cookie", "게이트웨이 세션 쿠키 수신 실패")
+                    .to_owned()
+            })?;
         *self.gateway_cookie.lock().unwrap() = Some(cookie.clone());
         Ok(cookie)
     }
@@ -1244,9 +1354,15 @@ pub fn pcm16_to_wav_bytes(pcm16: &[u8], sample_rate: u32) -> Vec<u8> {
 
 fn parse_loopback_http_url(url: &str) -> Result<(String, u16, String), String> {
     let trimmed = url.trim();
-    let rest = trimmed
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("로컬 HTTP URL(http://127.0.0.1/localhost)만 지원합니다: {trimmed}"))?;
+    let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
+        format!(
+            "{}: {trimmed}",
+            crate::i18n::tr(
+                "Only local HTTP URLs (http://127.0.0.1/localhost) are supported",
+                "로컬 HTTP URL(http://127.0.0.1/localhost)만 지원합니다"
+            )
+        )
+    })?;
     let (host_port, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
@@ -1254,12 +1370,19 @@ fn parse_loopback_http_url(url: &str) -> Result<(String, u16, String), String> {
     let (host, port) = match host_port.rsplit_once(':') {
         Some((h, p)) => (
             h,
-            p.parse::<u16>().map_err(|_| format!("잘못된 포트: {host_port}"))?,
+            p.parse::<u16>()
+                .map_err(|_| format!("{}: {host_port}", crate::i18n::tr("Invalid port", "잘못된 포트")))?,
         ),
         None => (host_port, 80u16),
     };
     if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
-        return Err(format!("보안상 루프백 주소만 허용됩니다: {host}"));
+        return Err(format!(
+            "{}: {host}",
+            crate::i18n::tr(
+                "Only loopback addresses are allowed for security",
+                "보안상 루프백 주소만 허용됩니다"
+            )
+        ));
     }
     Ok((host_port.to_owned(), port, path.to_owned()))
 }
@@ -1269,17 +1392,32 @@ fn read_http_raw_response(stream: &mut TcpStream) -> Result<(u16, String, Vec<u8
     let mut chunk = [0u8; 4096];
     let hdr_end = loop {
         match stream.read(&mut chunk) {
-            Ok(0) => return Err("로컬 HTTP 서버가 응답 없이 종료되었습니다.".into()),
+            Ok(0) => {
+                return Err(crate::i18n::tr(
+                    "Local HTTP server closed without a response.",
+                    "로컬 HTTP 서버가 응답 없이 종료되었습니다.",
+                )
+                .into())
+            }
             Ok(n) => {
                 raw.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                     break pos;
                 }
                 if raw.len() > 64 * 1024 {
-                    return Err("HTTP 헤더가 비정상적으로 큽니다.".into());
+                    return Err(crate::i18n::tr(
+                        "HTTP header is unexpectedly large.",
+                        "HTTP 헤더가 비정상적으로 큽니다.",
+                    )
+                    .into());
                 }
             }
-            Err(e) => return Err(format!("로컬 HTTP 응답 수신 오류: {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "{}: {e}",
+                    crate::i18n::tr("Local HTTP response receive error", "로컬 HTTP 응답 수신 오류")
+                ))
+            }
         }
     };
     let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]).into_owned();
@@ -1309,7 +1447,7 @@ fn read_http_raw_response(stream: &mut TcpStream) -> Result<(u16, String, Vec<u8
                 Ok(0) => break,
                 Ok(n) => body.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => break,
-                Err(e) => return Err(format!("HTTP 본문 수신 오류: {e}")),
+                Err(e) => return Err(format!("{}: {e}", crate::i18n::tr("HTTP body read error", "HTTP 본문 수신 오류"))),
             }
         }
         body.truncate(need);
@@ -1319,7 +1457,7 @@ fn read_http_raw_response(stream: &mut TcpStream) -> Result<(u16, String, Vec<u8
                 Ok(0) => break,
                 Ok(n) => body.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => break,
-                Err(e) => return Err(format!("HTTP 본문 수신 오류: {e}")),
+                Err(e) => return Err(format!("{}: {e}", crate::i18n::tr("HTTP body read error", "HTTP 본문 수신 오류"))),
             }
         }
     }
@@ -1345,7 +1483,11 @@ pub fn transcribe_pcm16_via_openai_http(
     let (host_hdr, port, path) = parse_loopback_http_url(url)?;
     let wav = pcm16_to_wav_bytes(&pcm16[..even_len], 16_000);
     let model = env_or("CM_ASR_MODEL", "whisper-turbo");
-    let lang_clean = if lang.trim().is_empty() { "ko" } else { lang.trim() };
+    let lang_clean = if lang.trim().is_empty() {
+        crate::i18n::current_lang().code()
+    } else {
+        lang.trim()
+    };
 
     let mut rand_b = [0u8; 8];
     let _ = getrandom::fill(&mut rand_b);
@@ -1371,8 +1513,12 @@ pub fn transcribe_pcm16_via_openai_http(
 
     let t0 = Instant::now();
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-        .map_err(|e| format!("로컬 HTTP ASR 연결 실패 ({url}): {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| {
+        format!(
+            "{} ({url}): {e}",
+            crate::i18n::tr("Local HTTP ASR connection failed", "로컬 HTTP ASR 연결 실패")
+        )
+    })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(25)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_nodelay(true);
@@ -1389,13 +1535,19 @@ pub fn transcribe_pcm16_via_openai_http(
         .write_all(req_hdr.as_bytes())
         .and_then(|_| stream.write_all(&body))
         .and_then(|_| stream.flush())
-        .map_err(|e| format!("로컬 HTTP ASR 요청 전송 실패: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                crate::i18n::tr("Local HTTP ASR request failed", "로컬 HTTP ASR 요청 전송 실패")
+            )
+        })?;
 
     let (status, _hdr, resp_body) = read_http_raw_response(&mut stream)?;
     let resp_str = String::from_utf8_lossy(&resp_body);
     if !(200..300).contains(&status) {
         return Err(format!(
-            "로컬 HTTP ASR 오류 (HTTP {status}): {}",
+            "{} (HTTP {status}): {}",
+            crate::i18n::tr("Local HTTP ASR error", "로컬 HTTP ASR 오류"),
             resp_str.trim().chars().take(160).collect::<String>()
         ));
     }
@@ -1427,8 +1579,12 @@ pub fn synthesize_openai_tts_wav(
         json_escape(voice),
     );
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-        .map_err(|e| format!("로컬 TTS 연결 실패 ({url}): {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| {
+        format!(
+            "{} ({url}): {e}",
+            crate::i18n::tr("Local TTS connection failed", "로컬 TTS 연결 실패")
+        )
+    })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let req_hdr = format!(
@@ -1443,14 +1599,27 @@ pub fn synthesize_openai_tts_wav(
         .write_all(req_hdr.as_bytes())
         .and_then(|_| stream.write_all(payload.as_bytes()))
         .and_then(|_| stream.flush())
-        .map_err(|e| format!("로컬 TTS 요청 전송 실패: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                crate::i18n::tr("Local TTS request failed", "로컬 TTS 요청 전송 실패")
+            )
+        })?;
     let (status, _hdr, body) = read_http_raw_response(&mut stream)?;
     if !(200..300).contains(&status) {
         let msg = String::from_utf8_lossy(&body);
-        return Err(format!("로컬 TTS 오류 (HTTP {status}): {}", msg.chars().take(120).collect::<String>()));
+        return Err(format!(
+            "{} (HTTP {status}): {}",
+            crate::i18n::tr("Local TTS error", "로컬 TTS 오류"),
+            msg.chars().take(120).collect::<String>()
+        ));
     }
     if !body.starts_with(b"RIFF") {
-        return Err("로컬 TTS 응답이 유효한 RIFF WAV가 아닙니다.".into());
+        return Err(crate::i18n::tr(
+            "Local TTS response is not a valid RIFF WAV.",
+            "로컬 TTS 응답이 유효한 RIFF WAV가 아닙니다.",
+        )
+        .into());
     }
     Ok(body)
 }
@@ -1606,7 +1775,13 @@ pub fn transcribe_pcm16_via_zgx_asr(
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "ZGX Qwen3-ASR 토큰 파일(asr-token.txt)이 없습니다.".to_owned())?;
+        .ok_or_else(|| {
+            crate::i18n::tr(
+                "Missing ASR token file (asr-token.txt).",
+                "ZGX Qwen3-ASR 토큰 파일(asr-token.txt)이 없습니다.",
+            )
+            .to_owned()
+        })?;
 
     let even_len = pcm16.len() & !1;
     if even_len < 640 {
@@ -1617,9 +1792,13 @@ pub fn transcribe_pcm16_via_zgx_asr(
     let ep = endpoint.trim();
     let addr: SocketAddr = ep
         .parse()
-        .map_err(|_| format!("잘못된 ASR 주소: {ep}"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-        .map_err(|e| format!("ZGX ASR 연결 실패 ({ep}): {e}"))?;
+        .map_err(|_| format!("{}: {ep}", crate::i18n::tr("Invalid ASR address", "잘못된 ASR 주소")))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| {
+        format!(
+            "{} ({ep}): {e}",
+            crate::i18n::tr("ASR connection failed", "ZGX ASR 연결 실패")
+        )
+    })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_nodelay(true);
@@ -1636,18 +1815,24 @@ pub fn transcribe_pcm16_via_zgx_asr(
          Sec-WebSocket-Version: 13\r\n\
          Authorization: Bearer {token}\r\n\r\n"
     );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("ZGX ASR 핸드셰이크 송신 실패: {e}"))?;
+    stream.write_all(req.as_bytes()).map_err(|e| {
+        format!(
+            "{}: {e}",
+            crate::i18n::tr("ASR handshake send failed", "ZGX ASR 핸드셰이크 송신 실패")
+        )
+    })?;
     stream.flush().ok();
 
     // Read HTTP upgrade headers byte-by-byte so the TCP stream stays aligned at WebSocket frame 0.
     let mut hdr = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
     while hdr.len() < 4096 {
-        stream
-            .read_exact(&mut byte)
-            .map_err(|e| format!("ZGX ASR 핸드셰이크 응답 오류: {e}"))?;
+        stream.read_exact(&mut byte).map_err(|e| {
+            format!(
+                "{}: {e}",
+                crate::i18n::tr("ASR handshake response error", "ZGX ASR 핸드셰이크 응답 오류")
+            )
+        })?;
         hdr.push(byte[0]);
         if hdr.ends_with(b"\r\n\r\n") {
             break;
@@ -1656,18 +1841,30 @@ pub fn transcribe_pcm16_via_zgx_asr(
     let hdr_str = String::from_utf8_lossy(&hdr);
     let status_line = hdr_str.lines().next().unwrap_or("");
     if !status_line.contains(" 101 ") {
-        return Err(format!("ZGX ASR WebSocket 업그레이드 거부: {status_line}"));
+        return Err(format!(
+            "{}: {status_line}",
+            crate::i18n::tr("ASR WebSocket upgrade rejected", "ZGX ASR WebSocket 업그레이드 거부")
+        ));
     }
 
     let t0 = Instant::now();
-    let lang_clean = if lang.trim().is_empty() { "ko" } else { lang.trim() };
+    let lang_clean = if lang.trim().is_empty() {
+        crate::i18n::current_lang().code()
+    } else {
+        lang.trim()
+    };
     let start_msg = format!(
         "{{\"type\":\"start\",\"sample_rate\":16000,\"lang\":\"{}\",\"mode\":\"oneshot\"}}",
         json_escape(lang_clean)
     );
     stream
         .write_all(&encode_ws_client_frame(0x1, start_msg.as_bytes()))
-        .map_err(|e| format!("ZGX ASR start 전송 실패: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                crate::i18n::tr("ASR start send failed", "ZGX ASR start 전송 실패")
+            )
+        })?;
     stream.flush().ok();
 
     // Wait for `ready`
@@ -1678,7 +1875,9 @@ pub fn transcribe_pcm16_via_zgx_asr(
                     match v.get_str("type").unwrap_or("") {
                         "ready" => break,
                         "error" => {
-                            let msg = v.get_str("message").unwrap_or("ASR 준비 오류");
+                            let msg = v
+                                .get_str("message")
+                                .unwrap_or(crate::i18n::tr("ASR ready error", "ASR 준비 오류"));
                             return Err(msg.to_owned());
                         }
                         _ => {}
@@ -1689,10 +1888,19 @@ pub fn transcribe_pcm16_via_zgx_asr(
                 let _ = stream.write_all(&encode_ws_client_frame(0xA, &p));
             }
             Ok(Some(WsFrame::Close)) | Ok(None) => {
-                return Err("ZGX ASR 연결이 준비 전 종료되었습니다.".into());
+                return Err(crate::i18n::tr(
+                    "ASR connection closed before ready.",
+                    "ZGX ASR 연결이 준비 전 종료되었습니다.",
+                )
+                .into());
             }
             Ok(_) => {}
-            Err(e) => return Err(format!("ZGX ASR ready 대기 오류: {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "{}: {e}",
+                    crate::i18n::tr("ASR ready wait error", "ZGX ASR ready 대기 오류")
+                ))
+            }
         }
     }
 
@@ -1700,11 +1908,21 @@ pub fn transcribe_pcm16_via_zgx_asr(
     for chunk in audio.chunks(32 * 1024) {
         stream
             .write_all(&encode_ws_client_frame(0x2, chunk))
-            .map_err(|e| format!("ZGX ASR 오디오 전송 실패: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    crate::i18n::tr("ASR audio send failed", "ZGX ASR 오디오 전송 실패")
+                )
+            })?;
     }
     stream
         .write_all(&encode_ws_client_frame(0x1, b"{\"type\":\"end\"}"))
-        .map_err(|e| format!("ZGX ASR end 전송 실패: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                crate::i18n::tr("ASR end send failed", "ZGX ASR end 전송 실패")
+            )
+        })?;
     stream.flush().ok();
 
     let mut final_text = String::new();
@@ -1724,7 +1942,10 @@ pub fn transcribe_pcm16_via_zgx_asr(
                         }
                         "done" => break,
                         "error" => {
-                            let msg = v.get_str("message").unwrap_or("ASR 전사 오류");
+                            let msg = v.get_str("message").unwrap_or(crate::i18n::tr(
+                                "ASR transcription error",
+                                "ASR 전사 오류",
+                            ));
                             return Err(msg.to_owned());
                         }
                         _ => {}
@@ -1736,7 +1957,12 @@ pub fn transcribe_pcm16_via_zgx_asr(
             }
             Ok(Some(WsFrame::Close)) | Ok(None) => break,
             Ok(_) => {}
-            Err(e) => return Err(format!("ZGX ASR 응답 수신 오류: {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "{}: {e}",
+                    crate::i18n::tr("ASR response receive error", "ZGX ASR 응답 수신 오류")
+                ))
+            }
         }
     }
     let _ = stream.write_all(&encode_ws_client_frame(0x8, &[]));
@@ -2353,7 +2579,7 @@ pub mod local_win {
     pub fn focus_window_by_title(query: &str) -> Result<String, String> {
         let q = query.trim();
         if q.is_empty() {
-            return Err("창 제목이 비어 있습니다.".into());
+            return Err(crate::i18n::tr("Window title is empty.", "창 제목이 비어 있습니다.").into());
         }
         struct FindCtx {
             q: String,
@@ -2388,9 +2614,16 @@ pub mod local_win {
         if let Some((hwnd, matched_title)) = ctx.found_active.or(ctx.found_minimized) {
             force_foreground(hwnd);
             thread::sleep(Duration::from_millis(120));
-            Ok(format!("창 전환: {matched_title}"))
+            Ok(format!(
+                "{}: {matched_title}",
+                crate::i18n::tr("Switched window", "창 전환")
+            ))
         } else {
-            Err(format!("'{query}' 제목의 열린 창을 찾지 못했습니다."))
+            Err(if crate::i18n::is_korean() {
+                format!("'{query}' 제목의 열린 창을 찾지 못했습니다.")
+            } else {
+                format!("No open window matching '{query}' was found.")
+            })
         }
     }
 
@@ -2443,7 +2676,7 @@ pub mod local_win {
     fn open_allowed_app(raw: &str, prefer_existing: bool) -> Result<String, String> {
         let key = raw.trim().to_ascii_lowercase();
         if key.is_empty() {
-            return Err("실행할 앱 이름이 비어 있습니다.".into());
+            return Err(crate::i18n::tr("App name is empty.", "실행할 앱 이름이 비어 있습니다.").into());
         }
         // Map common bilingual app names before existing-window check and Start Menu `.lnk` search.
         let alias_key = match key.as_str() {
@@ -2456,12 +2689,25 @@ pub mod local_win {
             other => other,
         };
         if prefer_existing {
+            fn strip_title(m: &str) -> &str {
+                m.strip_prefix("창 전환: ")
+                    .or_else(|| m.strip_prefix("Switched window: "))
+                    .unwrap_or(m)
+            }
             if let Ok(msg) = focus_window_by_title(raw) {
-                return Ok(format!("이미 열린 창으로 전환: {}", msg.strip_prefix("창 전환: ").unwrap_or(&msg)));
+                return Ok(format!(
+                    "{}: {}",
+                    crate::i18n::tr("Switched to open window", "이미 열린 창으로 전환"),
+                    strip_title(&msg)
+                ));
             }
             if alias_key != key {
                 if let Ok(msg) = focus_window_by_title(alias_key) {
-                    return Ok(format!("이미 열린 창으로 전환: {}", msg.strip_prefix("창 전환: ").unwrap_or(&msg)));
+                    return Ok(format!(
+                        "{}: {}",
+                        crate::i18n::tr("Switched to open window", "이미 열린 창으로 전환"),
+                        strip_title(&msg)
+                    ));
                 }
             }
         }
@@ -2488,17 +2734,24 @@ pub mod local_win {
             shell_open(target)?;
             thread::sleep(Duration::from_millis(450));
             let _ = get_target_non_ai_hwnd();
-            return Ok(format!("앱 실행: {target}"));
+            return Ok(format!("{}: {target}", crate::i18n::tr("Launched app", "앱 실행")));
         }
 
         if let Some((lnk_name, lnk_path)) = find_start_menu_shortcut(alias_key) {
             shell_open(&lnk_path.to_string_lossy())?;
             thread::sleep(Duration::from_millis(450));
             let _ = get_target_non_ai_hwnd();
-            return Ok(format!("시작 메뉴 앱 실행: {lnk_name}"));
+            return Ok(format!(
+                "{}: {lnk_name}",
+                crate::i18n::tr("Launched Start Menu app", "시작 메뉴 앱 실행")
+            ));
         }
 
-        Err(format!("'{raw}' 앱을 찾지 못했습니다."))
+        Err(if crate::i18n::is_korean() {
+            format!("'{raw}' 앱을 찾지 못했습니다.")
+        } else {
+            format!("App '{raw}' was not found.")
+        })
     }
 
     fn find_start_menu_shortcut(query_lower: &str) -> Option<(String, PathBuf)> {
@@ -2592,17 +2845,33 @@ pub mod local_win {
     impl UiaSnapshot {
         pub fn format_for_prompt(&self) -> String {
             if self.elements.is_empty() {
-                return format!(
-                    "[활성 창 UI 요소] 창 \"{}\"에서 UIA 요소를 찾지 못했습니다 (캔버스/게임 창일 수 있음 — see_screen 권장).",
-                    self.window_title
-                );
+                return if crate::i18n::is_korean() {
+                    format!(
+                        "[활성 창 UI 요소] 창 \"{}\"에서 UIA 요소를 찾지 못했습니다 (캔버스/게임 창일 수 있음 — see_screen 권장).",
+                        self.window_title
+                    )
+                } else {
+                    format!(
+                        "[Active Window UI Elements] No UIA elements found in \"{}\" (may be a canvas/game — use see_screen).",
+                        self.window_title
+                    )
+                };
             }
-            let mut out = format!(
-                "[활성 창 UI 요소 ({}개, {}ms) — 창: \"{}\"]",
-                self.elements.len(),
-                self.elapsed_ms,
-                self.window_title
-            );
+            let mut out = if crate::i18n::is_korean() {
+                format!(
+                    "[활성 창 UI 요소 ({}개, {}ms) — 창: \"{}\"]",
+                    self.elements.len(),
+                    self.elapsed_ms,
+                    self.window_title
+                )
+            } else {
+                format!(
+                    "[Active Window UI Elements ({} items, {}ms) — Window: \"{}\"]",
+                    self.elements.len(),
+                    self.elapsed_ms,
+                    self.window_title
+                )
+            };
             for el in &self.elements {
                 let gx = (el.nx * 1000.0).round() as i32;
                 let gy = (el.ny * 1000.0).round() as i32;
@@ -2785,17 +3054,27 @@ while ($null -ne ($line = $reader.ReadLine())) {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| format!("UIA 워커 시작 실패: {e}"))?;
-        let stdin = child.stdin.take().ok_or("UIA stdin 없음")?;
-        let stdout_raw = child.stdout.take().ok_or("UIA stdout 없음")?;
+            .map_err(|e| format!("{}: {e}", crate::i18n::tr("Failed to start UIA worker", "UIA 워커 시작 실패")))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| crate::i18n::tr("Missing UIA stdin", "UIA stdin 없음"))?;
+        let stdout_raw = child
+            .stdout
+            .take()
+            .ok_or_else(|| crate::i18n::tr("Missing UIA stdout", "UIA stdout 없음"))?;
         let mut stdout = BufReader::new(stdout_raw);
         let mut ready = String::new();
         stdout
             .read_line(&mut ready)
-            .map_err(|e| format!("UIA READY 대기 실패: {e}"))?;
+            .map_err(|e| format!("{}: {e}", crate::i18n::tr("Failed waiting for UIA READY", "UIA READY 대기 실패")))?;
         if !ready.trim().contains("READY") {
             let _ = child.kill();
-            return Err(format!("UIA 워커 초기화 응답 오류: {}", ready.trim()));
+            return Err(format!(
+                "{}: {}",
+                crate::i18n::tr("Invalid UIA worker init response", "UIA 워커 초기화 응답 오류"),
+                ready.trim()
+            ));
         }
         Ok(UiaWorkerProc {
             child,
@@ -2851,7 +3130,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
             let _ = focus_window_by_title(t)?;
         }
         let Some((hwnd, fallback_title)) = get_target_non_ai_hwnd() else {
-            return Err("활성 대상 창을 찾지 못했습니다.".into());
+            return Err(crate::i18n::tr("No active target window found.", "활성 대상 창을 찾지 못했습니다.").into());
         };
         let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
         let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
@@ -2878,14 +3157,21 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 let _ = dead.child.wait();
             }
             if attempt == 1 {
-                return Err("UIA 워커 통신 실패".into());
+                return Err(crate::i18n::tr("UIA worker communication failed", "UIA 워커 통신 실패").into());
             }
         }
 
-        let v = parse_json(line.trim())
-            .ok_or_else(|| format!("UIA 응답 JSON 파싱 실패: {}", &line[..line.len().min(120)]))?;
+        let v = parse_json(line.trim()).ok_or_else(|| {
+            format!(
+                "{}: {}",
+                crate::i18n::tr("Failed to parse UIA JSON response", "UIA 응답 JSON 파싱 실패"),
+                &line[..line.len().min(120)]
+            )
+        })?;
         if !v.get_bool("ok").unwrap_or(false) {
-            let err = v.get_str("err").unwrap_or("UIA 스캔 실패");
+            let err = v
+                .get_str("err")
+                .unwrap_or(crate::i18n::tr("UIA scan failed", "UIA 스캔 실패"));
             return Err(err.to_owned());
         }
 
@@ -2942,7 +3228,11 @@ while ($null -ne ($line = $reader.ReadLine())) {
             .find(|e| e.id == element_id)
             .cloned()
             .ok_or_else(|| {
-                format!("UI 요소 #{element_id}를 찾지 못했습니다. inspect_ui로 먼저 갱신하세요.")
+                if crate::i18n::is_korean() {
+                    format!("UI 요소 #{element_id}를 찾지 못했습니다. inspect_ui로 먼저 갱신하세요.")
+                } else {
+                    format!("UI element #{element_id} not found. Run inspect_ui first to refresh.")
+                }
             })?;
 
         ensure_non_ai_foreground();
@@ -2961,21 +3251,33 @@ while ($null -ne ($line = $reader.ReadLine())) {
             }
         }
         if !sent_click {
-            return Err("[실패 · UIPI 권한 차단] 관리자 권한 창에는 입력이 차단되었습니다. 관리자 권한으로 실행하거나 일반 창을 선택해 주세요.".into());
+            return Err(crate::i18n::tr(
+                "[FAIL · UIPI Blocked] Input to an elevated administrator window was blocked. Run as Administrator or choose a standard window.",
+                "[실패 · UIPI 권한 차단] 관리자 권한 창에는 입력이 차단되었습니다. 관리자 권한으로 실행하거나 일반 창을 선택해 주세요.",
+            )
+            .into());
         }
         thread::sleep(Duration::from_millis(45));
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_null() && !is_ignored_hwnd(fg, &hwnd_title(fg), true) {
             LAST_TARGET_HWND.store(fg as usize, Ordering::Release);
         }
-        let kind = if double { "더블클릭" } else { "클릭" };
+        let kind = if double {
+            crate::i18n::tr("double-click", "더블클릭")
+        } else {
+            crate::i18n::tr("click", "클릭")
+        };
         let label = if el.name.is_empty() {
             el.control_type.clone()
         } else {
             el.name.clone()
         };
         Ok((
-            format!("요소 #{} \"{}\" {} ({},{})", el.id, label, kind, el.px, el.py),
+            if crate::i18n::is_korean() {
+                format!("요소 #{} \"{}\" {} ({},{})", el.id, label, kind, el.px, el.py)
+            } else {
+                format!("Element #{} \"{}\" {} ({},{})", el.id, label, kind, el.px, el.py)
+            },
             el.nx,
             el.ny,
         ))
@@ -3021,7 +3323,11 @@ while ($null -ne ($line = $reader.ReadLine())) {
             }
         }
         if roots.is_empty() {
-            return Err("검색할 사용자 폴더를 찾지 못했습니다.".into());
+            return Err(crate::i18n::tr(
+                "No user folders found to search.",
+                "검색할 사용자 폴더를 찾지 못했습니다.",
+            )
+            .into());
         }
 
         let q_lower = query.trim().to_ascii_lowercase();
@@ -3066,14 +3372,26 @@ while ($null -ne ($line = $reader.ReadLine())) {
 
         hits.sort_by(|a, b| b.0.cmp(&a.0));
         if hits.is_empty() {
-            return Ok(format!(
-                "파일 검색 결과 없음 (검색어: '{}', 폴더: '{}')",
-                query,
-                if folder.is_empty() { "전체" } else { folder }
-            ));
+            return Ok(if crate::i18n::is_korean() {
+                format!(
+                    "파일 검색 결과 없음 (검색어: '{}', 폴더: '{}')",
+                    query,
+                    if folder.is_empty() { "전체" } else { folder }
+                )
+            } else {
+                format!(
+                    "No file search results (query: '{}', folder: '{}')",
+                    query,
+                    if folder.is_empty() { "all" } else { folder }
+                )
+            });
         }
 
-        let mut out = format!("파일 검색 결과 (상위 {}건):", hits.len().min(8));
+        let mut out = if crate::i18n::is_korean() {
+            format!("파일 검색 결과 (상위 {}건):", hits.len().min(8))
+        } else {
+            format!("File search results (top {}):", hits.len().min(8))
+        };
         for (i, (_, sz, p)) in hits.iter().take(8).enumerate() {
             let sz_str = if *sz >= 1024 * 1024 {
                 format!("{:.1}MB", *sz as f64 / (1024.0 * 1024.0))
@@ -3090,7 +3408,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
     pub fn open_local_path(raw: &str) -> Result<String, String> {
         let trimmed = raw.trim().trim_matches('"');
         if trimmed.is_empty() {
-            return Err("열 경로가 비어 있습니다.".into());
+            return Err(crate::i18n::tr("Path to open is empty.", "열 경로가 비어 있습니다.").into());
         }
         let expanded = if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
             let home = std::env::var("USERPROFILE").unwrap_or_default();
@@ -3099,7 +3417,11 @@ while ($null -ne ($line = $reader.ReadLine())) {
             PathBuf::from(trimmed)
         };
         if !expanded.exists() {
-            return Err(format!("경로가 존재하지 않습니다: {}", expanded.display()));
+            return Err(format!(
+                "{}: {}",
+                crate::i18n::tr("Path does not exist", "경로가 존재하지 않습니다"),
+                expanded.display()
+            ));
         }
         let canon = fs::canonicalize(&expanded).unwrap_or(expanded);
         let canon_str = canon.to_string_lossy();
@@ -3114,7 +3436,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
             || clean_lower.starts_with(r"d:\")
             || clean_lower.starts_with(r"e:\");
         if !allowed_root {
-            return Err(format!("보안상 허용되지 않은 경로입니다: {clean}"));
+            return Err(format!(
+                "{}: {clean}",
+                crate::i18n::tr("Path is not allowed for security reasons", "보안상 허용되지 않은 경로입니다")
+            ));
         }
         if Path::new(clean).is_file() {
             if let Some(ext) = Path::new(clean).extension().and_then(|e| e.to_str()) {
@@ -3123,13 +3448,17 @@ while ($null -ne ($line = $reader.ReadLine())) {
                     el.as_str(),
                     "bat" | "cmd" | "ps1" | "vbs" | "js" | "jse" | "wsf" | "hta" | "reg" | "scr" | "msi"
                 ) {
-                    return Err(format!("보안상 스크립트/설치 파일(.{el}) 직접 실행은 차단됩니다."));
+                    return Err(if crate::i18n::is_korean() {
+                        format!("보안상 스크립트/설치 파일(.{el}) 직접 실행은 차단됩니다.")
+                    } else {
+                        format!("Direct execution of script/installer (.{el}) is blocked for security.")
+                    });
                 }
             }
         }
         shell_open(clean)?;
         thread::sleep(Duration::from_millis(320));
-        Ok(format!("열기 완료: {clean}"))
+        Ok(format!("{}: {clean}", crate::i18n::tr("Opened", "열기 완료")))
     }
 
     pub fn clipboard_read_text() -> String {
@@ -3137,22 +3466,29 @@ while ($null -ne ($line = $reader.ReadLine())) {
             Some(p) if p.format == ClipboardFormat::Utf8Text => {
                 let s = String::from_utf8_lossy(&p.data).into_owned();
                 let clipped: String = s.chars().take(1200).collect();
-                format!("클립보드 텍스트: {clipped}")
+                format!("{}: {clipped}", crate::i18n::tr("Clipboard text", "클립보드 텍스트"))
             }
-            Some(_) => "클립보드에 이미지가 들어 있습니다.".into(),
-            None => "클립보드가 비어 있습니다.".into(),
+            Some(_) => crate::i18n::tr("Clipboard contains an image.", "클립보드에 이미지가 들어 있습니다.").into(),
+            None => crate::i18n::tr("Clipboard is empty.", "클립보드가 비어 있습니다.").into(),
         }
     }
 
     pub fn clipboard_write_text(text: &str) -> Result<String, String> {
         if text.is_empty() {
-            return Err("클립보드에 복사할 텍스트가 비어 있습니다.".into());
+            return Err(crate::i18n::tr(
+                "Text to copy to clipboard is empty.",
+                "클립보드에 복사할 텍스트가 비어 있습니다.",
+            )
+            .into());
         }
         if crate::win_clipboard::write_clipboard(ClipboardFormat::Utf8Text, text.as_bytes()) {
             let preview: String = text.chars().take(60).collect();
-            Ok(format!("클립보드 복사 완료: \"{preview}\""))
+            Ok(format!(
+                "{}: \"{preview}\"",
+                crate::i18n::tr("Copied to clipboard", "클립보드 복사 완료")
+            ))
         } else {
-            Err("클립보드 쓰기에 실패했습니다.".into())
+            Err(crate::i18n::tr("Failed to write to clipboard.", "클립보드 쓰기에 실패했습니다.").into())
         }
     }
 
@@ -3698,11 +4034,17 @@ while ($null -ne ($line = $reader.ReadLine())) {
 
         // Pass UTF-8 text via base64 env/arg (zero quoting or code-injection risk!)
         let b64 = crate::mobile_ws::base64_encode(clean.as_bytes());
+        let has_hangul = clean.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+        let voice_pattern = if has_hangul || crate::i18n::is_korean() {
+            "ko*"
+        } else {
+            "en*"
+        };
         let ps_script = format!(
             "Add-Type -AssemblyName System.Speech; \
              $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-             $ko = $s.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Culture.Name -like 'ko*' }} | Select-Object -First 1; \
-             if ($ko) {{ $s.SelectVoice($ko.VoiceInfo.Name) }}; \
+             $v = $s.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Culture.Name -like '{voice_pattern}' }} | Select-Object -First 1; \
+             if ($v) {{ $s.SelectVoice($v.VoiceInfo.Name) }}; \
              $s.Rate = 1; \
              $txt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')); \
              $s.Speak($txt)"
@@ -3715,7 +4057,12 @@ while ($null -ne ($line = $reader.ReadLine())) {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| format!("Windows TTS 실행 실패: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    crate::i18n::tr("Windows TTS launch failed", "Windows TTS 실행 실패")
+                )
+            })?;
 
         let pid = child.id();
         *TTS_CHILD.lock().unwrap() = Some(child);
@@ -3763,15 +4110,19 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let dx = (act.x.clamp(0.0, 1.0) * 65535.0).round() as i32;
         let dy = (act.y.clamp(0.0, 1.0) * 65535.0).round() as i32;
         let prefix_fail = |e: String| -> String {
-            if e.starts_with("[실패") {
+            if e.starts_with("[실패") || e.starts_with("[FAIL") {
                 e
             } else {
-                format!("[실패] {e}")
+                format!("{} {e}", crate::i18n::tr("[FAIL]", "[실패]"))
             }
         };
         let uipi_err = || -> (String, Option<(f64, f64)>) {
             (
-                "[실패 · UIPI 권한 차단] Windows 권한 제한으로 이 창에 입력할 수 없습니다.".into(),
+                crate::i18n::tr(
+                    "[FAIL · UIPI Blocked] Windows privilege isolation blocked input to this window.",
+                    "[실패 · UIPI 권한 차단] Windows 권한 제한으로 이 창에 입력할 수 없습니다.",
+                )
+                .into(),
                 None,
             )
         };
@@ -3782,7 +4133,14 @@ while ($null -ne ($line = $reader.ReadLine())) {
                     Ok((msg, nx, ny)) => (msg, Some((nx, ny))),
                     Err(e) => (prefix_fail(e), None),
                 },
-                None => ("[실패] click_element에 element_id가 없습니다.".into(), None),
+                None => (
+                    crate::i18n::tr(
+                        "[FAIL] click_element is missing element_id.",
+                        "[실패] click_element에 element_id가 없습니다.",
+                    )
+                    .into(),
+                    None,
+                ),
             },
             "inspect_ui" => {
                 let title_opt = if act.title.trim().is_empty() {
@@ -3792,7 +4150,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 };
                 match inspect_active_window_uia(title_opt) {
                     Ok(snap) => (snap.format_for_prompt(), None),
-                    Err(e) => (prefix_fail(format!("UI 스캔 실패: {e}")), None),
+                    Err(e) => (
+                        prefix_fail(format!("{}: {e}", crate::i18n::tr("UI scan failed", "UI 스캔 실패"))),
+                        None,
+                    ),
                 }
             }
             "search_files" => match search_user_files(&act.query, &act.folder) {
@@ -3818,12 +4179,19 @@ while ($null -ne ($line = $reader.ReadLine())) {
                     match shell_open(u) {
                         Ok(()) => {
                             thread::sleep(Duration::from_millis(450));
-                            (format!("URL 열기: {u}"), None)
+                            (format!("{}: {u}", crate::i18n::tr("Opened URL", "URL 열기")), None)
                         }
                         Err(e) => (prefix_fail(e), None),
                     }
                 } else {
-                    ("[실패] 허용되지 않은 URL 형식입니다 (http/https만 허용)".into(), None)
+                    (
+                        crate::i18n::tr(
+                            "[FAIL] Disallowed URL scheme (only http/https allowed)",
+                            "[실패] 허용되지 않은 URL 형식입니다 (http/https만 허용)",
+                        )
+                        .into(),
+                        None,
+                    )
                 }
             }
             "open_app" => match open_allowed_app(&act.app, prefer_existing_app) {
@@ -3835,7 +4203,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 if !ok {
                     return uipi_err();
                 }
-                (format!("이동 ({:.2}, {:.2})", act.x, act.y), Some((act.x, act.y)))
+                (
+                    format!("{} ({:.2}, {:.2})", crate::i18n::tr("Move", "이동"), act.x, act.y),
+                    Some((act.x, act.y)),
+                )
             }
             "click" => {
                 let m = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
@@ -3851,7 +4222,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 if !fg.is_null() && !is_ignored_hwnd(fg, &hwnd_title(fg), true) {
                     LAST_TARGET_HWND.store(fg as usize, Ordering::Release);
                 }
-                (format!("클릭 ({:.2}, {:.2})", act.x, act.y), Some((act.x, act.y)))
+                (
+                    format!("{} ({:.2}, {:.2})", crate::i18n::tr("Click", "클릭"), act.x, act.y),
+                    Some((act.x, act.y)),
+                )
             }
             "double_click" => {
                 let mut any_sent = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
@@ -3864,7 +4238,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 if !any_sent {
                     return uipi_err();
                 }
-                (format!("더블클릭 ({:.2}, {:.2})", act.x, act.y), Some((act.x, act.y)))
+                (
+                    format!("{} ({:.2}, {:.2})", crate::i18n::tr("Double-click", "더블클릭"), act.x, act.y),
+                    Some((act.x, act.y)),
+                )
             }
             "right_click" => {
                 let m = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
@@ -3875,7 +4252,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 if !(m || d || u) {
                     return uipi_err();
                 }
-                (format!("우클릭 ({:.2}, {:.2})", act.x, act.y), Some((act.x, act.y)))
+                (
+                    format!("{} ({:.2}, {:.2})", crate::i18n::tr("Right-click", "우클릭"), act.x, act.y),
+                    Some((act.x, act.y)),
+                )
             }
             "scroll" => {
                 let m = send_mouse(dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, 0);
@@ -3884,7 +4264,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 if !(m || w) {
                     return uipi_err();
                 }
-                (format!("스크롤 ({d})"), Some((act.x, act.y)))
+                (format!("{} ({d})", crate::i18n::tr("Scroll", "스크롤")), Some((act.x, act.y)))
             }
             "type" => {
                 ensure_non_ai_foreground();
@@ -3912,7 +4292,14 @@ while ($null -ne ($line = $reader.ReadLine())) {
                         if !(cd || vd || vu || cu) {
                             return uipi_err();
                         }
-                        return (format!("붙여넣기 입력 ({char_count}자)"), None);
+                        return (
+                            if crate::i18n::is_korean() {
+                                format!("붙여넣기 입력 ({char_count}자)")
+                            } else {
+                                format!("Pasted text ({char_count} chars)")
+                            },
+                            None,
+                        );
                     }
                 }
                 let mut any_attempted = false;
@@ -3943,7 +4330,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 if any_attempted && !any_sent {
                     return uipi_err();
                 }
-                (format!("입력: {}", act.text.replace('\n', "↵")), None)
+                (
+                    format!("{}: {}", crate::i18n::tr("Type", "입력"), act.text.replace('\n', "↵")),
+                    None,
+                )
             }
             "key" | "hotkey" | "press" => {
                 ensure_non_ai_foreground();
@@ -3959,7 +4349,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 if any_attempted && !any_sent {
                     return uipi_err();
                 }
-                (format!("키 입력: {}", act.key), None)
+                (format!("{}: {}", crate::i18n::tr("Key", "키 입력"), act.key), None)
             }
             "key_sequence" => {
                 ensure_non_ai_foreground();
@@ -3978,7 +4368,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 if any_attempted && !any_sent {
                     return uipi_err();
                 }
-                (format!("연속 키: {}", act.keys.join(" → ")), None)
+                (
+                    format!("{}: {}", crate::i18n::tr("Key sequence", "연속 키"), act.keys.join(" → ")),
+                    None,
+                )
             }
             a if crate::gestures::is_gesture_action(a) => {
                 let dummy_abort = std::sync::atomic::AtomicBool::new(false);
@@ -3989,7 +4382,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
             }
             "wait" => {
                 thread::sleep(Duration::from_millis(500));
-                ("대기".into(), None)
+                (crate::i18n::tr("Wait", "대기").into(), None)
             }
             _ => (act.message.clone(), None),
         }
@@ -4156,16 +4549,16 @@ mod tests {
     #[test]
     fn open_local_path_blocks_scripts_and_system_dirs() {
         let err1 = local_win::open_local_path(r"C:\Windows\System32\cmd.exe").unwrap_err();
-        assert!(err1.contains("허용되지 않은"));
+        assert!(err1.contains("허용되지 않은") || err1.contains("not allowed"));
         let err2 = local_win::open_local_path(r"C:\nonexistent_file_xyz_999.txt").unwrap_err();
-        assert!(err2.contains("존재하지 않습니다"));
+        assert!(err2.contains("존재하지 않습니다") || err2.contains("does not exist"));
     }
 
     #[cfg(windows)]
     #[test]
     fn search_user_files_scans_quickly() {
         let res = local_win::search_user_files("", "downloads").unwrap();
-        assert!(res.contains("파일 검색 결과"));
+        assert!(res.contains("파일 검색 결과") || res.contains("file search results") || res.contains("File search results"));
     }
 
     #[cfg(windows)]

@@ -1,4 +1,5 @@
 use computer_mirror::config::{AppConfig, CodecChoice, HostTarget};
+use computer_mirror::i18n::{is_korean, set_lang_setting, tr};
 use computer_mirror::rescue::{
     format_status_report, probe_rescue_status, send_rescue_with_fallback, RescueOp, RescueStatus,
 };
@@ -34,6 +35,7 @@ const EDIT_BTN_BASE: u32 = 400;
 const DEL_BTN_BASE: u32 = 600;
 const BTN_ADD_HOST: u32 = 900;
 const BTN_AI_DIVE: u32 = 901;
+const BTN_LANG_TOGGLE: u32 = 902;
 const MAX_VISIBLE_TARGETS: usize = 8;
 
 const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
@@ -79,6 +81,7 @@ enum PendingUiAction {
     Delete(usize),
     Rescue(usize),
     LaunchAiDive,
+    ToggleLanguage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +296,24 @@ unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT, state: &LauncherState) {
         return;
     }
 
+    if id == BTN_LANG_TOGGLE {
+        c.panel(
+            (0, 0, 64, 36),
+            if pressed { 0xdfe8f8 } else { 0xffffff },
+            if focused { 0x365ed4 } else { 0xcbd3dc },
+            9,
+        );
+        c.label_aligned(
+            tr("한국어", "EN"),
+            (0, 0, 64, 36),
+            12,
+            700,
+            0x275acf,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        return;
+    }
+
     if id == BTN_ADD_HOST {
         c.panel(
             (0, 0, 496, 42),
@@ -301,7 +322,7 @@ unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT, state: &LauncherState) {
             9,
         );
         c.label_aligned(
-            "+ 호스트 추가 (Add Host)",
+            tr("+ Add Host", "+ 호스트 추가 (Add Host)"),
             (0, 0, 496, 42),
             14,
             700,
@@ -432,7 +453,7 @@ unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT, state: &LauncherState) {
         HostBadge::RescueOnly(_ms) => {
             c.panel((252, 12, 86, 22), 0xfff4e0, 0xe8b566, 11);
             c.label_aligned(
-                "⚡ 복구가능",
+                tr("⚡ Rescue", "⚡ 복구가능"),
                 (252, 12, 86, 22),
                 11,
                 700,
@@ -443,7 +464,7 @@ unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT, state: &LauncherState) {
         HostBadge::Offline => {
             c.panel((256, 12, 80, 22), 0xf1f3f5, 0xd8dee4, 11);
             c.label_aligned(
-                "대기 중",
+                tr("Offline", "대기 중"),
                 (256, 12, 80, 22),
                 11,
                 400,
@@ -486,11 +507,19 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 700,
                 0x34569d,
             );
-            c.label("내 컴퓨터", (22, 36, 260, 44), 26, 700, 0x172c45);
-            let count_text = if total_count > visible_count {
-                format!("기기 {visible_count}/{total_count}대")
+            c.label(tr("My Computers", "내 컴퓨터"), (22, 36, 260, 44), 26, 700, 0x172c45);
+            let count_text = if is_korean() {
+                if total_count > visible_count {
+                    format!("기기 {visible_count}/{total_count}대")
+                } else {
+                    format!("기기 {total_count}대")
+                }
+            } else if total_count > visible_count {
+                format!("{visible_count}/{total_count} devices")
+            } else if total_count == 1 {
+                "1 device".to_owned()
             } else {
-                format!("기기 {total_count}대")
+                format!("{total_count} devices")
             };
             c.label_aligned(
                 &count_text,
@@ -504,7 +533,7 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let add_btn_y = if visible_count == 0 {
                 c.panel((24, 92, 496, 114), 0xffffff, 0xd3dce6, 12);
                 c.label_aligned(
-                    "등록된 원격 호스트가 없습니다",
+                    tr("No remote hosts registered", "등록된 원격 호스트가 없습니다"),
                     (40, 112, 464, 28),
                     16,
                     700,
@@ -512,7 +541,10 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
                 c.label_aligned(
-                    "호스트 PC에서 ComputerMirrorHost를 실행한 뒤\n아래 [+ 호스트 추가] 버튼으로 IP를 등록해 주세요.",
+                    tr(
+                        "Run ComputerMirrorHost on your remote PC,\nthen click [+ Add Host] below to enter its IP.",
+                        "호스트 PC에서 ComputerMirrorHost를 실행한 뒤\n아래 [+ 호스트 추가] 버튼으로 IP를 등록해 주세요.",
+                    ),
                     (40, 144, 464, 44),
                     12,
                     400,
@@ -526,7 +558,10 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
 
             let foot_y = add_btn_y + 52;
             c.label(
-                "↑ ↓ 선택 · Enter 연결 · ⚡ 복구/재부팅 · ✎ 편집 · ✕ 삭제",
+                tr(
+                    "↑ ↓ Select · Enter Connect · ⚡ Rescue/Reboot · ✎ Edit · ✕ Delete",
+                    "↑ ↓ 선택 · Enter 연결 · ⚡ 복구/재부팅 · ✎ 편집 · ✕ 삭제",
+                ),
                 (24, foot_y, 496, 22),
                 11,
                 400,
@@ -563,6 +598,11 @@ unsafe extern "system" fn events(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             if id == BTN_AI_DIVE {
                 *(*ptr).pending_action.lock().unwrap() = Some(PendingUiAction::LaunchAiDive);
+                PostMessageW(w, WM_APP_ACTION, 0, 0);
+                return 0;
+            }
+            if id == BTN_LANG_TOGGLE {
+                *(*ptr).pending_action.lock().unwrap() = Some(PendingUiAction::ToggleLanguage);
                 PostMessageW(w, WM_APP_ACTION, 0, 0);
                 return 0;
             }
@@ -641,7 +681,7 @@ unsafe fn editor_try_build_target(
 ) -> Option<HostTarget> {
     let name = get_ctrl_text_trimmed(dlg, ED_NAME);
     if name.is_empty() {
-        error_owned(dlg, "호스트 이름을 입력해 주세요.");
+        error_owned(dlg, tr("Please enter a host name.", "호스트 이름을 입력해 주세요."));
         if IsWindow(dlg) != 0 {
             SetFocus(GetDlgItem(dlg, ED_NAME));
         }
@@ -659,7 +699,10 @@ unsafe fn editor_try_build_target(
     let Ok(ip) = ip_text.parse::<Ipv4Addr>() else {
         error_owned(
             dlg,
-            "올바른 IPv4 주소를 입력해 주세요.\n예: 100.64.0.10 또는 192.168.1.50",
+            tr(
+                "Please enter a valid IPv4 address.\nExample: 100.64.0.10 or 192.168.1.50",
+                "올바른 IPv4 주소를 입력해 주세요.\n예: 100.64.0.10 또는 192.168.1.50",
+            ),
         );
         if IsWindow(dlg) != 0 {
             SetFocus(GetDlgItem(dlg, ED_IP));
@@ -676,7 +719,10 @@ unsafe fn editor_try_build_target(
             Err(_) => {
                 error_owned(
                     dlg,
-                    "LAN 직결 IP 형식이 올바르지 않습니다.\n비워두거나 올바른 IPv4 주소를 입력해 주세요.",
+                    tr(
+                        "Invalid direct LAN IP format.\nLeave it blank or enter a valid IPv4 address.",
+                        "LAN 직결 IP 형식이 올바르지 않습니다.\n비워두거나 올바른 IPv4 주소를 입력해 주세요.",
+                    ),
                 );
                 if IsWindow(dlg) != 0 {
                     SetFocus(GetDlgItem(dlg, ED_LAN_IP));
@@ -690,7 +736,13 @@ unsafe fn editor_try_build_target(
     let port = match port_text.parse::<u16>() {
         Ok(p) if (1024..=65532).contains(&p) => p,
         _ => {
-            error_owned(dlg, "포트는 1024~65532 범위의 숫자로 입력해 주세요.");
+            error_owned(
+                dlg,
+                tr(
+                    "Port must be a number between 1024 and 65532.",
+                    "포트는 1024~65532 범위의 숫자로 입력해 주세요.",
+                ),
+            );
             if IsWindow(dlg) != 0 {
                 SetFocus(GetDlgItem(dlg, ED_PORT));
             }
@@ -891,9 +943,9 @@ unsafe fn show_host_editor_modal(
     let y = raw_y.clamp(work.top, (work.bottom - wh).max(work.top));
 
     let title = if existing.is_some() {
-        "호스트 편집 · Computer Mirror"
+        tr("Edit Host · Computer Mirror", "호스트 편집 · Computer Mirror")
     } else {
-        "새 호스트 추가 · Computer Mirror"
+        tr("Add New Host · Computer Mirror", "새 호스트 추가 · Computer Mirror")
     };
 
     // Pass cloned Rc pointer for WM_CREATE -> owned by window until WM_NCDESTROY.
@@ -972,10 +1024,10 @@ unsafe fn show_host_editor_modal(
     let cur_br = existing.map(|t| t.bitrate_mbps).unwrap_or(20).to_string();
     let cur_psk = existing.map(|t| t.auth_psk.as_str()).unwrap_or("");
 
-    add_label("호스트 이름 (Name)", 20, 18, 130, 22);
+    add_label(tr("Host Name", "호스트 이름 (Name)"), 20, 18, 130, 22);
     let h_name = add_edit(ED_NAME, cur_name, 160, 14, 248, 26, 0);
 
-    add_label("운영체제 (OS)", 20, 56, 130, 22);
+    add_label(tr("Operating System", "운영체제 (OS)"), 20, 56, 130, 22);
     let h_os = CreateWindowExW(
         0,
         wide("COMBOBOX").as_ptr(),
@@ -1006,22 +1058,25 @@ unsafe fn show_host_editor_modal(
     }
     SendMessageW(h_os, CB_SETCURSEL, selected_idx, 0);
 
-    add_label("호스트 IP (필수)", 20, 96, 130, 22);
+    add_label(tr("Host IP (Required)", "호스트 IP (필수)"), 20, 96, 130, 22);
     add_edit(ED_IP, &cur_ip, 160, 92, 248, 26, 0);
 
-    add_label("LAN 직결 IP (선택)", 20, 134, 130, 22);
+    add_label(tr("Direct LAN IP (Opt.)", "LAN 직결 IP (선택)"), 20, 134, 130, 22);
     add_edit(ED_LAN_IP, &cur_lan, 160, 130, 248, 26, 0);
 
-    add_label("포트 / FPS / Mbps", 20, 174, 130, 22);
+    add_label(tr("Port / FPS / Mbps", "포트 / FPS / Mbps"), 20, 174, 130, 22);
     add_edit(ED_PORT, &cur_port, 160, 170, 92, 26, ES_NUMBER as u32);
     add_edit(ED_FPS, &cur_fps, 262, 170, 66, 26, ES_NUMBER as u32);
     add_edit(ED_BITRATE, &cur_br, 338, 170, 70, 26, ES_NUMBER as u32);
 
-    add_label("비밀번호 PSK (선택)", 20, 214, 130, 22);
+    add_label(tr("Password PSK (Opt.)", "비밀번호 PSK (선택)"), 20, 214, 130, 22);
     add_edit(ED_PSK, cur_psk, 160, 210, 248, 26, ES_PASSWORD as u32);
 
     add_label(
-        "호스트에 auth_psk가 설정된 경우에만 비밀번호를 입력해 주세요. (HMAC-SHA256)",
+        tr(
+            "Enter a password only if auth_psk is configured on the host. (HMAC-SHA256)",
+            "호스트에 auth_psk가 설정된 경우에만 비밀번호를 입력해 주세요. (HMAC-SHA256)",
+        ),
         20,
         248,
         390,
@@ -1031,7 +1086,7 @@ unsafe fn show_host_editor_modal(
     let h_save = CreateWindowExW(
         0,
         wide("BUTTON").as_ptr(),
-        wide("저장").as_ptr(),
+        wide(tr("Save", "저장")).as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
         scale(214, dpi),
         scale(298, dpi),
@@ -1047,7 +1102,7 @@ unsafe fn show_host_editor_modal(
     let h_cancel = CreateWindowExW(
         0,
         wide("BUTTON").as_ptr(),
-        wide("취소").as_ptr(),
+        wide(tr("Cancel", "취소")).as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
         scale(316, dpi),
         scale(298, dpi),
@@ -1150,6 +1205,13 @@ fn persist_targets_cleanly(targets: &[HostTarget], cfg_path: Option<&Path>) -> s
     Ok(())
 }
 
+fn persist_language_cleanly(lang_code: &str, cfg_path: Option<&Path>) -> std::io::Result<()> {
+    let mut disk_cfg = AppConfig::load_file_only(cfg_path);
+    disk_cfg.language = lang_code.to_owned();
+    disk_cfg.save(cfg_path)?;
+    Ok(())
+}
+
 unsafe fn show_launcher_rescue_menu(
     hwnd: HWND,
     row_idx: usize,
@@ -1163,21 +1225,33 @@ unsafe fn show_launcher_rescue_menu(
     let items: &[(u32, Option<&str>)] = &[
         (
             CMD_LAUNCHER_RESCUE_STATUS,
-            Some("🔍 호스트 상태 진단 (Rescue Ping)"),
+            Some(tr(
+                "🔍 Host Status Diagnostics (Rescue Ping)",
+                "🔍 호스트 상태 진단 (Rescue Ping)",
+            )),
         ),
         (0, None),
         (
             CMD_LAUNCHER_RESCUE_RESTART,
-            Some("🔄 호스트 재시작 (빠른 복구 · 작업 유지)"),
+            Some(tr(
+                "🔄 Restart Host (Quick Recovery · Keep Apps)",
+                "🔄 호스트 재시작 (빠른 복구 · 작업 유지)",
+            )),
         ),
         (0, None),
         (
             CMD_LAUNCHER_RESCUE_REBOOT,
-            Some("⏻ 원격 OS 재부팅 (안전 재부팅)"),
+            Some(tr(
+                "⏻ Remote OS Reboot (Graceful)",
+                "⏻ 원격 OS 재부팅 (안전 재부팅)",
+            )),
         ),
         (
             CMD_LAUNCHER_RESCUE_FORCE_REBOOT,
-            Some("⚡ 원격 OS 강제 재부팅 (먹통/프리징 시)"),
+            Some(tr(
+                "⚡ Remote OS Force Reboot (When Frozen)",
+                "⚡ 원격 OS 강제 재부팅 (먹통/프리징 시)",
+            )),
         ),
     ];
     for &(id, label) in items {
@@ -1223,27 +1297,48 @@ unsafe fn show_launcher_rescue_menu(
     if op.is_mutating() {
         let (title, prompt, icon) = match op {
             RescueOp::RestartHost => (
-                "호스트 재시작 확인",
-                format!(
-                    "'{}' ({})의 ComputerMirrorHost 워커를 원격 재시작할까요?\n\n열려 있는 OS 프로그램은 유지되며 2~5초 뒤 다시 연결할 수 있습니다.",
-                    target.name, target.ip
-                ),
+                tr("Confirm Host Restart", "호스트 재시작 확인"),
+                if is_korean() {
+                    format!(
+                        "'{}' ({})의 ComputerMirrorHost 워커를 원격 재시작할까요?\n\n열려 있는 OS 프로그램은 유지되며 2~5초 뒤 다시 연결할 수 있습니다.",
+                        target.name, target.ip
+                    )
+                } else {
+                    format!(
+                        "Remotely restart ComputerMirrorHost on '{}' ({})?\n\nOpen apps will stay running and you can reconnect in 2–5 seconds.",
+                        target.name, target.ip
+                    )
+                },
                 MB_ICONQUESTION,
             ),
             RescueOp::RebootGraceful => (
-                "원격 OS 재부팅 확인",
-                format!(
-                    "'{}' ({}) PC를 원격으로 재부팅할까요?\n\n저장하지 않은 작업은 손실될 수 있으며, 부팅 완료(약 30~90초) 후 다시 접속할 수 있습니다.",
-                    target.name, target.ip
-                ),
+                tr("Confirm Remote OS Reboot", "원격 OS 재부팅 확인"),
+                if is_korean() {
+                    format!(
+                        "'{}' ({}) PC를 원격으로 재부팅할까요?\n\n저장하지 않은 작업은 손실될 수 있으며, 부팅 완료(약 30~90초) 후 다시 접속할 수 있습니다.",
+                        target.name, target.ip
+                    )
+                } else {
+                    format!(
+                        "Remotely reboot '{}' ({})?\n\nUnsaved work may be lost. You can reconnect once booting finishes (about 30–90 seconds).",
+                        target.name, target.ip
+                    )
+                },
                 MB_ICONWARNING,
             ),
             RescueOp::RebootForce => (
-                "원격 OS 강제 재부팅 경고",
-                format!(
-                    "'{}' ({}) PC를 지금 즉시 강제 재부팅할까요?\n\n[주의] 응답 없는 앱/CUDA 작업을 기다리지 않고 즉시 재부팅합니다.\n저장되지 않은 모든 작업이 손실됩니다. 계속하시겠습니까?",
-                    target.name, target.ip
-                ),
+                tr("Remote Force Reboot Warning", "원격 OS 강제 재부팅 경고"),
+                if is_korean() {
+                    format!(
+                        "'{}' ({}) PC를 지금 즉시 강제 재부팅할까요?\n\n[주의] 응답 없는 앱/CUDA 작업을 기다리지 않고 즉시 재부팅합니다.\n저장되지 않은 모든 작업이 손실됩니다. 계속하시겠습니까?",
+                        target.name, target.ip
+                    )
+                } else {
+                    format!(
+                        "Force-reboot '{}' ({}) immediately?\n\n[Warning] Reboots immediately without waiting for unresponsive apps or GPU jobs.\nAll unsaved work will be lost. Continue?",
+                        target.name, target.ip
+                    )
+                },
                 MB_ICONWARNING,
             ),
             RescueOp::StatusPing => unreachable!(),
@@ -1280,58 +1375,85 @@ unsafe fn show_launcher_rescue_menu(
                 MessageBoxW(
                     hwnd,
                     wide(&body).as_ptr(),
-                    wide("호스트 상태 진단 (Out-of-Band Rescue)").as_ptr(),
+                    wide(tr(
+                        "Host Status Diagnostics (Out-of-Band Rescue)",
+                        "호스트 상태 진단 (Out-of-Band Rescue)",
+                    ))
+                    .as_ptr(),
                     MB_OK | icon,
                 );
             } else if resp.status == RescueStatus::Ok {
                 let extra = match op {
-                    RescueOp::RestartHost => "\n\n2~5초 뒤 호스트 카드가 온라인으로 바뀌면 다시 연결해 주세요.",
-                    RescueOp::RebootGraceful | RescueOp::RebootForce => {
-                        "\n\n부팅이 완료되면(약 30~90초) 호스트 카드가 자동으로 온라인 표시됩니다."
-                    }
+                    RescueOp::RestartHost => tr(
+                        "\n\nReconnect once the host card turns online in 2–5 seconds.",
+                        "\n\n2~5초 뒤 호스트 카드가 온라인으로 바뀌면 다시 연결해 주세요.",
+                    ),
+                    RescueOp::RebootGraceful | RescueOp::RebootForce => tr(
+                        "\n\nThe host card will show online automatically after reboot (30–90 seconds).",
+                        "\n\n부팅이 완료되면(약 30~90초) 호스트 카드가 자동으로 온라인 표시됩니다.",
+                    ),
                     RescueOp::StatusPing => "",
                 };
-                let body = format!(
-                    "{} 명령이 '{}' ({})에 정상 전달되었습니다. (RTT {rtt_ms} ms)\n\n응답: {}{extra}",
-                    op.label_ko(),
-                    target.name,
-                    used_ip,
-                    resp.message
-                );
+                let body = if is_korean() {
+                    format!(
+                        "{} 명령이 '{}' ({})에 정상 전달되었습니다. (RTT {rtt_ms} ms)\n\n응답: {}{extra}",
+                        op.label(),
+                        target.name,
+                        used_ip,
+                        resp.message
+                    )
+                } else {
+                    format!(
+                        "{} command sent to '{}' ({}). (RTT {rtt_ms} ms)\n\nResponse: {}{extra}",
+                        op.label(),
+                        target.name,
+                        used_ip,
+                        resp.message
+                    )
+                };
                 MessageBoxW(
                     hwnd,
                     wide(&body).as_ptr(),
-                    wide("원격 복구 명령 전달 완료").as_ptr(),
+                    wide(tr("Remote Rescue Sent", "원격 복구 명령 전달 완료")).as_ptr(),
                     MB_OK | MB_ICONINFORMATION,
                 );
             } else {
-                let body = format!(
-                    "'{}' ({})에서 {} 요청이 거부되었습니다.\n\n상태: {:?} ({})\n사유: {}",
-                    target.name,
-                    used_ip,
-                    op.label_ko(),
-                    resp.status,
-                    resp.status.label_ko(),
-                    resp.message
-                );
+                let body = if is_korean() {
+                    format!(
+                        "'{}' ({})에서 {} 요청이 거부되었습니다.\n\n상태: {:?} ({})\n사유: {}",
+                        target.name,
+                        used_ip,
+                        op.label(),
+                        resp.status,
+                        resp.status.label(),
+                        resp.message
+                    )
+                } else {
+                    format!(
+                        "{} request was rejected by '{}' ({}).\n\nStatus: {:?} ({})\nReason: {}",
+                        op.label(),
+                        target.name,
+                        used_ip,
+                        resp.status,
+                        resp.status.label(),
+                        resp.message
+                    )
+                };
                 MessageBoxW(
                     hwnd,
                     wide(&body).as_ptr(),
-                    wide("원격 복구 거부됨").as_ptr(),
+                    wide(tr("Remote Rescue Rejected", "원격 복구 거부됨")).as_ptr(),
                     MB_OK | MB_ICONWARNING,
                 );
             }
         }
         Err(e) => {
-            error_owned(
-                hwnd,
-                &format!(
-                    "'{}' ({}) {} 실패:\n\n{e}",
-                    target.name,
-                    target.ip,
-                    op.label_ko()
-                ),
-            );
+            let msg = if is_korean() {
+                format!("'{}' ({}) {} 실패:\n\n{e}", target.name, target.ip, op.label())
+            } else {
+                format!("{} failed for '{}' ({}):\n\n{e}", op.label(), target.name, target.ip)
+            };
+            error_owned(hwnd, &msg);
         }
     }
 }
@@ -1437,7 +1559,7 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
             CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("복구").as_ptr(),
+                wide(tr("Rescue", "복구")).as_ptr(),
                 WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
                 scale(396, dpi),
                 scale(y_pos + 18, dpi),
@@ -1451,7 +1573,7 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
             CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("편집").as_ptr(),
+                wide(tr("Edit", "편집")).as_ptr(),
                 WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
                 scale(440, dpi),
                 scale(y_pos + 18, dpi),
@@ -1465,7 +1587,7 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
             CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("삭제").as_ptr(),
+                wide(tr("Delete", "삭제")).as_ptr(),
                 WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
                 scale(484, dpi),
                 scale(y_pos + 18, dpi),
@@ -1477,6 +1599,21 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                 null(),
             );
         }
+
+        CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(tr("Language", "언어")).as_ptr(),
+            WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+            scale(296, dpi),
+            scale(42, dpi),
+            scale(64, dpi),
+            scale(36, dpi),
+            hwnd,
+            BTN_LANG_TOGGLE as _,
+            instance,
+            null(),
+        );
 
         CreateWindowExW(
             0,
@@ -1496,7 +1633,7 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
         CreateWindowExW(
             0,
             wide("BUTTON").as_ptr(),
-            wide("+ 호스트 추가").as_ptr(),
+            wide(tr("+ Add Host", "+ 호스트 추가")).as_ptr(),
             WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
             scale(24, dpi),
             scale(add_btn_y, dpi),
@@ -1594,19 +1731,28 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                 match action {
                     Some(PendingUiAction::Add) => {
                         if remote_indices.len() >= MAX_VISIBLE_TARGETS {
-                            error_owned(
-                                hwnd,
-                                &format!(
+                            let msg = if is_korean() {
+                                format!(
                                     "런처에는 최대 {MAX_VISIBLE_TARGETS}대까지 호스트를 표시할 수 있습니다.\n기존 호스트를 삭제하거나 computer-mirror.toml에서 관리해 주세요."
-                                ),
-                            );
+                                )
+                            } else {
+                                format!(
+                                    "The launcher can display up to {MAX_VISIBLE_TARGETS} hosts.\nDelete an existing host or manage entries in computer-mirror.toml."
+                                )
+                            };
+                            error_owned(hwnd, &msg);
                         } else if let Some(mut new_t) =
                             show_host_editor_modal(hwnd, None, cfg.video_port, cfg.codec)
                         {
                             new_t.id = slugify_id(&new_t.name, &cfg.targets);
                             cfg.targets.push(new_t);
                             if let Err(e) = persist_targets_cleanly(&cfg.targets, cfg_path) {
-                                error_owned(hwnd, &format!("설정 저장 실패:\n{e}"));
+                                let msg = if is_korean() {
+                                    format!("설정 저장 실패:\n{e}")
+                                } else {
+                                    format!("Failed to save settings:\n{e}")
+                                };
+                                error_owned(hwnd, &msg);
                             }
                             if IsWindow(hwnd) != 0 {
                                 reload_requested = true;
@@ -1626,7 +1772,12 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                                     cfg.targets[idx] = updated;
                                     if let Err(e) = persist_targets_cleanly(&cfg.targets, cfg_path)
                                     {
-                                        error_owned(hwnd, &format!("설정 저장 실패:\n{e}"));
+                                        let msg = if is_korean() {
+                                            format!("설정 저장 실패:\n{e}")
+                                        } else {
+                                            format!("Failed to save settings:\n{e}")
+                                        };
+                                        error_owned(hwnd, &msg);
                                     }
                                     if IsWindow(hwnd) != 0 {
                                         reload_requested = true;
@@ -1639,21 +1790,33 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                     Some(PendingUiAction::Delete(row_idx)) => {
                         if let Some(&idx) = visible_indices.get(row_idx) {
                             if let Some(target) = cfg.targets.get(idx) {
-                                let prompt = format!(
-                                    "'{}' ({}) 호스트를 목록에서 삭제할까요?",
-                                    target.name, target.ip
-                                );
+                                let prompt = if is_korean() {
+                                    format!(
+                                        "'{}' ({}) 호스트를 목록에서 삭제할까요?",
+                                        target.name, target.ip
+                                    )
+                                } else {
+                                    format!(
+                                        "Remove host '{}' ({}) from the list?",
+                                        target.name, target.ip
+                                    )
+                                };
                                 let res = MessageBoxW(
                                     hwnd,
                                     wide(&prompt).as_ptr(),
-                                    wide("호스트 삭제").as_ptr(),
+                                    wide(tr("Delete Host", "호스트 삭제")).as_ptr(),
                                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                                 );
                                 if res == IDYES {
                                     cfg.targets.remove(idx);
                                     if let Err(e) = persist_targets_cleanly(&cfg.targets, cfg_path)
                                     {
-                                        error_owned(hwnd, &format!("설정 저장 실패:\n{e}"));
+                                        let msg = if is_korean() {
+                                            format!("설정 저장 실패:\n{e}")
+                                        } else {
+                                            format!("Failed to save settings:\n{e}")
+                                        };
+                                        error_owned(hwnd, &msg);
                                     }
                                     if IsWindow(hwnd) != 0 {
                                         reload_requested = true;
@@ -1661,6 +1824,16 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                                     }
                                 }
                             }
+                        }
+                    }
+                    Some(PendingUiAction::ToggleLanguage) => {
+                        let next_code = if is_korean() { "en" } else { "ko" };
+                        set_lang_setting(next_code);
+                        cfg.language = next_code.to_owned();
+                        let _ = persist_language_cleanly(next_code, cfg_path);
+                        if IsWindow(hwnd) != 0 {
+                            reload_requested = true;
+                            DestroyWindow(hwnd);
                         }
                     }
                     Some(PendingUiAction::Rescue(row_idx)) => {
@@ -1746,7 +1919,8 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
                             || (id >= EDIT_BTN_BASE && id < EDIT_BTN_BASE + count)
                             || (id >= DEL_BTN_BASE && id < DEL_BTN_BASE + count)
                             || id == BTN_ADD_HOST
-                            || id == BTN_AI_DIVE =>
+                            || id == BTN_AI_DIVE
+                            || id == BTN_LANG_TOGGLE =>
                     {
                         SendMessageW(hwnd, WM_COMMAND, id as usize, 0);
                         continue;

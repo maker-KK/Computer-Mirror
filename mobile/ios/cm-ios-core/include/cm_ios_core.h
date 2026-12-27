@@ -73,6 +73,9 @@ typedef struct CmIosTelemetry {
     char status_line[128];
 } CmIosTelemetry;
 
+/// Sets the active Rust core language ("auto", "en", or "ko") for status and error messages.
+void cm_ios_set_lang(const char *lang_code);
+
 /// Probes host reachability via UDP CtrlOp::ProbeReq. Returns RTT in ms (>= 1) or -1 on failure.
 int32_t cm_ios_probe_rtt(const char *ip, uint16_t video_port, uint32_t timeout_ms);
 

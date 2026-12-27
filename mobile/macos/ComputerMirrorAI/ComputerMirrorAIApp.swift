@@ -9,6 +9,57 @@ import Speech
 import SwiftUI
 import UniformTypeIdentifiers
 
+// MARK: - Localization (English + Korean)
+
+enum MacAppLanguage: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case en = "en"
+    case ko = "ko"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return MacL10n.tr("Auto (System)", "자동 (시스템 언어)")
+        case .en: return "English"
+        case .ko: return "한국어 (Korean)"
+        }
+    }
+}
+
+enum MacL10n {
+    private static let key = "cm_mac_language_v1"
+
+    static var setting: MacAppLanguage {
+        get {
+            if let raw = UserDefaults.standard.string(forKey: key),
+               let parsed = MacAppLanguage(rawValue: raw) {
+                return parsed
+            }
+            return .auto
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: key)
+        }
+    }
+
+    static var isKorean: Bool {
+        switch setting {
+        case .en: return false
+        case .ko: return true
+        case .auto:
+            let first = Locale.preferredLanguages.first?.lowercased() ?? "en"
+            return first.hasPrefix("ko")
+        }
+    }
+
+    static var speechLocaleId: String { isKorean ? "ko-KR" : "en-US" }
+
+    static func tr(_ en: String, _ ko: String) -> String {
+        isKorean ? ko : en
+    }
+}
+
 // MARK: - Keychain Helper (macOS)
 
 enum MacKeychain {
@@ -60,9 +111,9 @@ enum MacAiProfile: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .smart: return "🧠 스마트"
-        case .fast: return "⚡ 초고속"
-        case .accurate: return "🎯 정밀"
+        case .smart: return MacL10n.tr("🧠 Smart", "🧠 스마트")
+        case .fast: return MacL10n.tr("⚡ Fast", "⚡ 초고속")
+        case .accurate: return MacL10n.tr("🎯 Accurate", "🎯 정밀")
         }
     }
 }
@@ -103,7 +154,8 @@ final class MacVoiceRecognizer: ObservableObject {
     @Published var isListening = false
     @Published var transcript = ""
 
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ko-KR"))
+    private var recognizer: SFSpeechRecognizer?
+    private var recognizerLocaleId = ""
     private let audioEngine = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
@@ -118,7 +170,10 @@ final class MacVoiceRecognizer: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 guard status == .authorized else {
-                    self.transcript = "음성 인식 권한을 시스템 설정 > 개인정보 보호에서 허용해 주세요."
+                    self.transcript = MacL10n.tr(
+                        "Please allow Speech Recognition in System Settings > Privacy & Security.",
+                        "음성 인식 권한을 시스템 설정 > 개인정보 보호에서 허용해 주세요."
+                    )
                     return
                 }
                 self.startListening(onCommit: onCommit)
@@ -140,6 +195,12 @@ final class MacVoiceRecognizer: ObservableObject {
         committed = false
         transcript = ""
 
+        let localeId = MacL10n.speechLocaleId
+        if recognizer == nil || recognizerLocaleId != localeId {
+            recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId))
+            recognizerLocaleId = localeId
+        }
+
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         self.request = req
@@ -155,7 +216,10 @@ final class MacVoiceRecognizer: ObservableObject {
         do {
             try audioEngine.start()
         } catch {
-            transcript = "마이크 시작 실패: \(error.localizedDescription)"
+            transcript = MacL10n.tr(
+                "Failed to start microphone: \(error.localizedDescription)",
+                "마이크 시작 실패: \(error.localizedDescription)"
+            )
             return
         }
 
@@ -264,7 +328,10 @@ enum MacSafetyGuard {
 
     static func validateAction(_ act: MacAiAction) -> String? {
         if act.action.lowercased() == "type", let t = act.text, isDeniedText(t) {
-            return "안전 차단: 위험한 시스템/셸 명령은 자동으로 입력할 수 없습니다."
+            return MacL10n.tr(
+                "Safety block: dangerous system/shell commands cannot be typed automatically.",
+                "안전 차단: 위험한 시스템/셸 명령은 자동으로 입력할 수 없습니다."
+            )
         }
         return nil
     }
@@ -284,7 +351,10 @@ struct MacAXSnapshot {
 
     func promptSummary() -> String {
         guard !elements.isEmpty else { return "" }
-        var lines = ["[활성 Mac 앱: \(appName) · AX 요소 \(elements.count)개]"]
+        let header = MacL10n.isKorean
+            ? "[활성 Mac 앱: \(appName) · AX 요소 \(elements.count)개]"
+            : "[Active Mac App: \(appName) · \(elements.count) AX elements]"
+        var lines = [header]
         for el in elements.prefix(36) {
             let x1000 = Int((el.nx * 1000.0).rounded())
             let y1000 = Int((el.ny * 1000.0).rounded())
@@ -406,7 +476,10 @@ enum MacInstantCommand {
         let trimmed = rawTask.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .needsModel }
         if MacSafetyGuard.isDeniedText(trimmed) {
-            return .blocked("안전 차단: 위험한 시스템/셸 명령은 실행할 수 없습니다.")
+            return .blocked(MacL10n.tr(
+                "Safety block: dangerous system/shell commands cannot be executed.",
+                "안전 차단: 위험한 시스템/셸 명령은 실행할 수 없습니다."
+            ))
         }
 
         var norm = trimmed.lowercased()
@@ -429,50 +502,56 @@ enum MacInstantCommand {
 
         // 1. Repeat last scroll
         if ["more", "again", "더", "조금더", "한번더", "계속"].contains(compact), let prev = lastScrollDelta {
-            return .actions([scrollAct(prev, "이전 스크롤 반복")], summary: "이전 스크롤 반복")
+            let desc = MacL10n.tr("Repeat last scroll", "이전 스크롤 반복")
+            return .actions([scrollAct(prev, desc)], summary: desc)
         }
 
         // 2. Scroll
         if ["scrolldown", "scroll", "스크롤", "스크롤내려", "스크롤내려줘", "아래로스크롤", "아래로스크롤해줘", "화면을아래로스크롤해줘", "밑으로내려", "내려줘", "더내려"].contains(compact) {
-            return .actions([scrollAct(-360, "아래로 스크롤")], summary: "아래로 스크롤")
+            let desc = MacL10n.tr("Scroll down", "아래로 스크롤")
+            return .actions([scrollAct(-360, desc)], summary: desc)
         }
         if ["조금내려", "조금내려줘", "살짝내려"].contains(compact) {
-            return .actions([scrollAct(-180, "조금 아래로 스크롤")], summary: "조금 아래로 스크롤")
+            let desc = MacL10n.tr("Scroll down slightly", "조금 아래로 스크롤")
+            return .actions([scrollAct(-180, desc)], summary: desc)
         }
         if ["많이내려", "많이내려줘", "확내려", "쭉내려", "scrolldownalot"].contains(compact) {
-            return .actions([scrollAct(-840, "크게 아래로 스크롤")], summary: "크게 아래로 스크롤")
+            let desc = MacL10n.tr("Scroll down fast", "크게 아래로 스크롤")
+            return .actions([scrollAct(-840, desc)], summary: desc)
         }
         if ["scrollup", "스크롤올려", "스크롤올려줘", "위로스크롤", "위로스크롤해줘", "화면을위로스크롤해줘", "위로올려", "올려줘", "더올려"].contains(compact) {
-            return .actions([scrollAct(360, "위로 스크롤")], summary: "위로 스크롤")
+            let desc = MacL10n.tr("Scroll up", "위로 스크롤")
+            return .actions([scrollAct(360, desc)], summary: desc)
         }
         if ["많이올려", "많이올려줘", "확올려", "쭉올려", "scrollupalot"].contains(compact) {
-            return .actions([scrollAct(840, "크게 위로 스크롤")], summary: "크게 위로 스크롤")
+            let desc = MacL10n.tr("Scroll up fast", "크게 위로 스크롤")
+            return .actions([scrollAct(840, desc)], summary: desc)
         }
 
         // 3. Zero-LLM OS-aware shortcuts
         let shortcutMap: [String: (String, String)] = [
-            "newtab": ("ctrl+t", "새 탭 열기"), "새탭": ("ctrl+t", "새 탭 열기"), "새탭열어": ("ctrl+t", "새 탭 열기"), "새탭열어줘": ("ctrl+t", "새 탭 열기"), "브라우저에서새탭을열어줘": ("ctrl+t", "새 탭 열기"),
-            "closetab": ("ctrl+w", "현재 탭 닫기"), "탭닫기": ("ctrl+w", "현재 탭 닫기"), "탭닫아": ("ctrl+w", "현재 탭 닫기"), "탭닫아줘": ("ctrl+w", "현재 탭 닫기"),
-            "nexttab": ("ctrl+tab", "다음 탭"), "다음탭": ("ctrl+tab", "다음 탭"),
-            "prevtab": ("ctrl+shift+tab", "이전 탭"), "이전탭": ("ctrl+shift+tab", "이전 탭"),
-            "reload": ("ctrl+r", "새로고침"), "refresh": ("ctrl+r", "새로고침"), "새로고침": ("ctrl+r", "새로고침"), "새로고침해줘": ("ctrl+r", "새로고침"), "리로드": ("ctrl+r", "새로고침"),
-            "back": (isMac ? "ctrl+[" : "alt+left", "뒤로 가기"), "goback": (isMac ? "ctrl+[" : "alt+left", "뒤로 가기"), "뒤로": (isMac ? "ctrl+[" : "alt+left", "뒤로 가기"), "뒤로가": (isMac ? "ctrl+[" : "alt+left", "뒤로 가기"), "뒤로가기": (isMac ? "ctrl+[" : "alt+left", "뒤로 가기"),
-            "forward": (isMac ? "ctrl+]" : "alt+right", "앞으로 가기"), "앞으로": (isMac ? "ctrl+]" : "alt+right", "앞으로 가기"), "앞으로가기": (isMac ? "ctrl+]" : "alt+right", "앞으로 가기"),
-            "주소창": ("ctrl+l", "주소창"), "주소창열어": ("ctrl+l", "주소창"), "addressbar": ("ctrl+l", "주소창"),
-            "zoomin": ("ctrl+=", "화면 확대"), "확대": ("ctrl+=", "화면 확대"), "확대해줘": ("ctrl+=", "화면 확대"),
-            "zoomout": ("ctrl+-", "화면 축소"), "축소": ("ctrl+-", "화면 축소"), "축소해줘": ("ctrl+-", "화면 축소"),
-            "actualsize": ("ctrl+0", "원래 크기"), "원래크기": ("ctrl+0", "원래 크기"),
-            "undo": ("ctrl+z", "실행 취소"), "실행취소": ("ctrl+z", "실행 취소"), "되돌리기": ("ctrl+z", "실행 취소"),
-            "redo": (isMac ? "ctrl+shift+z" : "ctrl+y", "다시 실행"), "다시실행": (isMac ? "ctrl+shift+z" : "ctrl+y", "다시 실행"),
-            "copy": ("ctrl+c", "복사"), "복사": ("ctrl+c", "복사"), "복사해줘": ("ctrl+c", "복사"),
-            "paste": ("ctrl+v", "붙여넣기"), "붙여넣기": ("ctrl+v", "붙여넣기"), "붙여넣어줘": ("ctrl+v", "붙여넣기"),
-            "cut": ("ctrl+x", "잘라내기"), "잘라내기": ("ctrl+x", "잘라내기"),
-            "selectall": ("ctrl+a", "전체 선택"), "전체선택": ("ctrl+a", "전체 선택"),
-            "save": ("ctrl+s", "저장"), "저장": ("ctrl+s", "저장"), "저장해줘": ("ctrl+s", "저장"),
-            "find": ("ctrl+f", "찾기"), "찾기": ("ctrl+f", "찾기"),
-            "엔터": ("enter", "Enter 입력"), "엔터쳐": ("enter", "Enter 입력"), "엔터눌러": ("enter", "Enter 입력"), "pressenter": ("enter", "Enter 입력"),
-            "esc": ("esc", "ESC 입력"), "이스케이프": ("esc", "ESC 입력"), "pressesc": ("esc", "ESC 입력"),
-            "스페이스": ("space", "Space 입력"), "pressspace": ("space", "Space 입력"),
+            "newtab": ("ctrl+t", MacL10n.tr("New tab", "새 탭 열기")), "새탭": ("ctrl+t", MacL10n.tr("New tab", "새 탭 열기")), "새탭열어": ("ctrl+t", MacL10n.tr("New tab", "새 탭 열기")), "새탭열어줘": ("ctrl+t", MacL10n.tr("New tab", "새 탭 열기")), "브라우저에서새탭을열어줘": ("ctrl+t", MacL10n.tr("New tab", "새 탭 열기")), "openanewtabinthebrowser": ("ctrl+t", MacL10n.tr("New tab", "새 탭 열기")),
+            "closetab": ("ctrl+w", MacL10n.tr("Close tab", "현재 탭 닫기")), "탭닫기": ("ctrl+w", MacL10n.tr("Close tab", "현재 탭 닫기")), "탭닫아": ("ctrl+w", MacL10n.tr("Close tab", "현재 탭 닫기")), "탭닫아줘": ("ctrl+w", MacL10n.tr("Close tab", "현재 탭 닫기")),
+            "nexttab": ("ctrl+tab", MacL10n.tr("Next tab", "다음 탭")), "다음탭": ("ctrl+tab", MacL10n.tr("Next tab", "다음 탭")),
+            "prevtab": ("ctrl+shift+tab", MacL10n.tr("Previous tab", "이전 탭")), "이전탭": ("ctrl+shift+tab", MacL10n.tr("Previous tab", "이전 탭")),
+            "reload": ("ctrl+r", MacL10n.tr("Refresh", "새로고침")), "refresh": ("ctrl+r", MacL10n.tr("Refresh", "새로고침")), "새로고침": ("ctrl+r", MacL10n.tr("Refresh", "새로고침")), "새로고침해줘": ("ctrl+r", MacL10n.tr("Refresh", "새로고침")), "리로드": ("ctrl+r", MacL10n.tr("Refresh", "새로고침")),
+            "back": (isMac ? "ctrl+[" : "alt+left", MacL10n.tr("Back", "뒤로 가기")), "goback": (isMac ? "ctrl+[" : "alt+left", MacL10n.tr("Back", "뒤로 가기")), "뒤로": (isMac ? "ctrl+[" : "alt+left", MacL10n.tr("Back", "뒤로 가기")), "뒤로가": (isMac ? "ctrl+[" : "alt+left", MacL10n.tr("Back", "뒤로 가기")), "뒤로가기": (isMac ? "ctrl+[" : "alt+left", MacL10n.tr("Back", "뒤로 가기")),
+            "forward": (isMac ? "ctrl+]" : "alt+right", MacL10n.tr("Forward", "앞으로 가기")), "앞으로": (isMac ? "ctrl+]" : "alt+right", MacL10n.tr("Forward", "앞으로 가기")), "앞으로가기": (isMac ? "ctrl+]" : "alt+right", MacL10n.tr("Forward", "앞으로 가기")),
+            "주소창": ("ctrl+l", MacL10n.tr("Address bar", "주소창")), "주소창열어": ("ctrl+l", MacL10n.tr("Address bar", "주소창")), "addressbar": ("ctrl+l", MacL10n.tr("Address bar", "주소창")),
+            "zoomin": ("ctrl+=", MacL10n.tr("Zoom in", "화면 확대")), "확대": ("ctrl+=", MacL10n.tr("Zoom in", "화면 확대")), "확대해줘": ("ctrl+=", MacL10n.tr("Zoom in", "화면 확대")),
+            "zoomout": ("ctrl+-", MacL10n.tr("Zoom out", "화면 축소")), "축소": ("ctrl+-", MacL10n.tr("Zoom out", "화면 축소")), "축소해줘": ("ctrl+-", MacL10n.tr("Zoom out", "화면 축소")),
+            "actualsize": ("ctrl+0", MacL10n.tr("Actual size", "원래 크기")), "원래크기": ("ctrl+0", MacL10n.tr("Actual size", "원래 크기")),
+            "undo": ("ctrl+z", MacL10n.tr("Undo", "실행 취소")), "실행취소": ("ctrl+z", MacL10n.tr("Undo", "실행 취소")), "되돌리기": ("ctrl+z", MacL10n.tr("Undo", "실행 취소")),
+            "redo": (isMac ? "ctrl+shift+z" : "ctrl+y", MacL10n.tr("Redo", "다시 실행")), "다시실행": (isMac ? "ctrl+shift+z" : "ctrl+y", MacL10n.tr("Redo", "다시 실행")),
+            "copy": ("ctrl+c", MacL10n.tr("Copy", "복사")), "복사": ("ctrl+c", MacL10n.tr("Copy", "복사")), "복사해줘": ("ctrl+c", MacL10n.tr("Copy", "복사")),
+            "paste": ("ctrl+v", MacL10n.tr("Paste", "붙여넣기")), "붙여넣기": ("ctrl+v", MacL10n.tr("Paste", "붙여넣기")), "붙여넣어줘": ("ctrl+v", MacL10n.tr("Paste", "붙여넣기")),
+            "cut": ("ctrl+x", MacL10n.tr("Cut", "잘라내기")), "잘라내기": ("ctrl+x", MacL10n.tr("Cut", "잘라내기")),
+            "selectall": ("ctrl+a", MacL10n.tr("Select all", "전체 선택")), "전체선택": ("ctrl+a", MacL10n.tr("Select all", "전체 선택")),
+            "save": ("ctrl+s", MacL10n.tr("Save", "저장")), "저장": ("ctrl+s", MacL10n.tr("Save", "저장")), "저장해줘": ("ctrl+s", MacL10n.tr("Save", "저장")),
+            "find": ("ctrl+f", MacL10n.tr("Find", "찾기")), "찾기": ("ctrl+f", MacL10n.tr("Find", "찾기")),
+            "엔터": ("enter", MacL10n.tr("Press Enter", "Enter 입력")), "엔터쳐": ("enter", MacL10n.tr("Press Enter", "Enter 입력")), "엔터눌러": ("enter", MacL10n.tr("Press Enter", "Enter 입력")), "pressenter": ("enter", MacL10n.tr("Press Enter", "Enter 입력")),
+            "esc": ("esc", MacL10n.tr("Press Esc", "ESC 입력")), "이스케이프": ("esc", MacL10n.tr("Press Esc", "ESC 입력")), "pressesc": ("esc", MacL10n.tr("Press Esc", "ESC 입력")),
+            "스페이스": ("space", MacL10n.tr("Press Space", "Space 입력")), "pressspace": ("space", MacL10n.tr("Press Space", "Space 입력")),
         ]
         if let (k, desc) = shortcutMap[compact] {
             return .actions([keyAct(k, desc)], summary: desc)
@@ -480,16 +559,17 @@ enum MacInstantCommand {
 
         // 4. Direct URL open
         let urlPresets: [String: (String, String)] = [
-            "네이버열어": ("https://www.naver.com", "네이버"), "네이버열어줘": ("https://www.naver.com", "네이버"), "opennaver": ("https://www.naver.com", "네이버"),
-            "구글열어": ("https://www.google.com", "구글"), "구글열어줘": ("https://www.google.com", "구글"), "opengoogle": ("https://www.google.com", "구글"),
-            "유튜브열어": ("https://www.youtube.com", "유튜브"), "유튜브열어줘": ("https://www.youtube.com", "유튜브"), "openyoutube": ("https://www.youtube.com", "유튜브"),
+            "네이버열어": ("https://www.naver.com", MacL10n.tr("Naver", "네이버")), "네이버열어줘": ("https://www.naver.com", MacL10n.tr("Naver", "네이버")), "opennaver": ("https://www.naver.com", MacL10n.tr("Naver", "네이버")),
+            "구글열어": ("https://www.google.com", MacL10n.tr("Google", "구글")), "구글열어줘": ("https://www.google.com", MacL10n.tr("Google", "구글")), "opengoogle": ("https://www.google.com", MacL10n.tr("Google", "구글")),
+            "유튜브열어": ("https://www.youtube.com", MacL10n.tr("YouTube", "유튜브")), "유튜브열어줘": ("https://www.youtube.com", MacL10n.tr("YouTube", "유튜브")), "openyoutube": ("https://www.youtube.com", MacL10n.tr("YouTube", "유튜브")),
             "깃허브열어": ("https://github.com", "GitHub"), "깃허브열어줘": ("https://github.com", "GitHub"), "opengithub": ("https://github.com", "GitHub"),
         ]
         if let (urlStr, label) = urlPresets[compact], let url = URL(string: urlStr) {
             if isLocalMac {
                 return .localOpenURL(url, label: label)
             }
-            return .actions([keyAct("ctrl+l", "주소창"), typeAct("\(urlStr)\n", "\(label) 열기")], summary: "\(label) 열기")
+            let openDesc = MacL10n.tr("Open \(label)", "\(label) 열기")
+            return .actions([keyAct("ctrl+l", MacL10n.tr("Address bar", "주소창")), typeAct("\(urlStr)\n", openDesc)], summary: openDesc)
         }
 
         // 5. Direct App open
@@ -511,7 +591,8 @@ enum MacInstantCommand {
                     if isLocalMac {
                         return .localOpenApp(appName)
                     } else if isMac {
-                        return .actions([keyAct("ctrl+space", "Spotlight"), typeAct("\(appName)\n", "\(appName) 실행")], summary: "\(appName) 실행")
+                        let desc = MacL10n.tr("Launch \(appName)", "\(appName) 실행")
+                        return .actions([keyAct("ctrl+space", "Spotlight"), typeAct("\(appName)\n", desc)], summary: desc)
                     }
                 }
             }
@@ -523,7 +604,8 @@ enum MacInstantCommand {
                     if isLocalMac {
                         return .localOpenApp(appName)
                     } else if isMac {
-                        return .actions([keyAct("ctrl+space", "Spotlight"), typeAct("\(appName)\n", "\(appName) 실행")], summary: "\(appName) 실행")
+                        let desc = MacL10n.tr("Launch \(appName)", "\(appName) 실행")
+                        return .actions([keyAct("ctrl+space", "Spotlight"), typeAct("\(appName)\n", desc)], summary: desc)
                     }
                 }
             }
@@ -535,9 +617,9 @@ enum MacInstantCommand {
                 let head = String(trimmed.dropLast(suf.count)).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
                 if !head.isEmpty && !head.contains("창에 ") && !head.contains("칸에 ") {
                     if MacSafetyGuard.isDeniedText(head) {
-                        return .blocked("안전 차단: 위험한 시스템/셸 명령은 입력할 수 없습니다.")
+                        return .blocked(MacL10n.tr("Safety block: dangerous system/shell commands cannot be typed.", "안전 차단: 위험한 시스템/셸 명령은 입력할 수 없습니다."))
                     }
-                    return .actions([typeAct(head, "텍스트 입력")], summary: "입력: \(head)")
+                    return .actions([typeAct(head, MacL10n.tr("Type text", "텍스트 입력"))], summary: MacL10n.tr("Type: \(head)", "입력: \(head)"))
                 }
             }
         }
@@ -545,9 +627,9 @@ enum MacInstantCommand {
             let head = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
             if !head.isEmpty {
                 if MacSafetyGuard.isDeniedText(head) {
-                    return .blocked("안전 차단: 위험한 시스템/셸 명령은 입력할 수 없습니다.")
+                    return .blocked(MacL10n.tr("Safety block: dangerous system/shell commands cannot be typed.", "안전 차단: 위험한 시스템/셸 명령은 입력할 수 없습니다."))
                 }
-                return .actions([typeAct(head, "텍스트 입력")], summary: "입력: \(head)")
+                return .actions([typeAct(head, MacL10n.tr("Type text", "텍스트 입력"))], summary: MacL10n.tr("Type: \(head)", "입력: \(head)"))
             }
         }
 
@@ -566,8 +648,12 @@ enum MacInstantCommand {
             if let lbl = targetLabel, !lbl.isEmpty, !MacSafetyGuard.isHighRiskLabel(lbl) {
                 let hits = snap.elements.filter { $0.label.lowercased() == lbl }
                 if hits.count == 1, let hit = hits.first {
-                    let act = MacAiAction(action: "click", x: hit.nx, y: hit.ny, text: nil, key: nil, delta: nil, thought: "AX 요소 '\(hit.label)' 즉시 클릭", reason: nil, reply: nil, message: nil)
-                    return .actions([act], summary: "'\(hit.label)' 즉시 클릭")
+                    let act = MacAiAction(
+                        action: "click", x: hit.nx, y: hit.ny, text: nil, key: nil, delta: nil,
+                        thought: MacL10n.tr("Instant click AX element '\(hit.label)'", "AX 요소 '\(hit.label)' 즉시 클릭"),
+                        reason: nil, reply: nil, message: nil
+                    )
+                    return .actions([act], summary: MacL10n.tr("Instant click '\(hit.label)'", "'\(hit.label)' 즉시 클릭"))
                 }
             }
         }
@@ -597,7 +683,10 @@ enum MacLocalDesktop {
         try proc.run()
         proc.waitUntilExit()
         guard proc.terminationStatus == 0 else {
-            throw NSError(domain: "MacCapture", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "macOS 화면 녹화 권한을 확인해 주세요 (시스템 설정 > 개인정보 보호 > 화면 녹화)."])
+            throw NSError(domain: "MacCapture", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: MacL10n.tr(
+                "Please check macOS Screen Recording permission (System Settings > Privacy & Security > Screen Recording).",
+                "macOS 화면 녹화 권한을 확인해 주세요 (시스템 설정 > 개인정보 보호 > 화면 녹화)."
+            )])
         }
         if let src = CGImageSourceCreateWithURL(tmp as CFURL, nil),
            let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil),
@@ -672,7 +761,7 @@ enum MacLocalDesktop {
         switch act.action.lowercased() {
         case "move":
             CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: px, mouseButton: .left)?.post(tap: .cghidEventTap)
-            return String(format: "이동 (%.2f, %.2f)", act.x ?? 0.5, act.y ?? 0.5)
+            return String(format: "%@ (%.2f, %.2f)", MacL10n.tr("Move", "이동"), act.x ?? 0.5, act.y ?? 0.5)
 
         case "click":
             CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: px, mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -680,7 +769,7 @@ enum MacLocalDesktop {
             CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: px, mouseButton: .left)?.post(tap: .cghidEventTap)
             usleep(25_000)
             CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: px, mouseButton: .left)?.post(tap: .cghidEventTap)
-            return String(format: "클릭 (%.2f, %.2f)", act.x ?? 0.5, act.y ?? 0.5)
+            return String(format: "%@ (%.2f, %.2f)", MacL10n.tr("Click", "클릭"), act.x ?? 0.5, act.y ?? 0.5)
 
         case "double_click":
             for clickCount in 1...2 {
@@ -693,19 +782,19 @@ enum MacLocalDesktop {
                 up?.post(tap: .cghidEventTap)
                 usleep(25_000)
             }
-            return String(format: "더블클릭 (%.2f, %.2f)", act.x ?? 0.5, act.y ?? 0.5)
+            return String(format: "%@ (%.2f, %.2f)", MacL10n.tr("Double-click", "더블클릭"), act.x ?? 0.5, act.y ?? 0.5)
 
         case "right_click":
             CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: px, mouseButton: .right)?.post(tap: .cghidEventTap)
             usleep(25_000)
             CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: px, mouseButton: .right)?.post(tap: .cghidEventTap)
-            return String(format: "우클릭 (%.2f, %.2f)", act.x ?? 0.5, act.y ?? 0.5)
+            return String(format: "%@ (%.2f, %.2f)", MacL10n.tr("Right-click", "우클릭"), act.x ?? 0.5, act.y ?? 0.5)
 
         case "scroll":
             let delta = Int32((act.delta ?? -240) / 30)
             CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: px, mouseButton: .left)?.post(tap: .cghidEventTap)
             CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: delta, wheel2: 0, wheel3: 0)?.post(tap: .cghidEventTap)
-            return "스크롤 (\(delta))"
+            return "\(MacL10n.tr("Scroll", "스크롤")) (\(delta))"
 
         case "type":
             let text = act.text ?? ""
@@ -727,16 +816,16 @@ enum MacLocalDesktop {
                 }
                 usleep(7_000)
             }
-            return "입력: \(text.replacingOccurrences(of: "\n", with: "↵"))"
+            return "\(MacL10n.tr("Type", "입력")): \(text.replacingOccurrences(of: "\n", with: "↵"))"
 
         case "key", "hotkey", "press":
             let chord = (act.key ?? "").lowercased()
             sendChord(src: src, chord: chord)
-            return "단축키: \(chord)"
+            return "\(MacL10n.tr("Shortcut", "단축키")): \(chord)"
 
         case "wait":
             usleep(500_000)
-            return "대기"
+            return MacL10n.tr("Wait", "대기")
 
         default:
             return act.reply ?? act.message ?? act.action
@@ -803,6 +892,12 @@ enum MacLocalDesktop {
 
 @MainActor
 final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    @Published var language: MacAppLanguage = MacL10n.setting {
+        didSet {
+            MacL10n.setting = language
+            objectWillChange.send()
+        }
+    }
     @Published var mode: MacAiTargetMode = .localMac
     @Published var profile: MacAiProfile = .fast
     @Published var dryRun = false
@@ -812,7 +907,10 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
     @Published var isSpeaking = false
     @Published var alwaysOnTop = true
     @Published var isRunning = false
-    @Published var statusText = "연속 대화 켜기를 한 번 누르면 말→실행→음성보고→재대기가 자동으로 이어집니다"
+    @Published var statusText = MacL10n.tr(
+        "Click Start Continuous Voice once to loop Speak → Run → Reply → Listen automatically.",
+        "연속 대화 켜기를 한 번 누르면 말→실행→음성보고→재대기가 자동으로 이어집니다"
+    )
     @Published var inputText = ""
     @Published var logs: [MacStepLog] = []
     @Published var viewerBridge: ViewerBridgeEndpoint?
@@ -829,7 +927,7 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
     func resetConversation() {
         conversation.removeAll()
         logs.removeAll()
-        statusText = "새 대화가 시작되었습니다."
+        statusText = MacL10n.tr("Started a new conversation.", "새 대화가 시작되었습니다.")
     }
 
     init(attachViewer: Bool) {
@@ -839,7 +937,7 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
             await refreshViewerBridge()
             if attachViewer && viewerBridge != nil {
                 mode = .viewerBridge
-                statusText = "연결된 Computer Mirror 뷰어와 연동됨"
+                statusText = MacL10n.tr("Linked with Computer Mirror Viewer", "연결된 Computer Mirror 뷰어와 연동됨")
             }
         }
     }
@@ -865,21 +963,25 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
     }
 
     private func handleSpokenCommand(_ text: String) {
-        let compact = text.replacingOccurrences(of: " ", with: "")
-        if ["마이크꺼", "음성꺼", "그만들어", "대기해"].contains(compact) {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: .punctuationCharacters)
+            .lowercased()
+        let compact = lower.replacingOccurrences(of: " ", with: "")
+        if ["마이크꺼", "음성꺼", "그만들어", "대기해", "mutemic", "micoff", "stoplistening", "turnoffmic"].contains(compact) {
             voiceArmed = false
             voice.cancel()
-            speakKo("마이크를 껐습니다.")
+            speakText(MacL10n.tr("Microphone turned off.", "마이크를 껐습니다."))
             return
         }
-        if ["멈춰", "스톱", "정지", "그만"].contains(compact) {
+        if ["멈춰", "스톱", "정지", "그만", "stop", "halt", "cancel"].contains(compact) {
             stopImmediately()
             return
         }
         runTask(text)
     }
 
-    func saveSettings(url: String, newPin: String) {
+    func saveSettings(url: String, newPin: String, newLanguage: MacAppLanguage) {
+        language = newLanguage
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("https://") {
             gatewayUrl = trimmed
@@ -891,7 +993,7 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
             gatewayCookie = nil
             hasPin = true
         }
-        statusText = "설정이 저장되었습니다."
+        statusText = MacL10n.tr("Settings saved.", "설정이 저장되었습니다.")
     }
 
     func refreshViewerBridge() async {
@@ -935,7 +1037,7 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
             } else {
                 voiceArmed = false
                 voice.cancel()
-                statusText = "마이크 꺼짐"
+                statusText = MacL10n.tr("Mic off", "마이크 꺼짐")
             }
             return
         }
@@ -956,8 +1058,8 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
         voice.cancel()
         activeTask?.cancel()
         isRunning = true
-        statusText = "실행 중: \(task)"
-        logs.append(MacStepLog(step: logs.count + 1, badge: "명령", detail: task, meta: profile.label, isError: false, isDone: false))
+        statusText = MacL10n.tr("Running: \(task)", "실행 중: \(task)")
+        logs.append(MacStepLog(step: logs.count + 1, badge: MacL10n.tr("CMD", "명령"), detail: task, meta: profile.label, isError: false, isDone: false))
 
         let selectedMode = mode
         let selectedProfile = profile
@@ -983,11 +1085,18 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
             Task { await bridgePost(br, path: "/release", body: [:]) }
         }
         isRunning = false
-        statusText = "즉시 정지 완료 (모든 입력 해제)"
-        logs.append(MacStepLog(step: logs.count + 1, badge: "STOP", detail: "긴급 정지 및 모든 키 해제", meta: "", isError: true, isDone: false))
+        statusText = MacL10n.tr("Stopped immediately (all input released)", "즉시 정지 완료 (모든 입력 해제)")
+        logs.append(MacStepLog(
+            step: logs.count + 1,
+            badge: "STOP",
+            detail: MacL10n.tr("Emergency stop & released all keys", "긴급 정지 및 모든 키 해제"),
+            meta: "",
+            isError: true,
+            isDone: false
+        ))
     }
 
-    func speakKo(_ text: String) {
+    func speakText(_ text: String) {
         guard ttsEnabled, !text.isEmpty else {
             rearmContinuousMicIfNeeded()
             return
@@ -996,7 +1105,8 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
         synthesizer.stopSpeaking(at: .immediate)
         isSpeaking = true
         let u = AVSpeechUtterance(string: text)
-        u.voice = AVSpeechSynthesisVoice(language: "ko-KR")
+        let hasHangul = text.unicodeScalars.contains { (0xAC00...0xD7A3).contains($0.value) }
+        u.voice = AVSpeechSynthesisVoice(language: hasHangul ? "ko-KR" : MacL10n.speechLocaleId)
         u.rate = 0.52
         synthesizer.speak(u)
     }
@@ -1028,44 +1138,44 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
             lastScrollDelta: lastScrollDelta
         ) {
         case .blocked(let reason):
-            logs.append(MacStepLog(step: 1, badge: "차단", detail: reason, meta: "0ms · safety", isError: true, isDone: true))
+            logs.append(MacStepLog(step: 1, badge: MacL10n.tr("Blocked", "차단"), detail: reason, meta: "0ms · safety", isError: true, isDone: true))
             statusText = reason
-            speakKo(reason)
+            speakText(reason)
             return
         case .localOpenURL(let url, let label):
             if dryRun {
-                logs.append(MacStepLog(step: 1, badge: "미리보기", detail: "[즉시] \(label) 열기 (\(url.absoluteString))", meta: "0ms · instant", isError: false, isDone: true))
-                statusText = "미리보기: \(label) 열기"
+                logs.append(MacStepLog(step: 1, badge: MacL10n.tr("Dry-Run", "미리보기"), detail: MacL10n.tr("[Instant] Open \(label) (\(url.absoluteString))", "[즉시] \(label) 열기 (\(url.absoluteString))"), meta: "0ms · instant", isError: false, isDone: true))
+                statusText = MacL10n.tr("Dry-Run: Open \(label)", "미리보기: \(label) 열기")
                 return
             }
             NSWorkspace.shared.open(url)
-            logs.append(MacStepLog(step: 1, badge: "즉시", detail: "\(label) 열기", meta: "0ms · instant", isError: false, isDone: true))
-            statusText = "완료 · \(label) 열기 (0ms)"
+            logs.append(MacStepLog(step: 1, badge: MacL10n.tr("Instant", "즉시"), detail: MacL10n.tr("Open \(label)", "\(label) 열기"), meta: "0ms · instant", isError: false, isDone: true))
+            statusText = MacL10n.tr("Done · Open \(label) (0ms)", "완료 · \(label) 열기 (0ms)")
             return
         case .localOpenApp(let appName):
             if dryRun {
-                logs.append(MacStepLog(step: 1, badge: "미리보기", detail: "[즉시] \(appName) 열기", meta: "0ms · instant", isError: false, isDone: true))
-                statusText = "미리보기: \(appName) 열기"
+                logs.append(MacStepLog(step: 1, badge: MacL10n.tr("Dry-Run", "미리보기"), detail: MacL10n.tr("[Instant] Open \(appName)", "[즉시] \(appName) 열기"), meta: "0ms · instant", isError: false, isDone: true))
+                statusText = MacL10n.tr("Dry-Run: Open \(appName)", "미리보기: \(appName) 열기")
                 return
             }
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             proc.arguments = ["-a", appName]
             try? proc.run()
-            logs.append(MacStepLog(step: 1, badge: "즉시", detail: "\(appName) 실행", meta: "0ms · instant", isError: false, isDone: true))
-            statusText = "완료 · \(appName) 실행 (0ms)"
+            logs.append(MacStepLog(step: 1, badge: MacL10n.tr("Instant", "즉시"), detail: MacL10n.tr("Launch \(appName)", "\(appName) 실행"), meta: "0ms · instant", isError: false, isDone: true))
+            statusText = MacL10n.tr("Done · Launch \(appName) (0ms)", "완료 · \(appName) 실행 (0ms)")
             return
         case .actions(let acts, let summary):
             for (i, act) in acts.enumerated() {
                 if Task.isCancelled { return }
                 if act.action == "scroll", let d = act.delta { lastScrollDelta = d }
                 if dryRun {
-                    logs.append(MacStepLog(step: 1, badge: "미리보기", detail: "[즉시] \(summary)", meta: "0ms · instant", isError: false, isDone: true))
-                    statusText = "미리보기: \(summary)"
+                    logs.append(MacStepLog(step: 1, badge: MacL10n.tr("Dry-Run", "미리보기"), detail: MacL10n.tr("[Instant] \(summary)", "[즉시] \(summary)"), meta: "0ms · instant", isError: false, isDone: true))
+                    statusText = MacL10n.tr("Dry-Run: \(summary)", "미리보기: \(summary)")
                     return
                 }
                 if let err = MacSafetyGuard.validateAction(act) {
-                    logs.append(MacStepLog(step: 1, badge: "차단", detail: err, meta: "0ms · safety", isError: true, isDone: true))
+                    logs.append(MacStepLog(step: 1, badge: MacL10n.tr("Blocked", "차단"), detail: err, meta: "0ms · safety", isError: true, isDone: true))
                     statusText = err
                     return
                 }
@@ -1076,17 +1186,17 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
                     } else {
                         res = await Task.detached { MacLocalDesktop.execute(act) }.value
                     }
-                    logs.append(MacStepLog(step: i + 1, badge: "즉시", detail: res, meta: "0ms · instant", isError: false, isDone: i + 1 == acts.count))
+                    logs.append(MacStepLog(step: i + 1, badge: MacL10n.tr("Instant", "즉시"), detail: res, meta: "0ms · instant", isError: false, isDone: i + 1 == acts.count))
                     if i + 1 < acts.count {
                         try? await Task.sleep(nanoseconds: 120_000_000)
                     }
                 } catch {
-                    logs.append(MacStepLog(step: i + 1, badge: "오류", detail: error.localizedDescription, meta: "", isError: true, isDone: false))
-                    statusText = "오류: \(error.localizedDescription)"
+                    logs.append(MacStepLog(step: i + 1, badge: MacL10n.tr("Error", "오류"), detail: error.localizedDescription, meta: "", isError: true, isDone: false))
+                    statusText = MacL10n.tr("Error: \(error.localizedDescription)", "오류: \(error.localizedDescription)")
                     return
                 }
             }
-            statusText = "완료 · \(summary) (0ms)"
+            statusText = MacL10n.tr("Done · \(summary) (0ms)", "완료 · \(summary) (0ms)")
             return
         case .needsModel:
             break
@@ -1099,7 +1209,7 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
                 if targetMode == .viewerBridge {
                     await refreshViewerBridge()
                     guard let br = viewerBridge else {
-                        throw NSError(domain: "CMBridge", code: -1, userInfo: [NSLocalizedDescriptionKey: "연결된 Computer Mirror 뷰어를 찾지 못했습니다."])
+                        throw NSError(domain: "CMBridge", code: -1, userInfo: [NSLocalizedDescriptionKey: MacL10n.tr("Linked Computer Mirror viewer not found.", "연결된 Computer Mirror 뷰어를 찾지 못했습니다.")])
                     }
                     jpg = try await bridgeSnapshot(br)
                     targetOS = br.hostOS
@@ -1112,9 +1222,16 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
                 }
 
                 let sys = systemPrompt(for: targetOS, axSummary: axText)
-                let usr = history.isEmpty
-                    ? "목표: \(task)\n현재 화면을 보고 다음 1단계 행동을 JSON으로 반환하세요."
-                    : "목표: \(task)\n이전 진행:\n\(history)\n현재 화면을 보고 다음 1단계 행동을 JSON으로 반환하세요."
+                let usr: String
+                if MacL10n.isKorean {
+                    usr = history.isEmpty
+                        ? "목표: \(task)\n현재 화면을 보고 다음 1단계 행동을 JSON으로 반환하세요."
+                        : "목표: \(task)\n이전 진행:\n\(history)\n현재 화면을 보고 다음 1단계 행동을 JSON으로 반환하세요."
+                } else {
+                    usr = history.isEmpty
+                        ? "Goal: \(task)\nInspect the current screen and return the next single action as JSON."
+                        : "Goal: \(task)\nPrevious steps:\n\(history)\nInspect the current screen and return the next single action as JSON."
+                }
 
                 let (rawContent, usedModel, ms) = try await callVisionStep(
                     pin: pin,
@@ -1132,26 +1249,26 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
 
                 if dryRun {
                     let desc = act.reply ?? act.message ?? act.thought ?? act.reason ?? act.action
-                    logs.append(MacStepLog(step: step, badge: "미리보기", detail: "[\(act.action)] \(desc)", meta: meta, isError: false, isDone: true))
-                    statusText = "미리보기: \(desc)"
+                    logs.append(MacStepLog(step: step, badge: MacL10n.tr("Dry-Run", "미리보기"), detail: "[\(act.action)] \(desc)", meta: meta, isError: false, isDone: true))
+                    statusText = MacL10n.tr("Dry-Run: \(desc)", "미리보기: \(desc)")
                     return
                 }
 
                 if act.action.lowercased() == "done" || act.action.lowercased() == "finish" {
-                    let reply = act.reply ?? act.message ?? act.thought ?? "작업을 완료했습니다."
-                    logs.append(MacStepLog(step: step, badge: "완료", detail: reply, meta: meta, isError: false, isDone: true))
-                    statusText = "완료 · \(reply)"
+                    let reply = act.reply ?? act.message ?? act.thought ?? MacL10n.tr("Task completed.", "작업을 완료했습니다.")
+                    logs.append(MacStepLog(step: step, badge: MacL10n.tr("Done", "완료"), detail: reply, meta: meta, isError: false, isDone: true))
+                    statusText = MacL10n.tr("Done · \(reply)", "완료 · \(reply)")
                     conversation.append(["role": "user", "content": task])
                     conversation.append(["role": "assistant", "content": reply])
                     if conversation.count > 12 { conversation.removeFirst(conversation.count - 12) }
-                    speakKo(reply)
+                    speakText(reply)
                     return
                 }
 
                 if let safetyErr = MacSafetyGuard.validateAction(act) {
-                    logs.append(MacStepLog(step: step, badge: "차단", detail: safetyErr, meta: meta, isError: true, isDone: true))
+                    logs.append(MacStepLog(step: step, badge: MacL10n.tr("Blocked", "차단"), detail: safetyErr, meta: meta, isError: true, isDone: true))
                     statusText = safetyErr
-                    speakKo(safetyErr)
+                    speakText(safetyErr)
                     return
                 }
                 if act.action.lowercased() == "scroll", let d = act.delta {
@@ -1172,8 +1289,8 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
                 let settleNs: UInt64 = ["key", "hotkey", "press", "scroll", "type"].contains(act.action.lowercased()) ? 180_000_000 : 320_000_000
                 try? await Task.sleep(nanoseconds: settleNs)
             } catch {
-                logs.append(MacStepLog(step: step, badge: "오류", detail: error.localizedDescription, meta: "", isError: true, isDone: false))
-                statusText = "오류: \(error.localizedDescription)"
+                logs.append(MacStepLog(step: step, badge: MacL10n.tr("Error", "오류"), detail: error.localizedDescription, meta: "", isError: true, isDone: false))
+                statusText = MacL10n.tr("Error: \(error.localizedDescription)", "오류: \(error.localizedDescription)")
                 return
             }
         }
@@ -1181,17 +1298,30 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
 
     private func systemPrompt(for os: String, axSummary: String = "") -> String {
         let isMac = os.lowercased().contains("mac")
-        let hint = isMac
-            ? "대상 OS는 macOS입니다. 단축키 ctrl+space(Spotlight), ctrl+l(주소창), ctrl+t(새 탭), ctrl+w(닫기)를 우선 사용하세요."
-            : "대상 OS는 Windows입니다. 단축키 win, win+r, ctrl+l, ctrl+t, alt+tab을 우선 사용하세요."
         let axBlock = axSummary.isEmpty ? "" : "\n\(axSummary)"
+        if MacL10n.isKorean {
+            let hint = isMac
+                ? "대상 OS는 macOS입니다. 단축키 ctrl+space(Spotlight), ctrl+l(주소창), ctrl+t(새 탭), ctrl+w(닫기)를 우선 사용하세요."
+                : "대상 OS는 Windows입니다. 단축키 win, win+r, ctrl+l, ctrl+t, alt+tab을 우선 사용하세요."
+            return """
+            당신은 데스크탑 화면을 보고 사용자의 음성/텍스트 지시를 실행하는 Computer Mirror AI 에이전트입니다.
+            반드시 JSON 객체 하나만 출력하세요 (마크다운 금지).
+            \(hint)\(axBlock)
+            허용 action: click, double_click, right_click, type, key, scroll, wait, done
+            예: {"action":"click","x":0.5,"y":0.5,"thought":"버튼 클릭"} 또는 {"action":"done","reply":"한국어 1문장 완료 보고"}
+            화면 설명 질문이거나 목표가 완료되면 즉시 "done"으로 답하세요.
+            """
+        }
+        let hint = isMac
+            ? "Target OS is macOS. Prefer shortcuts: ctrl+space (Spotlight), ctrl+l (address bar), ctrl+t (new tab), ctrl+w (close tab)."
+            : "Target OS is Windows. Prefer shortcuts: win, win+r, ctrl+l, ctrl+t, alt+tab."
         return """
-        당신은 데스크탑 화면을 보고 사용자의 음성/텍스트 지시를 실행하는 Computer Mirror AI 에이전트입니다.
-        반드시 JSON 객체 하나만 출력하세요 (마크다운 금지).
+        You are the Computer Mirror AI agent observing a desktop screen and executing user voice or text instructions.
+        Output ONLY a single JSON object (no markdown fences).
         \(hint)\(axBlock)
-        허용 action: click, double_click, right_click, type, key, scroll, wait, done
-        예: {"action":"click","x":0.5,"y":0.5,"thought":"버튼 클릭"} 또는 {"action":"done","reply":"한국어 1문장 완료 보고"}
-        화면 설명 질문이거나 목표가 완료되면 즉시 "done"으로 답하세요.
+        Allowed actions: click, double_click, right_click, type, key, scroll, wait, done
+        Example: {"action":"click","x":0.5,"y":0.5,"thought":"Click button"} or {"action":"done","reply":"Concise 1-sentence completion reply in English"}
+        If the user asked to describe the screen or the goal is complete, respond immediately with "done".
         """
     }
 
@@ -1210,7 +1340,7 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
     private func ensureCookie(base: String, pin: String, force: Bool) async throws -> String {
         if !force, let c = gatewayCookie, !c.isEmpty { return c }
         guard let url = URL(string: "\(base)/api/login"), url.scheme == "https" else {
-            throw NSError(domain: "CMGateway", code: -1, userInfo: [NSLocalizedDescriptionKey: "게이트웨이 URL은 HTTPS여야 합니다."])
+            throw NSError(domain: "CMGateway", code: -1, userInfo: [NSLocalizedDescriptionKey: MacL10n.tr("Gateway URL must use HTTPS.", "게이트웨이 URL은 HTTPS여야 합니다.")])
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1222,7 +1352,7 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
               let setCookie = http.value(forHTTPHeaderField: "Set-Cookie"),
               let pair = setCookie.components(separatedBy: ";").first else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            throw NSError(domain: "CMGateway", code: code, userInfo: [NSLocalizedDescriptionKey: "6자리 PIN 로그인 실패 (HTTP \(code))"])
+            throw NSError(domain: "CMGateway", code: code, userInfo: [NSLocalizedDescriptionKey: MacL10n.tr("6-digit PIN login failed (HTTP \(code))", "6자리 PIN 로그인 실패 (HTTP \(code))")])
         }
         gatewayCookie = pair
         return pair
@@ -1231,7 +1361,7 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
     private func callVisionStep(pin: String, sys: String, history: [[String: String]], usr: String, imageB64: String, profile: String) async throws -> (String, String, Int) {
         let base = gatewayUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(base)/api/vision/step"), url.scheme == "https" else {
-            throw NSError(domain: "CMGateway", code: -1, userInfo: [NSLocalizedDescriptionKey: "게이트웨이 URL 오류"])
+            throw NSError(domain: "CMGateway", code: -1, userInfo: [NSLocalizedDescriptionKey: MacL10n.tr("Invalid gateway URL", "게이트웨이 URL 오류")])
         }
         let body = try JSONSerialization.data(withJSONObject: [
             "system_prompt": sys,
@@ -1252,7 +1382,10 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
                 }
             } else {
                 if pin.isEmpty {
-                    throw NSError(domain: "CMGateway", code: 401, userInfo: [NSLocalizedDescriptionKey: "Tailscale 자동 인증 실패 · Tailscale 로그인을 확인하거나 PIN을 입력해 주세요."])
+                    throw NSError(domain: "CMGateway", code: 401, userInfo: [NSLocalizedDescriptionKey: MacL10n.tr(
+                        "Private VPN auto-auth failed · Check your VPN login or enter a 6-digit PIN.",
+                        "사설 VPN 자동 인증 실패 · 로그인 상태를 확인하거나 PIN을 입력해 주세요."
+                    )])
                 }
                 let cookie = try await ensureCookie(base: base, pin: pin, force: true)
                 req.setValue(cookie, forHTTPHeaderField: "Cookie")
@@ -1271,9 +1404,9 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
                 return (content, model, ms)
             }
             let err = (obj?["error"] as? String) ?? "HTTP \(code)"
-            throw NSError(domain: "CMGateway", code: code, userInfo: [NSLocalizedDescriptionKey: "비전 중계 오류: \(err)"])
+            throw NSError(domain: "CMGateway", code: code, userInfo: [NSLocalizedDescriptionKey: MacL10n.tr("Vision relay error: \(err)", "비전 중계 오류: \(err)")])
         }
-        throw NSError(domain: "CMGateway", code: 401, userInfo: [NSLocalizedDescriptionKey: "PIN 인증 만료"])
+        throw NSError(domain: "CMGateway", code: 401, userInfo: [NSLocalizedDescriptionKey: MacL10n.tr("PIN session expired", "PIN 인증 만료")])
     }
 
     private func bridgeSnapshot(_ br: ViewerBridgeEndpoint) async throws -> Data {
@@ -1282,7 +1415,7 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
         req.setValue(br.token, forHTTPHeaderField: "X-Bridge-Token")
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard (resp as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty else {
-            throw NSError(domain: "CMBridge", code: -1, userInfo: [NSLocalizedDescriptionKey: "뷰어 스냅샷 수신 실패"])
+            throw NSError(domain: "CMBridge", code: -1, userInfo: [NSLocalizedDescriptionKey: MacL10n.tr("Failed to fetch viewer snapshot", "뷰어 스냅샷 수신 실패")])
         }
         return data
     }
@@ -1306,7 +1439,7 @@ final class MacAiOrchestrator: NSObject, ObservableObject, AVSpeechSynthesizerDe
         let (data, resp) = try await URLSession.shared.data(for: req)
         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
-            throw NSError(domain: "CMBridge", code: -1, userInfo: [NSLocalizedDescriptionKey: (obj?["error"] as? String) ?? "뷰어 실행 실패"])
+            throw NSError(domain: "CMBridge", code: -1, userInfo: [NSLocalizedDescriptionKey: (obj?["error"] as? String) ?? MacL10n.tr("Viewer action failed", "뷰어 실행 실패")])
         }
         return (obj?["summary"] as? String) ?? act.action
     }
@@ -1356,8 +1489,10 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var editUrl = ""
     @State private var editPin = ""
+    @State private var editLanguage: MacAppLanguage = MacL10n.setting
 
     var body: some View {
+        let _ = ai.language
         VStack(spacing: 0) {
             // Header
             HStack(spacing: 8) {
@@ -1367,17 +1502,18 @@ struct ContentView: View {
                 Text("Computer Mirror AI")
                     .font(.headline)
                 Spacer()
-                Button("새 대화") {
+                Button(MacL10n.tr("New Chat", "새 대화")) {
                     ai.resetConversation()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                Toggle("위 고정", isOn: $ai.alwaysOnTop)
+                Toggle(MacL10n.tr("Pin Top", "위 고정"), isOn: $ai.alwaysOnTop)
                     .toggleStyle(.checkbox)
                     .font(.caption)
-                Button("설정") {
+                Button(MacL10n.tr("Settings", "설정")) {
                     editUrl = ai.gatewayUrl
                     editPin = ""
+                    editLanguage = ai.language
                     showSettings = true
                 }
                 .buttonStyle(.bordered)
@@ -1392,12 +1528,12 @@ struct ContentView: View {
             // Target & Engine Controls
             VStack(spacing: 8) {
                 HStack(spacing: 6) {
-                    Picker("대상", selection: $ai.mode) {
-                        Text("🖥️ 내 Mac (로컬)").tag(MacAiTargetMode.localMac)
+                    Picker(MacL10n.tr("Target", "대상"), selection: $ai.mode) {
+                        Text(MacL10n.tr("🖥️ This Mac (Local)", "🖥️ 내 Mac (로컬)")).tag(MacAiTargetMode.localMac)
                         if let br = ai.viewerBridge {
-                            Text("🔗 뷰어 · \(br.hostName)").tag(MacAiTargetMode.viewerBridge)
+                            Text(MacL10n.tr("🔗 Viewer · \(br.hostName)", "🔗 뷰어 · \(br.hostName)")).tag(MacAiTargetMode.viewerBridge)
                         } else {
-                            Text("🔗 연결된 뷰어 (없음)").tag(MacAiTargetMode.viewerBridge)
+                            Text(MacL10n.tr("🔗 Linked Viewer (None)", "🔗 연결된 뷰어 (없음)")).tag(MacAiTargetMode.viewerBridge)
                         }
                     }
                     .labelsHidden()
@@ -1411,7 +1547,7 @@ struct ContentView: View {
                 }
 
                 HStack(spacing: 6) {
-                    Picker("엔진", selection: $ai.profile) {
+                    Picker(MacL10n.tr("Engine", "엔진"), selection: $ai.profile) {
                         ForEach(MacAiProfile.allCases) { p in
                             Text(p.label).tag(p)
                         }
@@ -1419,7 +1555,7 @@ struct ContentView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
 
-                    Button(ai.dryRun ? "미리보기" : "LIVE") {
+                    Button(ai.dryRun ? MacL10n.tr("Dry-Run", "미리보기") : "LIVE") {
                         ai.dryRun.toggle()
                     }
                     .buttonStyle(.bordered)
@@ -1437,8 +1573,14 @@ struct ContentView: View {
                     } label: {
                         Label(
                             !ai.voiceArmed
-                                ? (ai.continuousMode ? "연속 대화 켜기" : "1회 말하기")
-                                : (ai.isSpeaking ? "🔊 말하는 중" : (ai.isRunning ? "⚙️ 실행 중" : "🎙️ 계속 듣는 중 (끄기)")),
+                                ? (ai.continuousMode
+                                    ? MacL10n.tr("Start Continuous Voice", "연속 대화 켜기")
+                                    : MacL10n.tr("Speak Once", "1회 말하기"))
+                                : (ai.isSpeaking
+                                    ? MacL10n.tr("🔊 Speaking", "🔊 말하는 중")
+                                    : (ai.isRunning
+                                        ? MacL10n.tr("⚙️ Running", "⚙️ 실행 중")
+                                        : MacL10n.tr("🎙️ Listening (Stop)", "🎙️ 계속 듣는 중 (끄기)"))),
                             systemImage: ai.voiceArmed ? "waveform.circle.fill" : "mic.fill"
                         )
                         .frame(maxWidth: .infinity, minHeight: 34)
@@ -1456,16 +1598,19 @@ struct ContentView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Toggle("연속 듣기", isOn: $ai.continuousMode)
+                    Toggle(MacL10n.tr("Continuous", "연속 듣기"), isOn: $ai.continuousMode)
                         .toggleStyle(.checkbox)
                         .font(.caption)
                     Spacer()
-                    Button("🔊 소리 테스트") {
-                        ai.speakKo("컴퓨터 미러 에이아이 음성 출력이 정상 작동 중입니다.")
+                    Button(MacL10n.tr("🔊 Test Voice", "🔊 소리 테스트")) {
+                        ai.speakText(MacL10n.tr(
+                            "Computer Mirror AI voice output is working normally.",
+                            "컴퓨터 미러 에이아이 음성 출력이 정상 작동 중입니다."
+                        ))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    Button(ai.ttsEnabled ? "TTS 켜짐" : "TTS 꺼짐") {
+                    Button(ai.ttsEnabled ? MacL10n.tr("TTS On", "TTS 켜짐") : MacL10n.tr("TTS Off", "TTS 꺼짐")) {
                         ai.ttsEnabled.toggle()
                     }
                     .buttonStyle(.borderless)
@@ -1480,9 +1625,18 @@ struct ContentView: View {
 
                 HStack(spacing: 6) {
                     ForEach([
-                        ("화면 설명", "현재 화면에 무엇이 보이는지 한 문장으로 설명해줘"),
-                        ("새 탭", "브라우저에서 새 탭을 열어줘"),
-                        ("스크롤", "화면을 아래로 스크롤해줘"),
+                        (
+                            MacL10n.tr("Describe Screen", "화면 설명"),
+                            MacL10n.tr("Describe what is currently visible on the screen in one sentence.", "현재 화면에 무엇이 보이는지 한 문장으로 설명해줘")
+                        ),
+                        (
+                            MacL10n.tr("New Tab", "새 탭"),
+                            MacL10n.tr("Open a new tab in the browser.", "브라우저에서 새 탭을 열어줘")
+                        ),
+                        (
+                            MacL10n.tr("Scroll", "스크롤"),
+                            MacL10n.tr("Scroll down on the screen.", "화면을 아래로 스크롤해줘")
+                        ),
                     ], id: \.0) { label, cmd in
                         Button(label) { ai.runTask(cmd) }
                             .buttonStyle(.bordered)
@@ -1501,7 +1655,10 @@ struct ContentView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         if ai.logs.isEmpty {
-                            Text("내 Mac 화면을 직접 조종하거나, Computer Mirror Viewer의 ✨ AI 버튼(Ctrl+Shift+I)으로 원격 PC를 말로 조종하세요.")
+                            Text(MacL10n.tr(
+                                "Control this Mac directly or click the ✨ AI button (Ctrl+Shift+I) in Computer Mirror Viewer to control a remote PC by voice.",
+                                "내 Mac 화면을 직접 조종하거나, Computer Mirror Viewer의 ✨ AI 버튼(Ctrl+Shift+I)으로 원격 PC를 말로 조종하세요."
+                            ))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 24)
@@ -1540,10 +1697,10 @@ struct ContentView: View {
 
             // Text Command Input
             HStack(spacing: 8) {
-                TextField("명령 입력 후 Enter…", text: $ai.inputText)
+                TextField(MacL10n.tr("Type command and press Enter…", "명령 입력 후 Enter…"), text: $ai.inputText)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { ai.runTask(ai.inputText) }
-                Button("실행") { ai.runTask(ai.inputText) }
+                Button(MacL10n.tr("Run", "실행")) { ai.runTask(ai.inputText) }
                     .buttonStyle(.borderedProminent)
                     .disabled(ai.inputText.trimmingCharacters(in: .whitespaces).isEmpty)
             }
@@ -1553,16 +1710,24 @@ struct ContentView: View {
         .background(WindowAccessor(alwaysOnTop: ai.alwaysOnTop))
         .sheet(isPresented: $showSettings) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Surface AI 게이트웨이 설정").font(.headline)
-                Text("본인 Tailscale 계정 기기에서는 PIN 없이 자동 인증됩니다. (외부 접속 시에만 선택 입력)")
+                Text(MacL10n.tr("AI Gateway & Language Settings", "AI 게이트웨이 & 언어 설정")).font(.headline)
+                Picker(MacL10n.tr("Language / 언어", "언어 (Language)"), selection: $editLanguage) {
+                    ForEach(MacAppLanguage.allCases) { lang in
+                        Text(lang.label).tag(lang)
+                    }
+                }
+                Text(MacL10n.tr(
+                    "Same-account private VPN devices auto-authenticate without a PIN (PIN is optional for external access).",
+                    "본인 사설 VPN 계정 기기에서는 PIN 없이 자동 인증됩니다. (외부 접속 시에만 선택 입력)"
+                ))
                     .font(.caption).foregroundStyle(.secondary)
-                TextField("게이트웨이 URL", text: $editUrl).textFieldStyle(.roundedBorder)
-                SecureField("6자리 PIN (선택 · 기본 불필요)", text: $editPin).textFieldStyle(.roundedBorder)
+                TextField(MacL10n.tr("Gateway URL", "게이트웨이 URL"), text: $editUrl).textFieldStyle(.roundedBorder)
+                SecureField(MacL10n.tr("6-digit PIN (optional)", "6자리 PIN (선택 · 기본 불필요)"), text: $editPin).textFieldStyle(.roundedBorder)
                 HStack {
                     Spacer()
-                    Button("취소") { showSettings = false }
-                    Button("저장") {
-                        ai.saveSettings(url: editUrl, newPin: editPin)
+                    Button(MacL10n.tr("Cancel", "취소")) { showSettings = false }
+                    Button(MacL10n.tr("Save", "저장")) {
+                        ai.saveSettings(url: editUrl, newPin: editPin, newLanguage: editLanguage)
                         showSettings = false
                     }
                     .buttonStyle(.borderedProminent)

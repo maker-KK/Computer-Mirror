@@ -35,6 +35,7 @@ def main() -> None:
         ("ComputerMirrorMobile/App/ComputerMirrorMobileApp.swift", "sourcecode.swift"),
         ("ComputerMirrorMobile/Models/HostProfile.swift", "sourcecode.swift"),
         ("ComputerMirrorMobile/Services/KeychainStore.swift", "sourcecode.swift"),
+        ("ComputerMirrorMobile/Services/Localization.swift", "sourcecode.swift"),
         ("ComputerMirrorMobile/Engine/MirrorSessionController.swift", "sourcecode.swift"),
         ("ComputerMirrorMobile/Engine/AiAgentController.swift", "sourcecode.swift"),
         ("ComputerMirrorMobile/Engine/SpeechRecognizer.swift", "sourcecode.swift"),
@@ -333,11 +334,11 @@ def main() -> None:
 			}};
 			buildConfigurationList = {proj_cfg_list} /* Build configuration list for PBXProject "ComputerMirrorMobile" */;
 			compatibilityVersion = "Xcode 14.0";
-			developmentRegion = ko;
+			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
-				ko,
 				en,
+				ko,
 				Base,
 			);
 			mainGroup = {main_group_id};

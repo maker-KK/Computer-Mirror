@@ -92,12 +92,12 @@ struct MetalVideoContainer: View {
                             Image(systemName: "desktopcomputer.trianglebadge.exclamationmark")
                                 .font(.title2)
                                 .foregroundStyle(.orange)
-                            Text("다른 기기에서 연결되어 일시 중단되었습니다")
+                            Text(L10n.tr("Session paused: connected from another device", "다른 기기에서 연결되어 일시 중단되었습니다"))
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .multilineTextAlignment(.center)
                             if let host = session.activeHost {
-                                Button("다시 연결") {
+                                Button(L10n.tr("Reconnect", "다시 연결")) {
                                     session.connect(to: host)
                                 }
                                 .buttonStyle(.borderedProminent)

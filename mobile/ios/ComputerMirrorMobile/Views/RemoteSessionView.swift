@@ -25,12 +25,26 @@ struct RemoteSessionView: View {
     @State private var showSettings = false
     @State private var pausedInBackground = false
 
-    private let quickCommands: [(label: String, prompt: String)] = [
-        ("화면 설명", "현재 화면에 무엇이 보이는지 한 문장으로 설명해줘."),
-        ("새 탭", "브라우저에서 새 탭을 열어줘."),
-        ("아래 스크롤", "화면을 아래로 스크롤해줘."),
-        ("창 닫기", "현재 활성 탭이나 창을 닫아줘."),
-    ]
+    private var quickCommands: [(label: String, prompt: String)] {
+        [
+            (
+                L10n.tr("Describe Screen", "화면 설명"),
+                L10n.tr("Describe what is currently visible on the screen in one sentence.", "현재 화면에 무엇이 보이는지 한 문장으로 설명해줘.")
+            ),
+            (
+                L10n.tr("New Tab", "새 탭"),
+                L10n.tr("Open a new tab in the browser.", "브라우저에서 새 탭을 열어줘.")
+            ),
+            (
+                L10n.tr("Scroll Down", "아래 스크롤"),
+                L10n.tr("Scroll down on the screen.", "화면을 아래로 스크롤해줘.")
+            ),
+            (
+                L10n.tr("Close Tab", "창 닫기"),
+                L10n.tr("Close the currently active tab or window.", "현재 활성 탭이나 창을 닫아줘.")
+            ),
+        ]
+    }
 
     init(initialHost: HostProfile, settings: AppSettings) {
         self.initialHost = initialHost
@@ -224,7 +238,7 @@ struct RemoteSessionView: View {
                     .background(Color.white.opacity(0.10), in: Circle())
             }
             .frame(minWidth: 44, minHeight: 44)
-            .accessibilityLabel("호스트 목록으로 돌아가기")
+            .accessibilityLabel(L10n.tr("Back to host list", "호스트 목록으로 돌아가기"))
 
             Spacer(minLength: 4)
 
@@ -238,7 +252,7 @@ struct RemoteSessionView: View {
 
     private var hostSwitcherPill: some View {
         Menu {
-            Section("호스트 전환") {
+            Section(L10n.tr("Switch Host", "호스트 전환")) {
                 ForEach(settings.hosts) { h in
                     Button {
                         currentHost = h
@@ -252,7 +266,7 @@ struct RemoteSessionView: View {
                 }
             }
             if session.telemetry.connected {
-                Section("현재 스트림") {
+                Section(L10n.tr("Active Stream", "현재 스트림")) {
                     Text("\(session.telemetry.codecName) · \(Int(session.telemetry.fps.rounded()))fps · \(String(format: "%.0f", session.telemetry.netMs))ms")
                     if !session.telemetry.encoderName.isEmpty {
                         Text(session.telemetry.encoderName)
@@ -285,7 +299,7 @@ struct RemoteSessionView: View {
             .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
         }
         .tint(.white)
-        .accessibilityLabel("호스트 전환: \(currentHost.name)")
+        .accessibilityLabel(L10n.tr("Switch Host: \(currentHost.name)", "호스트 전환: \(currentHost.name)"))
     }
 
     private var overflowMoreMenu: some View {
@@ -294,7 +308,7 @@ struct RemoteSessionView: View {
                 session.toggleAudio()
             } label: {
                 Label(
-                    session.audioEnabled ? "오디오 끄기" : "오디오 켜기",
+                    session.audioEnabled ? L10n.tr("Mute Audio", "오디오 끄기") : L10n.tr("Unmute Audio", "오디오 켜기"),
                     systemImage: session.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash"
                 )
             }
@@ -302,20 +316,23 @@ struct RemoteSessionView: View {
             Button {
                 session.sendLocalClipboard()
             } label: {
-                Label("클립보드 붙여넣기", systemImage: "doc.on.clipboard")
+                Label(L10n.tr("Send Clipboard", "클립보드 붙여넣기"), systemImage: "doc.on.clipboard")
             }
 
             Button {
                 showFileImporter = true
             } label: {
-                Label("파일 전송", systemImage: "paperclip")
+                Label(L10n.tr("Send File", "파일 전송"), systemImage: "paperclip")
             }
 
             if session.telemetry.monitorCount > 1 {
                 Button {
                     session.switchMonitor()
                 } label: {
-                    Label("화면 전환 (현재 \(session.telemetry.monitorIdx + 1)번)", systemImage: "display.2")
+                    Label(
+                        L10n.tr("Switch Monitor (#\(session.telemetry.monitorIdx + 1))", "화면 전환 (현재 \(session.telemetry.monitorIdx + 1)번)"),
+                        systemImage: "display.2"
+                    )
                 }
             }
 
@@ -323,7 +340,7 @@ struct RemoteSessionView: View {
                 session.toggleControl()
             } label: {
                 Label(
-                    session.controlEnabled ? "보기 전용으로 전환" : "입력 제어 켜기",
+                    session.controlEnabled ? L10n.tr("Switch to View-Only", "보기 전용으로 전환") : L10n.tr("Enable Input Control", "입력 제어 켜기"),
                     systemImage: session.controlEnabled ? "eye" : "cursorarrow"
                 )
             }
@@ -333,7 +350,7 @@ struct RemoteSessionView: View {
             Button {
                 showSettings = true
             } label: {
-                Label("설정", systemImage: "gearshape")
+                Label(L10n.tr("Settings", "설정"), systemImage: "gearshape")
             }
         } label: {
             Image(systemName: "ellipsis")
@@ -345,7 +362,7 @@ struct RemoteSessionView: View {
         }
         .tint(.white)
         .frame(minWidth: 44, minHeight: 44)
-        .accessibilityLabel("추가 기능")
+        .accessibilityLabel(L10n.tr("More actions", "추가 기능"))
     }
 
     // MARK: - Live Voice Transcript & AI Status Strip
@@ -359,14 +376,16 @@ struct RemoteSessionView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(
                         speech.liveTranscript.isEmpty
-                            ? (ai.isContinuousArmed ? "연속 듣는 중… 말씀하시면 자동 실행" : "말씀하세요… 멈추면 바로 실행")
+                            ? (ai.isContinuousArmed
+                                ? L10n.tr("Listening continuously… speak to execute", "연속 듣는 중… 말씀하시면 자동 실행")
+                                : L10n.tr("Speak now… pauses trigger execution", "말씀하세요… 멈추면 바로 실행"))
                             : speech.liveTranscript
                     )
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white)
                     .lineLimit(2)
                     if !speech.liveTranscript.isEmpty {
-                        Text("버튼을 다시 누르면 즉시 실행 · \"마이크 꺼\"로 종료")
+                        Text(L10n.tr("Tap again to run now · Say \"Stop\" to end", "버튼을 다시 누르면 즉시 실행 · \"마이크 꺼\"로 종료"))
                             .font(.caption2)
                             .foregroundStyle(.green.opacity(0.85))
                     }
@@ -380,7 +399,7 @@ struct RemoteSessionView: View {
                         .foregroundStyle(.white.opacity(0.65))
                         .frame(width: 36, height: 36)
                 }
-                .accessibilityLabel("음성 취소")
+                .accessibilityLabel(L10n.tr("Cancel voice", "음성 취소"))
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -395,12 +414,12 @@ struct RemoteSessionView: View {
                 ProgressView()
                     .tint(.cyan)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(ai.statusText.isEmpty ? "AI가 화면을 분석하고 있습니다…" : ai.statusText)
+                    Text(ai.statusText.isEmpty ? L10n.tr("AI is analyzing the screen…", "AI가 화면을 분석하고 있습니다…") : ai.statusText)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white)
                         .lineLimit(2)
                     if !ai.lastUserUtterance.isEmpty {
-                        Text("지시: \(ai.lastUserUtterance)")
+                        Text(L10n.tr("Command: \(ai.lastUserUtterance)", "지시: \(ai.lastUserUtterance)"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -430,7 +449,11 @@ struct RemoteSessionView: View {
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.leading)
                             .lineLimit(2)
-                        Text(ai.isContinuousArmed ? "보고 끝나면 자동으로 다시 듣습니다 · 탭해 바로 말하기" : "탭해서 다음 명령 말하기")
+                        Text(
+                            ai.isContinuousArmed
+                                ? L10n.tr("Auto-resumes listening after speaking · Tap to interrupt", "보고 끝나면 자동으로 다시 듣습니다 · 탭해 바로 말하기")
+                                : L10n.tr("Tap to speak next command", "탭해서 다음 명령 말하기")
+                        )
                             .font(.caption2)
                             .foregroundStyle(.cyan.opacity(0.85))
                     }
@@ -463,7 +486,7 @@ struct RemoteSessionView: View {
                             .foregroundStyle(.white.opacity(0.6))
                             .frame(width: 32, height: 32)
                     }
-                    .accessibilityLabel("오류 닫기")
+                    .accessibilityLabel(L10n.tr("Dismiss error", "오류 닫기"))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -473,9 +496,10 @@ struct RemoteSessionView: View {
                         .stroke(Color.orange.opacity(0.45), lineWidth: 1)
                 )
             } else if !ai.statusText.isEmpty {
+                let isErr = ai.statusText.hasPrefix("오류") || ai.statusText.hasPrefix("Error")
                 HStack(spacing: 8) {
-                    Image(systemName: ai.statusText.hasPrefix("오류") ? "exclamationmark.circle.fill" : "sparkles")
-                        .foregroundStyle(ai.statusText.hasPrefix("오류") ? .red : .cyan)
+                    Image(systemName: isErr ? "exclamationmark.circle.fill" : "sparkles")
+                        .foregroundStyle(isErr ? .red : .cyan)
                     Text(ai.statusText)
                         .font(.caption)
                         .foregroundStyle(.white)
@@ -488,7 +512,7 @@ struct RemoteSessionView: View {
                             .foregroundStyle(.white.opacity(0.6))
                             .frame(width: 32, height: 32)
                     }
-                    .accessibilityLabel("상태 닫기")
+                    .accessibilityLabel(L10n.tr("Dismiss status", "상태 닫기"))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -527,14 +551,14 @@ struct RemoteSessionView: View {
     private var directTouchSummaryDeck: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("직접 터치 모드", systemImage: "hand.point.up.left.fill")
+                Label(L10n.tr("Direct Touch Mode", "직접 터치 모드"), systemImage: "hand.point.up.left.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.cyan)
                 Spacer()
                 Button {
                     trackpadMode = true
                 } label: {
-                    Text("트랙패드로 전환")
+                    Text(L10n.tr("Switch to Trackpad", "트랙패드로 전환"))
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.85))
                         .padding(.horizontal, 10)
@@ -545,10 +569,10 @@ struct RemoteSessionView: View {
 
             if ai.logs.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("위 PC 화면을 직접 탭·드래그하거나 두 손가락으로 확대하세요.")
+                    Text(L10n.tr("Tap or drag the PC screen above, or pinch with two fingers to zoom.", "위 PC 화면을 직접 탭·드래그하거나 두 손가락으로 확대하세요."))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("하단 중앙 마이크를 한 번 누르면 말로 계속 조작할 수 있습니다.")
+                    Text(L10n.tr("Tap the bottom-center mic once for continuous hands-free voice control.", "하단 중앙 마이크를 한 번 누르면 말로 계속 조작할 수 있습니다."))
                         .font(.caption2)
                         .foregroundStyle(.secondary.opacity(0.85))
                 }
@@ -590,7 +614,7 @@ struct RemoteSessionView: View {
         HStack(alignment: .bottom, spacing: 4) {
             dockActionSlot(
                 icon: "keyboard",
-                label: "키보드",
+                label: L10n.tr("Keys", "키보드"),
                 active: showKeyboardBar
             ) {
                 toggleKeyboard()
@@ -598,7 +622,7 @@ struct RemoteSessionView: View {
 
             dockActionSlot(
                 icon: "sparkles",
-                label: "AI기록",
+                label: L10n.tr("AI Log", "AI기록"),
                 active: showAiSheet,
                 badgeCount: ai.logs.count
             ) {
@@ -620,7 +644,7 @@ struct RemoteSessionView: View {
 
             dockActionSlot(
                 icon: trackpadMode ? "hand.draw.fill" : "hand.point.up.left.fill",
-                label: trackpadMode ? "트랙패드" : "직접터치",
+                label: trackpadMode ? L10n.tr("Trackpad", "트랙패드") : L10n.tr("Touch", "직접터치"),
                 active: trackpadMode
             ) {
                 trackpadMode.toggle()
@@ -628,7 +652,7 @@ struct RemoteSessionView: View {
 
             dockActionSlot(
                 icon: "repeat",
-                label: settings.continuousVoiceMode ? "연속" : "1회",
+                label: settings.continuousVoiceMode ? L10n.tr("Loop", "연속") : L10n.tr("Once", "1회"),
                 active: settings.continuousVoiceMode,
                 accent: ai.isContinuousArmed ? .green : .cyan
             ) {
@@ -722,7 +746,7 @@ struct RemoteSessionView: View {
                                         .background(.ultraThinMaterial, in: Circle())
                                 }
                                 .frame(minWidth: 40, minHeight: 40)
-                                .accessibilityLabel("닫기")
+                                .accessibilityLabel(L10n.tr("Close", "닫기"))
 
                                 hostSwitcherPill
 
@@ -780,7 +804,7 @@ struct RemoteSessionView: View {
                             .background(Color.white.opacity(0.10), in: Circle())
                     }
                     .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityLabel("우측 도구 펼치기")
+                    .accessibilityLabel(L10n.tr("Expand right toolbar", "우측 도구 펼치기"))
 
                     Spacer()
 
@@ -818,14 +842,14 @@ struct RemoteSessionView: View {
                                 .frame(width: 34, height: 34)
                                 .background(Color.white.opacity(0.09), in: Circle())
                         }
-                        .accessibilityLabel("우측 도구 접기")
+                        .accessibilityLabel(L10n.tr("Collapse right toolbar", "우측 도구 접기"))
                     }
 
                     // Upper controls: Keyboard & AI Log
                     VStack(spacing: 4) {
                         railCompactButton(
                             icon: "keyboard",
-                            label: "키보드",
+                            label: L10n.tr("Keys", "키보드"),
                             active: showKeyboardBar
                         ) {
                             toggleKeyboard()
@@ -833,7 +857,7 @@ struct RemoteSessionView: View {
 
                         railCompactButton(
                             icon: "sparkles",
-                            label: "AI기록",
+                            label: L10n.tr("AI Log", "AI기록"),
                             active: showAiSheet,
                             badgeCount: ai.logs.count
                         ) {
@@ -861,7 +885,7 @@ struct RemoteSessionView: View {
                     VStack(spacing: 4) {
                         railCompactButton(
                             icon: trackpadMode ? "hand.draw.fill" : "hand.point.up.left.fill",
-                            label: trackpadMode ? "트랙패드" : "직접터치",
+                            label: trackpadMode ? L10n.tr("Trackpad", "트랙패드") : L10n.tr("Touch", "직접터치"),
                             active: trackpadMode
                         ) {
                             trackpadMode.toggle()
@@ -869,7 +893,7 @@ struct RemoteSessionView: View {
 
                         railCompactButton(
                             icon: "repeat",
-                            label: settings.continuousVoiceMode ? "연속" : "1회",
+                            label: settings.continuousVoiceMode ? L10n.tr("Loop", "연속") : L10n.tr("Once", "1회"),
                             active: settings.continuousVoiceMode,
                             accent: ai.isContinuousArmed ? .green : .cyan
                         ) {
@@ -956,7 +980,10 @@ struct RemoteSessionView: View {
         if !settings.continuousVoiceMode {
             ai.isContinuousArmed = false
             if speech.isRecording && speech.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ai.disarmContinuousVoice(speech: speech, status: "1회 음성 모드로 전환했습니다.")
+                ai.disarmContinuousVoice(
+                    speech: speech,
+                    status: L10n.tr("Switched to single-shot voice mode.", "1회 음성 모드로 전환했습니다.")
+                )
             }
         } else {
             if settings.hapticsEnabled {
@@ -1004,10 +1031,10 @@ private struct HeroVoiceButton: View {
 
     private var titleText: String {
         switch phase {
-        case .idle: return continuousEnabled ? "말하기" : "1회 말하기"
-        case .listening: return "듣는 중"
+        case .idle: return continuousEnabled ? L10n.tr("Speak", "말하기") : L10n.tr("Speak Once", "1회 말하기")
+        case .listening: return L10n.tr("Listening", "듣는 중")
         case .executing: return "STOP"
-        case .speaking: return "보고 중"
+        case .speaking: return L10n.tr("Speaking", "보고 중")
         }
     }
 
@@ -1065,11 +1092,11 @@ private struct RemoteTrackpadDeck: View {
                 Image(systemName: "hand.draw")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.cyan.opacity(0.85))
-                Text("트랙패드")
+                Text(L10n.tr("Trackpad", "트랙패드"))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(Color.white.opacity(0.76))
                 Spacer(minLength: 4)
-                Text("이동 · 탭 클릭 · 2손가락 스크롤")
+                Text(L10n.tr("Move · Tap Click · 2-Finger Scroll", "이동 · 탭 클릭 · 2손가락 스크롤"))
                     .font(.caption2)
                     .foregroundStyle(Color.white.opacity(0.45))
                     .lineLimit(1)
@@ -1092,7 +1119,7 @@ private struct RemoteTrackpadDeck: View {
                 Button {
                     triggerClick(button: 1)
                 } label: {
-                    Text("좌클릭")
+                    Text(L10n.tr("Left Click", "좌클릭"))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.75))
                         .frame(maxWidth: .infinity, minHeight: 38)
@@ -1107,7 +1134,7 @@ private struct RemoteTrackpadDeck: View {
                 Button {
                     triggerClick(button: 2)
                 } label: {
-                    Text("우클릭")
+                    Text(L10n.tr("Right Click", "우클릭"))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.75))
                         .frame(maxWidth: .infinity, minHeight: 38)

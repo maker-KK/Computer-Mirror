@@ -1176,7 +1176,10 @@ pub fn run() -> io::Result<()> {
         cm_mac_set_lock_on_disconnect(cfg.lock_on_disconnect as u8);
         cm_mac_set_audio_enabled(cfg.audio_enabled as u8);
     };
-    set_mac_status(&format!("대기 중 ({bind_ip})"));
+    set_mac_status(&format!(
+        "{} ({bind_ip})",
+        crate::i18n::tr("Idle", "대기 중")
+    ));
 
     let mut gpu_buf = [0 as c_char; 128];
     unsafe { cm_mac_gpu_name(gpu_buf.as_mut_ptr(), gpu_buf.len()) };
@@ -1353,7 +1356,10 @@ fn run_udp_host_loop(
                     file_server,
                 ) {
                     mac_log(&format!("[mac-host] Session ended with error: {e}"));
-                    set_mac_status(&format!("대기 중 ({bind_ip})"));
+                    set_mac_status(&format!(
+        "{} ({bind_ip})",
+        crate::i18n::tr("Idle", "대기 중")
+    ));
                 }
             }
             _ => {}
@@ -1461,7 +1467,11 @@ fn run_session(
         init_mbps,
         enc_name
     ));
-    set_mac_status(&format!("원격 연결 중 ({})", peer_ctrl.ip()));
+    set_mac_status(&format!(
+        "{} ({})",
+        crate::i18n::tr("Connected", "원격 연결 중"),
+        peer_ctrl.ip()
+    ));
 
     let ack = HelloAck {
         nonce,
@@ -1861,7 +1871,10 @@ fn run_session(
     drop(file_auth_guard);
     input.release_all();
     drop(pipeline);
-    set_mac_status(&format!("대기 중 ({bind_ip})"));
+    set_mac_status(&format!(
+        "{} ({bind_ip})",
+        crate::i18n::tr("Idle", "대기 중")
+    ));
 
     let shutting_down = unsafe { cm_mac_should_shutdown() != 0 };
     let lock_enabled = unsafe { cm_mac_get_lock_on_disconnect() != 0 };

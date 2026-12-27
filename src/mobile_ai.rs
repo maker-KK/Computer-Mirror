@@ -40,6 +40,22 @@ Rules:\n\
 - When the user task is answered or finished (or if asked to only describe the screen), set \"action\":\"done\" and put the concise Korean answer in \"message\".\n\
 - Keep \"thought\" and \"message\" concise and in Korean.";
 
+const SYSTEM_PROMPT_EN: &str = "\
+You are a fast desktop computer-use AI controlling a Windows PC screen in real time.\n\
+Respond with EXACTLY ONE JSON object and nothing else:\n\
+{\"thought\":\"short English description\",\"action\":\"click|double_click|right_click|move|type|key|scroll|wait|done\",\"x\":0.5,\"y\":0.5,\"text\":\"\",\"key\":\"\",\"delta\":0,\"message\":\"\"}\n\
+Rules:\n\
+- x and y are normalized coordinates between 0.0 (left/top) and 1.0 (right/bottom).\n\
+- For \"type\", put the literal text to type in \"text\".\n\
+- For \"key\", put one chord in \"key\" (examples: \"enter\", \"esc\", \"tab\", \"backspace\", \"win\", \"ctrl+c\", \"ctrl+v\", \"ctrl+l\").\n\
+- For \"scroll\", put \"delta\" (-240 scrolls down, +240 scrolls up).\n\
+- When the user task is answered or finished (or if asked to only describe the screen), set \"action\":\"done\" and put the concise English answer in \"message\".\n\
+- Keep \"thought\" and \"message\" concise and in English.";
+
+fn default_system_prompt() -> &'static str {
+    crate::i18n::tr(SYSTEM_PROMPT_EN, SYSTEM_PROMPT_KO)
+}
+
 #[derive(Debug, Clone)]
 pub struct AiEngineConfig {
     pub llm_url: String,
@@ -131,7 +147,7 @@ impl ParsedAiAction {
 
     pub fn manual_click(x: f64, y: f64) -> Self {
         let mut a = Self::done(String::new());
-        a.thought = "수동 클릭".into();
+        a.thought = crate::i18n::tr("Manual click", "수동 클릭").into();
         a.action = "click".into();
         a.x = x.clamp(0.0, 1.0);
         a.y = y.clamp(0.0, 1.0);
@@ -198,10 +214,12 @@ pub fn is_lazy_explain_reply(reply: &str) -> bool {
     if s.chars().count() < 24 {
         return true;
     }
+    let low = s.to_ascii_lowercase();
     const LAZY: &[&str] = &[
         "설명했습니다", "설명해 드렸습니다", "확인했습니다", "완료했습니다", "요약했습니다",
+        "explained.", "done.", "completed.", "summarized.",
     ];
-    LAZY.iter().any(|p| s.contains(p)) && s.chars().count() < 40
+    LAZY.iter().any(|p| s.contains(p) || low.contains(p)) && s.chars().count() < 40
 }
 
 pub const CM_STEP_JSON_SCHEMA: &str = r#"{"type":"object","properties":{"thought":{"type":"string"},"action":{"type":"string","enum":["click_element","inspect_ui","focus_window","search_files","open_path","open_url","open_app","clipboard_read","clipboard_write","see_screen","click","double_click","right_click","move","drag","type","key","key_sequence","key_down","key_up","key_hold","mouse_down","mouse_up","mouse_hold","mouse_move_relative","release_all","scroll","wait","annotate","callout","done"]},"plan":{"type":"array","items":{"type":"string"}},"completed":{"type":"array","items":{"type":"string"}},"next_step":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"dx":{"type":"integer"},"dy":{"type":"integer"},"duration_ms":{"type":"integer"},"button":{"type":"string"},"element_id":{"type":"integer"},"double":{"type":"boolean"},"text":{"type":"string"},"key":{"type":"string"},"keys":{"type":"array","items":{"type":"string"}},"title":{"type":"string"},"url":{"type":"string"},"app":{"type":"string"},"query":{"type":"string"},"folder":{"type":"string"},"path":{"type":"string"},"delta":{"type":"integer"},"label":{"type":"string"},"message":{"type":"string"},"actions":{"type":"array","items":{"type":"object","properties":{"action":{"type":"string"},"act":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"dx":{"type":"integer"},"dy":{"type":"integer"},"duration_ms":{"type":"integer"},"ms":{"type":"integer"},"button":{"type":"string"},"key":{"type":"string"},"text":{"type":"string"},"element_id":{"type":"integer"},"label":{"type":"string"}},"required":["action"]}}},"required":["action"]}"#;
@@ -463,9 +481,14 @@ impl AiController {
             let _ = child.kill();
             let _ = child.wait();
         }
-        (self.broadcast)(
-            "{\"type\":\"ai_stopped\",\"message\":\"즉시 정지 완료 (모든 입력 해제됨)\"}",
+        let stop_msg = crate::i18n::tr(
+            "Emergency stop complete (all inputs released)",
+            "즉시 정지 완료 (모든 입력 해제됨)",
         );
+        (self.broadcast)(&format!(
+            "{{\"type\":\"ai_stopped\",\"message\":\"{}\"}}",
+            json_escape(stop_msg)
+        ));
     }
 
     /// Calls local LLM with 3-brain routing (`smart` / `fast` / `accurate`), multi-turn history,
@@ -606,19 +629,31 @@ impl AiController {
             }
         }
 
-        let (raw_resp, used_model) =
-            success.ok_or_else(|| format!("로컬 LLM 호출 실패 ({last_err})"))?;
+        let (raw_resp, used_model) = success.ok_or_else(|| {
+            format!(
+                "{} ({last_err})",
+                crate::i18n::tr("Local LLM request failed", "로컬 LLM 호출 실패")
+            )
+        })?;
         let llm_ms = t0.elapsed().as_millis();
 
-        let parsed_resp =
-            parse_json(&raw_resp).ok_or_else(|| "LLM 응답 JSON 파싱 실패".to_owned())?;
+        let parsed_resp = parse_json(&raw_resp).ok_or_else(|| {
+            crate::i18n::tr("Failed to parse LLM JSON response", "LLM 응답 JSON 파싱 실패")
+                .to_owned()
+        })?;
         let content = parsed_resp
             .get("choices")
             .and_then(JsonVal::as_arr)
             .and_then(|arr| arr.first())
             .and_then(|c| c.get("message"))
             .and_then(|m| m.get_str("content"))
-            .ok_or_else(|| "LLM 응답에 content가 없습니다.".to_owned())?;
+            .ok_or_else(|| {
+                crate::i18n::tr(
+                    "LLM response is missing message content.",
+                    "LLM 응답에 content가 없습니다.",
+                )
+                .to_owned()
+            })?;
         Ok((content.trim().to_owned(), used_model, llm_ms))
     }
 
@@ -664,10 +699,10 @@ impl AiController {
         model_profile: Option<&str>,
     ) -> Result<(String, String, u128), String> {
         if user_prompt.trim().is_empty() {
-            return Err("user_prompt가 비어 있습니다.".into());
+            return Err(crate::i18n::tr("user_prompt is empty.", "user_prompt가 비어 있습니다.").into());
         }
         let sys = if system_prompt.trim().is_empty() {
-            SYSTEM_PROMPT_KO
+            default_system_prompt()
         } else {
             system_prompt
         };
@@ -690,14 +725,18 @@ impl AiController {
     ) -> Result<String, String> {
         let task = prompt.trim();
         if task.is_empty() {
-            return Err("지시 문장을 입력해 주세요.".into());
+            return Err(crate::i18n::tr("Please enter a command.", "지시 문장을 입력해 주세요.").into());
         }
         if self
             .running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err("이미 다른 AI 작업이 실행 중입니다. 먼저 STOP을 누르세요.".into());
+            return Err(crate::i18n::tr(
+                "Another AI task is already running. Press STOP first.",
+                "이미 다른 AI 작업이 실행 중입니다. 먼저 STOP을 누르세요.",
+            )
+            .into());
         }
         self.stop_flag.store(false, Ordering::Release);
 
@@ -740,13 +779,21 @@ impl AiController {
                 if let Some(ref v) = viewer {
                     v.release_all();
                 }
-                return Ok("음성 정지 명령을 처리했습니다.".into());
+                return Ok(crate::i18n::tr(
+                    "Voice stop command processed.",
+                    "음성 정지 명령을 처리했습니다.",
+                )
+                .into());
             }
             InstantResolution::Blocked(reason) => return Err(reason),
             InstantResolution::Actions(acts) => {
                 for (i, act) in acts.iter().enumerate() {
                     if self.stop_flag.load(Ordering::Acquire) {
-                        return Ok("사용자가 즉시 정지했습니다.".into());
+                        return Ok(crate::i18n::tr(
+                            "Stopped immediately by user.",
+                            "사용자가 즉시 정지했습니다.",
+                        )
+                        .into());
                     }
                     let step_num = i + 1;
                     let step_msg = format!(
@@ -769,7 +816,11 @@ impl AiController {
                         break;
                     }
                     let Some(ref v) = viewer else {
-                        return Err("원격 호스트가 연결되어 있지 않아 실행할 수 없습니다.".into());
+                        return Err(crate::i18n::tr(
+                            "Cannot execute because no remote host is connected.",
+                            "원격 호스트가 연결되어 있지 않아 실행할 수 없습니다.",
+                        )
+                        .into());
                     };
                     check_action_safety(act)?;
                     execute_action_via_viewer(v, act);
@@ -788,14 +839,23 @@ impl AiController {
 
         for step in 1..=max_steps {
             if self.stop_flag.load(Ordering::Acquire) {
-                return Ok("사용자가 즉시 정지했습니다.".into());
+                return Ok(crate::i18n::tr(
+                    "Stopped immediately by user.",
+                    "사용자가 즉시 정지했습니다.",
+                )
+                .into());
             }
 
             if let Some(ref v) = viewer {
                 v.request_idr();
             }
-            let jpg = wait_for_jpeg(&transcoder, Duration::from_millis(2500))
-                .ok_or_else(|| "라이브 화면 프레임을 받지 못했습니다 (Host 연결 확인 필요).".to_owned())?;
+            let jpg = wait_for_jpeg(&transcoder, Duration::from_millis(2500)).ok_or_else(|| {
+                crate::i18n::tr(
+                    "No live screen frame received (check host connection).",
+                    "라이브 화면 프레임을 받지 못했습니다 (Host 연결 확인 필요).",
+                )
+                .to_owned()
+            })?;
 
             let user_prompt = if history_note.is_empty() {
                 format!("Task: {task}")
@@ -805,10 +865,14 @@ impl AiController {
 
             let b64_img = base64_encode(&jpg);
             let (content, _used_model, llm_ms) =
-                self.call_vision_chat(SYSTEM_PROMPT_KO, &user_prompt, &b64_img, 450, None)?;
+                self.call_vision_chat(default_system_prompt(), &user_prompt, &b64_img, 450, None)?;
 
             if self.stop_flag.load(Ordering::Acquire) {
-                return Ok("사용자가 즉시 정지했습니다.".into());
+                return Ok(crate::i18n::tr(
+                    "Stopped immediately by user.",
+                    "사용자가 즉시 정지했습니다.",
+                )
+                .into());
             }
 
             let act = parse_ai_action(&content).unwrap_or_else(|| ParsedAiAction::done(content.trim().to_owned()));
@@ -838,7 +902,11 @@ impl AiController {
             }
 
             let Some(ref v) = viewer else {
-                return Err("원격 호스트가 연결되어 있지 않아 실행할 수 없습니다.".into());
+                return Err(crate::i18n::tr(
+                    "Cannot execute because no remote host is connected.",
+                    "원격 호스트가 연결되어 있지 않아 실행할 수 없습니다.",
+                )
+                .into());
             };
             check_action_safety(&act)?;
             execute_action_via_viewer(v, &act);
@@ -869,13 +937,15 @@ impl AiController {
         };
         if !self.cfg.deskdive_bin.exists() {
             return Err(format!(
-                "DeskDive 바이너리가 없습니다: {}",
+                "{}: {}",
+                crate::i18n::tr("DeskDive binary not found", "DeskDive 바이너리가 없습니다"),
                 self.cfg.deskdive_bin.display()
             ));
         }
         if !cfg_path.exists() {
             return Err(format!(
-                "DeskDive 설정 파일이 없습니다: {}",
+                "{}: {}",
+                crate::i18n::tr("DeskDive config file not found", "DeskDive 설정 파일이 없습니다"),
                 cfg_path.display()
             ));
         }
@@ -910,9 +980,12 @@ impl AiController {
             cmd.creation_flags(0x0800_0000);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("DeskDive 실행 실패: {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "{}: {e}",
+                crate::i18n::tr("Failed to launch DeskDive", "DeskDive 실행 실패")
+            )
+        })?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         *self.active_child.lock().unwrap() = Some(child);
@@ -924,7 +997,11 @@ impl AiController {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
-                return Ok("DeskDive 실행을 즉시 정지했습니다.".into());
+                return Ok(crate::i18n::tr(
+                    "DeskDive stopped immediately.",
+                    "DeskDive 실행을 즉시 정지했습니다.",
+                )
+                .into());
             }
             let done = {
                 let mut g = self.active_child.lock().unwrap();
@@ -934,7 +1011,13 @@ impl AiController {
                         Ok(None) => None,
                         Err(_) => Some(false),
                     },
-                    None => return Ok("DeskDive 실행이 중단되었습니다.".into()),
+                    None => {
+                        return Ok(crate::i18n::tr(
+                            "DeskDive execution aborted.",
+                            "DeskDive 실행이 중단되었습니다.",
+                        )
+                        .into())
+                    }
                 }
             };
             if let Some(ok) = done {
@@ -946,7 +1029,11 @@ impl AiController {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
-                return Err("DeskDive 실행 시간 초과(90s)".into());
+                return Err(crate::i18n::tr(
+                    "DeskDive execution timed out (90s)",
+                    "DeskDive 실행 시간 초과(90s)",
+                )
+                .into());
             }
             thread::sleep(Duration::from_millis(50));
         };
@@ -962,9 +1049,13 @@ impl AiController {
         let summary = if !out_s.trim().is_empty() {
             out_s.trim().to_owned()
         } else if !status {
-            format!("DeskDive 오류: {}", err_s.trim())
+            format!(
+                "{}: {}",
+                crate::i18n::tr("DeskDive error", "DeskDive 오류"),
+                err_s.trim()
+            )
         } else {
-            "DeskDive 완료".into()
+            crate::i18n::tr("DeskDive complete", "DeskDive 완료").into()
         };
         (self.broadcast)(&format!(
             "{{\"type\":\"ai_status\",\"state\":\"done\",\"engine\":\"deskdive\",\"dry_run\":{dry_run},\"message\":\"{}\"}}",

@@ -103,12 +103,20 @@ pub fn is_high_risk_label(label: &str) -> bool {
 /// Validates any action (instant OR model-generated) before input injection.
 pub fn check_action_safety(act: &ParsedAiAction) -> Result<(), String> {
     if act.action == "type" && is_denied_typed_text(&act.text) {
-        return Err("안전 차단: 위험한 시스템/셸 명령은 자동으로 입력할 수 없습니다.".into());
+        return Err(crate::i18n::tr(
+            "Safety block: dangerous system/shell commands cannot be typed automatically.",
+            "안전 차단: 위험한 시스템/셸 명령은 자동으로 입력할 수 없습니다.",
+        )
+        .into());
     }
     if act.action == "open_url" {
         let u = act.url.trim().to_ascii_lowercase();
         if !u.starts_with("http://") && !u.starts_with("https://") {
-            return Err("안전 차단: http:// 또는 https:// URL만 바로 열 수 있습니다.".into());
+            return Err(crate::i18n::tr(
+                "Safety block: only http:// or https:// URLs can be opened directly.",
+                "안전 차단: http:// 또는 https:// URL만 바로 열 수 있습니다.",
+            )
+            .into());
         }
     }
     Ok(())
@@ -126,7 +134,11 @@ pub fn try_resolve(raw_task: &str, ctx: &InstantContext<'_>) -> InstantResolutio
     }
     if is_denied_typed_text(trimmed) {
         return InstantResolution::Blocked(
-            "안전 차단: 위험한 시스템/셸 명령은 실행할 수 없습니다.".into(),
+            crate::i18n::tr(
+                "Safety block: dangerous system/shell commands cannot be executed.",
+                "안전 차단: 위험한 시스템/셸 명령은 실행할 수 없습니다.",
+            )
+            .into(),
         );
     }
 
@@ -275,7 +287,7 @@ fn make_open_url(url: String, thought: &str, is_local_win: bool) -> Vec<ParsedAi
         vec![a]
     } else {
         vec![
-            make_key("ctrl+l", "주소창 이동"),
+            make_key("ctrl+l", crate::i18n::tr("Focus address bar", "주소창 이동")),
             make_type(format!("{url}\n"), thought),
         ]
     }
@@ -295,14 +307,18 @@ fn resolve_single(original: &str, norm: &str, ctx: &InstantContext<'_>) -> Optio
         "more" | "again" | "keepgoing" | "onemore" | "더" | "조금더" | "한번더" | "계속"
     ) {
         if let Some(d) = ctx.last_scroll_delta {
-            return Some(vec![make_scroll(d, "이전 스크롤 반복")]);
+            return Some(vec![make_scroll(d, crate::i18n::tr("Repeat last scroll", "이전 스크롤 반복"))]);
         }
         return None;
     }
 
     // 2. Scroll (Korean + English)
     if let Some(delta) = parse_scroll_delta(norm, &compact) {
-        let dir = if delta < 0 { "아래로 스크롤" } else { "위로 스크롤" };
+        let dir = if delta < 0 {
+            crate::i18n::tr("Scroll down", "아래로 스크롤")
+        } else {
+            crate::i18n::tr("Scroll up", "위로 스크롤")
+        };
         return Some(vec![make_scroll(delta, dir)]);
     }
 
@@ -311,84 +327,109 @@ fn resolve_single(original: &str, norm: &str, ctx: &InstantContext<'_>) -> Optio
     let key_match: Option<(&str, &str)> = match compact.as_str() {
         // New tab
         "newtab" | "opennewtab" | "openanewtab" | "새탭" | "새탭열어" | "새탭열어줘"
-        | "새탭열기" | "브라우저에서새탭을열어줘" | "브라우저새탭" => Some(("ctrl+t", "새 탭 열기")),
+        | "새탭열기" | "브라우저에서새탭을열어줘" | "브라우저새탭" => {
+            Some(("ctrl+t", crate::i18n::tr("Open new tab", "새 탭 열기")))
+        }
         // Close tab
         "closetab" | "closethistab" | "closethe" | "탭닫아" | "탭닫기" | "탭닫아줘"
-        | "이탭닫아" | "이탭닫아줘" | "현재탭닫기" => Some(("ctrl+w", "현재 탭 닫기")),
+        | "이탭닫아" | "이탭닫아줘" | "현재탭닫기" => {
+            Some(("ctrl+w", crate::i18n::tr("Close current tab", "현재 탭 닫기")))
+        }
         // Next / Prev tab
         "nexttab" | "gotonexttab" | "switchtonexttab" | "다음탭" | "다음탭으로"
-        | "다음탭으로가" | "다음탭열어" => Some(("ctrl+tab", "다음 탭 이동")),
+        | "다음탭으로가" | "다음탭열어" => {
+            Some(("ctrl+tab", crate::i18n::tr("Switch to next tab", "다음 탭 이동")))
+        }
         "prevtab" | "previoustab" | "gotoprevioustab" | "이전탭" | "이전탭으로"
-        | "이전탭으로가" => Some(("ctrl+shift+tab", "이전 탭 이동")),
+        | "이전탭으로가" => Some((
+            "ctrl+shift+tab",
+            crate::i18n::tr("Switch to previous tab", "이전 탭 이동"),
+        )),
         // Reload / Refresh
         "reload" | "refresh" | "reloadpage" | "refreshpage" | "reloadthispage"
         | "새로고침" | "새로고침해" | "새로고침해줘" | "리로드" | "페이지새로고침" => {
-            Some(("ctrl+r", "페이지 새로고침"))
+            Some(("ctrl+r", crate::i18n::tr("Reload page", "페이지 새로고침")))
         }
         // Back / Forward
         "back" | "goback" | "previouspage" | "뒤로" | "뒤로가" | "뒤로가기" | "뒤로가줘"
-        | "이전페이지" => Some((if mac { "ctrl+[" } else { "alt+left" }, "뒤로 가기")),
+        | "이전페이지" => Some((
+            if mac { "ctrl+[" } else { "alt+left" },
+            crate::i18n::tr("Go back", "뒤로 가기"),
+        )),
         "forward" | "goforward" | "nextpage" | "앞으로" | "앞으로가" | "앞으로가기"
-        | "앞으로가줘" | "다음페이지" => {
-            Some((if mac { "ctrl+]" } else { "alt+right" }, "앞으로 가기"))
-        }
+        | "앞으로가줘" | "다음페이지" => Some((
+            if mac { "ctrl+]" } else { "alt+right" },
+            crate::i18n::tr("Go forward", "앞으로 가기"),
+        )),
         // Address bar
         "addressbar" | "urlbar" | "주소창" | "주소창열어" | "주소창으로" | "주소창클릭" => {
-            Some(("ctrl+l", "주소창 포커스"))
+            Some(("ctrl+l", crate::i18n::tr("Focus address bar", "주소창 포커스")))
         }
         // Zoom
         "zoomin" | "bigger" | "makeitbigger" | "확대" | "확대해" | "확대해줘" | "화면확대"
-        | "크게" | "글씨크게" => Some(("ctrl+=", "화면 확대")),
+        | "크게" | "글씨크게" => Some(("ctrl+=", crate::i18n::tr("Zoom in", "화면 확대"))),
         "zoomout" | "smaller" | "makeitsmaller" | "축소" | "축소해" | "축소해줘" | "화면축소"
-        | "작게" | "글씨작게" => Some(("ctrl+-", "화면 축소")),
+        | "작게" | "글씨작게" => Some(("ctrl+-", crate::i18n::tr("Zoom out", "화면 축소"))),
         "actualsize" | "realsize" | "100%" | "원래크기" | "원래크기로" | "기본크기" => {
-            Some(("ctrl+0", "원래 크기로 복원"))
+            Some(("ctrl+0", crate::i18n::tr("Reset zoom", "원래 크기로 복원")))
         }
         // Undo / Redo / Edit / Save / Find
         "undo" | "undothat" | "실행취소" | "되돌리기" | "되돌려" | "되돌려줘" | "방금거취소" => {
-            Some(("ctrl+z", "실행 취소"))
+            Some(("ctrl+z", crate::i18n::tr("Undo", "실행 취소")))
         }
-        "redo" | "redothat" | "다시실행" | "재실행" => {
-            Some((if mac { "ctrl+shift+z" } else { "ctrl+y" }, "다시 실행"))
-        }
+        "redo" | "redothat" | "다시실행" | "재실행" => Some((
+            if mac { "ctrl+shift+z" } else { "ctrl+y" },
+            crate::i18n::tr("Redo", "다시 실행"),
+        )),
         "copy" | "copythat" | "copythis" | "복사" | "복사해" | "복사해줘" => {
-            Some(("ctrl+c", "복사"))
+            Some(("ctrl+c", crate::i18n::tr("Copy", "복사")))
         }
         "paste" | "pastethat" | "pastehere" | "붙여넣기" | "붙여넣어" | "붙여넣어줘" => {
-            Some(("ctrl+v", "붙여넣기"))
+            Some(("ctrl+v", crate::i18n::tr("Paste", "붙여넣기")))
         }
-        "cut" | "cutthat" | "잘라내기" | "잘라내" | "잘라내줘" => Some(("ctrl+x", "잘라내기")),
+        "cut" | "cutthat" | "잘라내기" | "잘라내" | "잘라내줘" => {
+            Some(("ctrl+x", crate::i18n::tr("Cut", "잘라내기")))
+        }
         "selectall" | "selecteverything" | "전체선택" | "모두선택" | "다선택해" => {
-            Some(("ctrl+a", "전체 선택"))
+            Some(("ctrl+a", crate::i18n::tr("Select all", "전체 선택")))
         }
         "save" | "savethis" | "savefile" | "저장" | "저장해" | "저장해줘" => {
-            Some(("ctrl+s", "저장"))
+            Some(("ctrl+s", crate::i18n::tr("Save", "저장")))
         }
-        "find" | "찾기" | "찾기열어" | "페이지찾기" => Some(("ctrl+f", "찾기 열기")),
+        "find" | "찾기" | "찾기열어" | "페이지찾기" => {
+            Some(("ctrl+f", crate::i18n::tr("Open find", "찾기 열기")))
+        }
         // Desktop / Window switch
         "바탕화면" | "바탕화면보여줘" | "바탕화면으로" | "showdesktop" if !mac => {
-            Some(("win+d", "바탕화면 보기"))
+            Some(("win+d", crate::i18n::tr("Show desktop", "바탕화면 보기")))
         }
-        "창전환" | "다른창" | "이전창" | "switchwindow" => {
-            Some((if mac { "ctrl+tab" } else { "alt+tab" }, "창 전환"))
-        }
+        "창전환" | "다른창" | "이전창" | "switchwindow" => Some((
+            if mac { "ctrl+tab" } else { "alt+tab" },
+            crate::i18n::tr("Switch window", "창 전환"),
+        )),
         // Common single keys
         "엔터" | "엔터쳐" | "엔터쳐줘" | "엔터눌러" | "엔터눌러줘" | "pressenter"
-        | "hitenter" | "pressreturn" => Some(("enter", "Enter 입력")),
+        | "hitenter" | "pressreturn" => Some(("enter", crate::i18n::tr("Press Enter", "Enter 입력"))),
         "이스케이프" | "esc" | "esc눌러" | "esc눌러줘" | "pressesc" | "pressescape" => {
-            Some(("esc", "ESC 입력"))
+            Some(("esc", crate::i18n::tr("Press Esc", "ESC 입력")))
         }
         "스페이스" | "스페이스눌러" | "스페이스바" | "pressspace" => {
-            Some(("space", "Space 입력"))
+            Some(("space", crate::i18n::tr("Press Space", "Space 입력")))
         }
         "백스페이스" | "지워" | "한글자지워" | "pressbackspace" => {
-            Some(("backspace", "Backspace 입력"))
+            Some(("backspace", crate::i18n::tr("Press Backspace", "Backspace 입력")))
         }
-        "탭" | "탭눌러" | "presstab" => Some(("tab", "Tab 입력")),
-        "왼쪽" | "왼쪽방향키" | "pressleft" => Some(("left", "왼쪽 방향키")),
-        "오른쪽" | "오른쪽방향키" | "pressright" => Some(("right", "오른쪽 방향키")),
-        "위쪽" | "위방향키" | "pressup" => Some(("up", "위 방향키")),
-        "아래쪽" | "아래방향키" | "pressdown" => Some(("down", "아래 방향키")),
+        "탭" | "탭눌러" | "presstab" => Some(("tab", crate::i18n::tr("Press Tab", "Tab 입력"))),
+        "왼쪽" | "왼쪽방향키" | "pressleft" => {
+            Some(("left", crate::i18n::tr("Left arrow", "왼쪽 방향키")))
+        }
+        "오른쪽" | "오른쪽방향키" | "pressright" => {
+            Some(("right", crate::i18n::tr("Right arrow", "오른쪽 방향키")))
+        }
+        "위쪽" | "위방향키" | "pressup" => Some(("up", crate::i18n::tr("Up arrow", "위 방향키"))),
+        "아래쪽" | "아래방향키" | "pressdown" => {
+            Some(("down", crate::i18n::tr("Down arrow", "아래 방향키")))
+        }
         _ => None,
     };
     if let Some((k, thought)) = key_match {
@@ -397,9 +438,14 @@ fn resolve_single(original: &str, norm: &str, ctx: &InstantContext<'_>) -> Optio
 
     // 4. Find with query: "find <text>" or "<text> 찾아줘" / "페이지에서 <text> 찾아"
     if let Some(q) = parse_find_query(original, norm) {
+        let search_thought = if crate::i18n::is_korean() {
+            format!("'{q}' 검색")
+        } else {
+            format!("Search '{q}'")
+        };
         return Some(vec![
-            make_key("ctrl+f", "찾기 열기"),
-            make_type(format!("{q}\n"), &format!("'{q}' 검색")),
+            make_key("ctrl+f", crate::i18n::tr("Open find", "찾기 열기")),
+            make_type(format!("{q}\n"), &search_thought),
         ]);
     }
 
@@ -408,19 +454,30 @@ fn resolve_single(original: &str, norm: &str, ctx: &InstantContext<'_>) -> Optio
         if let Some(rest) = norm.strip_prefix(prefix) {
             let k = rest.trim();
             if is_safe_instant_key(k) {
-                return Some(vec![make_key(k, &format!("키 입력: {k}"))]);
+                return Some(vec![make_key(
+                    k,
+                    &format!("{}: {k}", crate::i18n::tr("Press key", "키 입력")),
+                )]);
             }
         }
     }
 
     // 6. Direct Type: "type <text>" / "<text> 입력해" / "<text> 쳐줘" / "<text> 써줘"
     if let Some(payload) = parse_type_payload(original, norm) {
-        return Some(vec![make_type(payload.clone(), &format!("텍스트 입력: {payload}"))]);
+        return Some(vec![make_type(
+            payload.clone(),
+            &format!("{}: {payload}", crate::i18n::tr("Type text", "텍스트 입력")),
+        )]);
     }
 
     // 7. Direct URL open: "open naver.com", "https://...", "네이버 열어", "유튜브 열어", "구글 열어"
     if let Some((url, label)) = parse_open_url(original, norm, &compact) {
-        return Some(make_open_url(url, &format!("{label} 열기"), ctx.is_local_win));
+        let open_thought = if crate::i18n::is_korean() {
+            format!("{label} 열기")
+        } else {
+            format!("Open {label}")
+        };
+        return Some(make_open_url(url, &open_thought, ctx.is_local_win));
     }
 
     // 8. Direct App open / Focus already-open window
@@ -443,7 +500,11 @@ fn resolve_single(original: &str, norm: &str, ctx: &InstantContext<'_>) -> Optio
                     let mut a = ParsedAiAction::done(String::new());
                     a.action = "click_element".into();
                     a.element_id = Some(id);
-                    a.thought = format!("UI 요소 '{name}' 즉시 클릭");
+                    a.thought = if crate::i18n::is_korean() {
+                        format!("UI 요소 '{name}' 즉시 클릭")
+                    } else {
+                        format!("Instant-click UI element '{name}'")
+                    };
                     return Some(vec![a]);
                 }
             }
@@ -644,13 +705,13 @@ fn parse_open_url(original: &str, norm: &str, compact: &str) -> Option<(String, 
     // Named frequent sites
     let preset: Option<(&str, &str)> = match compact {
         "네이버열어" | "네이버열어줘" | "네이버켜줘" | "네이버가줘" | "opennaver" => {
-            Some(("https://www.naver.com", "네이버"))
+            Some(("https://www.naver.com", crate::i18n::tr("Naver", "네이버")))
         }
         "구글열어" | "구글열어줘" | "구글켜줘" | "구글가줘" | "opengoogle" => {
-            Some(("https://www.google.com", "구글"))
+            Some(("https://www.google.com", crate::i18n::tr("Google", "구글")))
         }
         "유튜브열어" | "유튜브열어줘" | "유튜브켜줘" | "유튜브가줘" | "openyoutube" => {
-            Some(("https://www.youtube.com", "유튜브"))
+            Some(("https://www.youtube.com", crate::i18n::tr("YouTube", "유튜브")))
         }
         "깃허브열어" | "깃허브열어줘" | "opengithub" => {
             Some(("https://github.com", "GitHub"))
@@ -771,30 +832,48 @@ fn resolve_app_or_window(name: &str, ctx: &InstantContext<'_>) -> Option<Vec<Par
                 let mut a = ParsedAiAction::done(String::new());
                 a.action = "focus_window".into();
                 a.title = win.clone();
-                a.thought = format!("열린 창 '{win}' 즉시 전환");
+                a.thought = if crate::i18n::is_korean() {
+                    format!("열린 창 '{win}' 즉시 전환")
+                } else {
+                    format!("Focus open window '{win}'")
+                };
                 return Some(vec![a]);
             }
         }
         let mut a = ParsedAiAction::done(String::new());
         a.action = "open_app".into();
         a.app = canonical.to_owned();
-        a.thought = format!("앱 '{canonical}' 즉시 실행");
+        a.thought = if crate::i18n::is_korean() {
+            format!("앱 '{canonical}' 즉시 실행")
+        } else {
+            format!("Launch app '{canonical}'")
+        };
         return Some(vec![a]);
     }
 
     if mac {
         // Remote macOS host via Spotlight (ctrl -> Cmd mapping in Computer Mirror)
+        let launch_thought = if crate::i18n::is_korean() {
+            format!("macOS 앱 '{canonical}' 실행")
+        } else {
+            format!("Launch macOS app '{canonical}'")
+        };
         return Some(vec![
-            make_key("ctrl+space", "Spotlight 열기"),
-            make_type(format!("{canonical}\n"), &format!("macOS 앱 '{canonical}' 실행")),
+            make_key("ctrl+space", crate::i18n::tr("Open Spotlight", "Spotlight 열기")),
+            make_type(format!("{canonical}\n"), &launch_thought),
         ]);
     }
 
     // Remote Windows host via Win+R for well-known executables
     if matches!(canonical, "chrome" | "msedge" | "notepad" | "calc" | "explorer" | "wt") {
+        let launch_thought = if crate::i18n::is_korean() {
+            format!("원격 앱 '{canonical}' 실행")
+        } else {
+            format!("Launch remote app '{canonical}'")
+        };
         return Some(vec![
-            make_key("win+r", "실행 창 열기"),
-            make_type(format!("{canonical}\n"), &format!("원격 앱 '{canonical}' 실행")),
+            make_key("win+r", crate::i18n::tr("Open Run dialog", "실행 창 열기")),
+            make_type(format!("{canonical}\n"), &launch_thought),
         ]);
     }
 

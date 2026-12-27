@@ -202,14 +202,22 @@ impl ViewerBridgeHandler for MacViewerAiHandler {
             Err(_) => {
                 self.ctx.ai_snapshot_pending.store(false, Ordering::Release);
                 let _ = self.ctx.ai_snapshot_req.lock().unwrap().take();
-                Err("macOS 뷰어 스냅샷 대기 시간 초과".into())
+                Err(crate::i18n::tr(
+                    "Timed out waiting for macOS viewer snapshot",
+                    "macOS 뷰어 스냅샷 대기 시간 초과",
+                )
+                .into())
             }
         }
     }
 
     fn execute_action(&self, act: &ParsedAiAction) -> Result<String, String> {
         if !self.ctx.state.control_enabled.load(Ordering::Relaxed) {
-            return Err("뷰어가 '보기 전용' 모드입니다. F8을 눌러 조작 모드로 전환해 주세요.".into());
+            return Err(crate::i18n::tr(
+                "Viewer is in View-Only mode. Press F8 to switch to Control mode.",
+                "뷰어가 '보기 전용' 모드입니다. F8을 눌러 조작 모드로 전환해 주세요.",
+            )
+            .into());
         }
         execute_action_via_viewer(&self.ctx.state, act);
         Ok(act.action.clone())
@@ -917,7 +925,11 @@ pub fn run_mac_viewer(opts: CoreViewerOptions) -> io::Result<ViewerExit> {
                                 unsafe { cm_mac_free(jptr.cast()) };
                                 let _ = tx.send(Ok(jpg));
                             } else {
-                                let _ = tx.send(Err("CoreImage JPEG 인코딩 실패".into()));
+                                let _ = tx.send(Err(crate::i18n::tr(
+                                    "CoreImage JPEG encoding failed",
+                                    "CoreImage JPEG 인코딩 실패",
+                                )
+                                .into()));
                             }
                         }
                     }

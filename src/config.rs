@@ -177,6 +177,7 @@ pub struct AppConfig {
     pub disconnect_lock_grace_secs: u16,
     pub audio_enabled: bool,
     pub audio_codec: AudioCodecChoice,
+    pub language: String,
     pub allow_tearing: bool,
     pub show_hud: bool,
     pub show_toolbar: bool,
@@ -213,6 +214,7 @@ impl Default for AppConfig {
             disconnect_lock_grace_secs: 60,
             audio_enabled: true,
             audio_codec: AudioCodecChoice::Pcm,
+            language: "auto".into(),
             allow_tearing: true,
             show_hud: true,
             show_toolbar: true,
@@ -402,6 +404,7 @@ impl AppConfig {
     pub fn load(path: Option<&Path>) -> Self {
         let mut cfg = Self::load_file_only(path);
         cfg.apply_env();
+        crate::i18n::init_from_config(&cfg.language);
         cfg
     }
 
@@ -512,6 +515,16 @@ impl AppConfig {
         if let Ok(val) = std::env::var("COMPUTER_MIRROR_LOCK_GRACE_SECS") {
             if let Ok(secs) = val.parse::<u16>() {
                 self.disconnect_lock_grace_secs = secs.min(600);
+            }
+        }
+        if let Ok(val) = std::env::var("COMPUTER_MIRROR_LANG") {
+            if !val.trim().is_empty() {
+                self.language = crate::i18n::normalize_setting(&val).into();
+            }
+        }
+        if let Ok(val) = std::env::var("CM_LANG") {
+            if !val.trim().is_empty() {
+                self.language = crate::i18n::normalize_setting(&val).into();
             }
         }
     }
@@ -711,6 +724,7 @@ impl AppConfig {
                 }
                 "audio_enabled" => self.audio_enabled = val.eq_ignore_ascii_case("true"),
                 "audio_codec" => self.audio_codec = AudioCodecChoice::parse(&val),
+                "language" => self.language = crate::i18n::normalize_setting(&val).into(),
                 "allow_tearing" => self.allow_tearing = val.eq_ignore_ascii_case("true"),
                 "show_hud" => self.show_hud = val.eq_ignore_ascii_case("true"),
                 "show_toolbar" => self.show_toolbar = val.eq_ignore_ascii_case("true"),
@@ -849,9 +863,11 @@ audio_codec = \"{}\"\n",
         }
         out.push_str(&format!(
             "\n[viewer]\n\
+language = \"{}\"\n\
 allow_tearing = {}\n\
 show_hud = {}\n\
 show_toolbar = {}\n",
+            crate::i18n::normalize_setting(&self.language),
             self.allow_tearing,
             self.show_hud,
             self.show_toolbar,
@@ -962,6 +978,7 @@ mod tests {
         assert_eq!(cfg.disconnect_lock_grace_secs, 60);
         assert!(cfg.audio_enabled);
         assert_eq!(cfg.audio_codec, AudioCodecChoice::Pcm);
+        assert_eq!(cfg.language, "auto");
         assert!(cfg.show_toolbar);
     }
 
@@ -1039,6 +1056,7 @@ mod tests {
         cfg.disconnect_lock_grace_secs = 120;
         cfg.audio_enabled = false;
         cfg.audio_codec = AudioCodecChoice::Adpcm;
+        cfg.language = "en".into();
         cfg.show_toolbar = false;
         cfg.show_hud = false;
         cfg.allow_tearing = false;
@@ -1072,6 +1090,7 @@ mod tests {
         assert_eq!(reloaded.disconnect_lock_grace_secs, 120);
         assert!(!reloaded.audio_enabled);
         assert_eq!(reloaded.audio_codec, AudioCodecChoice::Adpcm);
+        assert_eq!(reloaded.language, "en");
         assert!(!reloaded.show_toolbar);
         assert!(!reloaded.show_hud);
         assert!(!reloaded.allow_tearing);

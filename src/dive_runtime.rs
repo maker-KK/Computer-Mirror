@@ -126,6 +126,7 @@ struct DesktopAppState {
     overlay: OverlayManager,
     mode: Mutex<String>,         // "local" | "viewer" | "remote:<id>"
     profile: Mutex<String>,      // "smart" | "fast" | "accurate"
+    language: Mutex<String>,     // "auto" | "en" | "ko"
     conversation: Mutex<Vec<ChatTurn>>,
     live_steering: Mutex<Vec<String>>,
     turn_queue: Mutex<VecDeque<QueuedTask>>,
@@ -180,21 +181,32 @@ impl DesktopAppState {
         if let Some(host) = self.short_remote_host() {
             if self.mic_armed.load(Ordering::Acquire) {
                 (
-                    format!("듣는 중 · {host}"),
-                    "원격 클릭 중지 · 우클릭 설정".into(),
+                    format!("{} · {host}", crate::i18n::tr("Listening", "듣는 중")),
+                    crate::i18n::tr(
+                        "Click to stop · Right-click Settings",
+                        "원격 클릭 중지 · 우클릭 설정",
+                    )
+                    .into(),
                 )
             } else {
                 (
-                    format!("원격 · {host}"),
-                    "클릭해서 AI 시작 · 우클릭 설정".into(),
+                    format!("{} · {host}", crate::i18n::tr("Remote", "원격")),
+                    crate::i18n::tr(
+                        "Click to start AI · Right-click Settings",
+                        "클릭해서 AI 시작 · 우클릭 설정",
+                    )
+                    .into(),
                 )
             }
         } else if self.mic_armed.load(Ordering::Acquire) {
-            ("듣는 중".into(), "클릭 시 중지 · 우클릭 설정".into())
+            (
+                crate::i18n::tr("Listening", "듣는 중").into(),
+                crate::i18n::tr("Click to stop · Right-click Settings", "클릭 시 중지 · 우클릭 설정").into(),
+            )
         } else {
             (
-                "Mirror Dive · 대기".into(),
-                "클릭해서 시작 · 우클릭 설정".into(),
+                crate::i18n::tr("Mirror Dive · Idle", "Mirror Dive · 대기").into(),
+                crate::i18n::tr("Click to start · Right-click Settings", "클릭해서 시작 · 우클릭 설정").into(),
             )
         }
     }
@@ -262,7 +274,8 @@ impl DesktopAppState {
             json_escape(err)
         ));
         if !self.headless {
-            self.overlay.show_hud_marquee("error", "오류", err, false);
+            self.overlay
+                .show_hud_marquee("error", crate::i18n::tr("Error", "오류"), err, false);
         }
     }
 
@@ -292,7 +305,13 @@ impl DesktopAppState {
             .iter()
             .find(|t| t.id == host_id)
             .cloned()
-            .ok_or_else(|| format!("호스트 '{host_id}'를 computer-mirror.toml에서 찾지 못했습니다."))?;
+            .ok_or_else(|| {
+                if crate::i18n::is_korean() {
+                    format!("호스트 '{host_id}'를 computer-mirror.toml에서 찾지 못했습니다.")
+                } else {
+                    format!("Host '{host_id}' was not found in computer-mirror.toml.")
+                }
+            })?;
 
         let opts = CoreViewerOptions {
             host_name: target.name.clone(),
@@ -318,8 +337,12 @@ impl DesktopAppState {
             push_clipboard_on_connect: false,
             bridged_clipboard_text: None,
         };
-        let mut session =
-            ViewerCoreSession::start(opts).map_err(|e| format!("원격 연결 실패: {e}"))?;
+        let mut session = ViewerCoreSession::start(opts).map_err(|e| {
+            format!(
+                "{}: {e}",
+                crate::i18n::tr("Remote connection failed", "원격 연결 실패")
+            )
+        })?;
         let (frame_rx, _audio_rx) = session.take_receivers();
         let state = session.state.clone();
         let pump_stop = Arc::new(AtomicBool::new(false));
@@ -383,7 +406,13 @@ impl DesktopAppState {
             return Ok((
                 jpg,
                 "Windows".into(),
-                Some("화면 가장자리의 'Computer Mirror AI' 제어 창은 클릭하지 마세요.".into()),
+                Some(
+                    crate::i18n::tr(
+                        "Do not click the 'Computer Mirror AI' control window on the edge of the screen.",
+                        "화면 가장자리의 'Computer Mirror AI' 제어 창은 클릭하지 마세요.",
+                    )
+                    .into(),
+                ),
             ));
         }
         self.capture_non_local_snapshot(&mode, max_width)
@@ -404,22 +433,31 @@ impl DesktopAppState {
                     .args(["-x", "-t", "jpg"])
                     .arg(&tmp)
                     .status()
-                    .map_err(|e| format!("screencapture 실패: {e}"))?;
+                    .map_err(|e| format!("{}: {e}", crate::i18n::tr("screencapture failed", "screencapture 실패")))?;
                 if !st.success() {
-                    return Err("macOS 화면 녹화 권한이 필요합니다.".into());
+                    return Err(crate::i18n::tr(
+                        "macOS Screen Recording permission is required.",
+                        "macOS 화면 녹화 권한이 필요합니다.",
+                    )
+                    .into());
                 }
                 let mw_s = max_width.clamp(640, 1920).to_string();
                 let _ = std::process::Command::new("sips")
                     .args(["-Z", &mw_s])
                     .arg(&tmp)
                     .output();
-                let bytes = fs::read(&tmp).map_err(|e| format!("캡처 읽기 실패: {e}"))?;
+                let bytes = fs::read(&tmp)
+                    .map_err(|e| format!("{}: {e}", crate::i18n::tr("Failed to read capture", "캡처 읽기 실패")))?;
                 return Ok((bytes, "macOS".into(), None));
             }
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = max_width;
-                return Err("현재 OS에서는 로컬 캡처가 지원되지 않습니다.".into());
+                return Err(crate::i18n::tr(
+                    "Local screen capture is not supported on this OS.",
+                    "현재 OS에서는 로컬 캡처가 지원되지 않습니다.",
+                )
+                .into());
             }
         }
         self.capture_non_local_snapshot(&mode, max_width)
@@ -427,8 +465,13 @@ impl DesktopAppState {
 
     fn capture_non_local_snapshot(&self, mode: &str, max_width: u32) -> Result<(Vec<u8>, String, Option<String>), String> {
         if mode == "viewer" {
-            let bridge = ViewerBridgeClient::discover()
-                .ok_or_else(|| "실행 중인 Computer Mirror 뷰어를 찾지 못했습니다.".to_owned())?;
+            let bridge = ViewerBridgeClient::discover().ok_or_else(|| {
+                crate::i18n::tr(
+                    "No running Computer Mirror viewer was found.",
+                    "실행 중인 Computer Mirror 뷰어를 찾지 못했습니다.",
+                )
+                .to_owned()
+            })?;
             let jpg = bridge.snapshot_jpeg_sized(max_width)?;
             return Ok((jpg, bridge.host_os, None));
         }
@@ -436,9 +479,10 @@ impl DesktopAppState {
             self.connect_remote(host_id)?;
             let (st, os) = {
                 let g = self.remote.lock().unwrap();
-                let r = g
-                    .as_ref()
-                    .ok_or_else(|| "원격 세션이 열려 있지 않습니다.".to_owned())?;
+                let r = g.as_ref().ok_or_else(|| {
+                    crate::i18n::tr("No remote session is open.", "원격 세션이 열려 있지 않습니다.")
+                        .to_owned()
+                })?;
                 (r.state.clone(), r.host_os.clone())
             };
             st.request_idr();
@@ -450,14 +494,16 @@ impl DesktopAppState {
                     }
                 }
                 if Instant::now() >= deadline {
-                    return Err(
-                        "원격 화면 프레임 수신 대기 시간 초과 (호스트 연결 및 ffmpeg 확인).".into(),
-                    );
+                    return Err(crate::i18n::tr(
+                        "Timed out waiting for remote screen frame (check host connection and ffmpeg).",
+                        "원격 화면 프레임 수신 대기 시간 초과 (호스트 연결 및 ffmpeg 확인).",
+                    )
+                    .into());
                 }
                 thread::sleep(Duration::from_millis(50));
             }
         }
-        Err(format!("알 수 없는 모드: {mode}"))
+        Err(format!("{}: {mode}", crate::i18n::tr("Unknown mode", "알 수 없는 모드")))
     }
 
     fn execute_action_on_target(
@@ -484,12 +530,18 @@ impl DesktopAppState {
             #[cfg(not(windows))]
             {
                 let _ = prefer_existing_app;
-                return Err("로컬 입력은 Windows 또는 macOS 네이티브 앱에서 실행됩니다.".into());
+                return Err(crate::i18n::tr(
+                    "Local input runs in the Windows or macOS native app.",
+                    "로컬 입력은 Windows 또는 macOS 네이티브 앱에서 실행됩니다.",
+                )
+                .into());
             }
         }
         if mode == "viewer" {
-            let bridge = ViewerBridgeClient::discover()
-                .ok_or_else(|| "연결된 뷰어 세션이 닫혔습니다.".to_owned())?;
+            let bridge = ViewerBridgeClient::discover().ok_or_else(|| {
+                crate::i18n::tr("Connected viewer session was closed.", "연결된 뷰어 세션이 닫혔습니다.")
+                    .to_owned()
+            })?;
             let label = if !act.thought.is_empty() {
                 format!("AI: {}", act.thought)
             } else {
@@ -506,11 +558,17 @@ impl DesktopAppState {
                 .unwrap()
                 .as_ref()
                 .map(|r| r.state.clone())
-                .ok_or_else(|| "원격 호스트가 연결되어 있지 않습니다.".to_owned())?;
+                .ok_or_else(|| {
+                    crate::i18n::tr(
+                        "Remote host is not connected.",
+                        "원격 호스트가 연결되어 있지 않습니다.",
+                    )
+                    .to_owned()
+                })?;
             execute_action_via_viewer(&st, act);
             return Ok((act.action.clone(), None));
         }
-        Err("대상 모드 오류".into())
+        Err(crate::i18n::tr("Invalid target mode", "대상 모드 오류").into())
     }
 
     fn stop_immediately(&self) {
@@ -523,7 +581,7 @@ impl DesktopAppState {
         self.live_steering.lock().unwrap().clear();
         self.overlay.clear_hud_marquee();
         self.overlay.clear();
-        self.update_hud("idle", "중단됨", "", 0.0, true);
+        self.update_hud("idle", crate::i18n::tr("Stopped", "중단됨"), "", 0.0, true);
         #[cfg(windows)]
         {
             crate::desktop_ai::local_win::stop_local_tts();
@@ -536,7 +594,14 @@ impl DesktopAppState {
         if let Some(ref rem) = *self.remote.lock().unwrap() {
             rem.state.release_all();
         }
-        self.broadcast("{\"type\":\"ai_stopped\",\"message\":\"즉시 정지 완료 (모든 입력 해제됨)\"}");
+        let stop_msg = crate::i18n::tr(
+            "Emergency stop complete (all inputs released)",
+            "즉시 정지 완료 (모든 입력 해제됨)",
+        );
+        self.broadcast(&format!(
+            "{{\"type\":\"ai_stopped\",\"message\":\"{}\"}}",
+            json_escape(stop_msg)
+        ));
     }
 
     fn state_json(&self) -> String {
@@ -575,11 +640,15 @@ impl DesktopAppState {
         let chat_turns = self.conversation.lock().unwrap().len();
         let vp_json = self.voiceprint.status_json();
         let has_annotated = self.pending_annotated.lock().unwrap().is_some();
+        let lang_setting = self.language.lock().unwrap().clone();
+        let active_lang = crate::i18n::current_lang().code();
 
         format!(
-            "{{\"ok\":true,\"mode\":\"{}\",\"profile\":\"{}\",\"running\":{running},\"local_llm\":{local_llm},\"has_pin\":{has_pin},\"zgx_asr\":{zgx_asr},\"chat_turns\":{chat_turns},\"has_annotated\":{has_annotated},\"voiceprint\":{vp_json},\"gateway_url\":\"{}\",\"asr_endpoint\":\"{}\",\"viewer_bridge\":{bridge_json},\"targets\":{targets}}}",
+            "{{\"ok\":true,\"mode\":\"{}\",\"profile\":\"{}\",\"language\":\"{}\",\"active_lang\":\"{}\",\"running\":{running},\"local_llm\":{local_llm},\"has_pin\":{has_pin},\"zgx_asr\":{zgx_asr},\"chat_turns\":{chat_turns},\"has_annotated\":{has_annotated},\"voiceprint\":{vp_json},\"gateway_url\":\"{}\",\"asr_endpoint\":\"{}\",\"viewer_bridge\":{bridge_json},\"targets\":{targets}}}",
             json_escape(&mode),
             json_escape(&profile),
+            json_escape(&lang_setting),
+            json_escape(active_lang),
             json_escape(&cfg.gateway_url),
             json_escape(&cfg.asr_endpoint),
         )
@@ -588,6 +657,7 @@ impl DesktopAppState {
     fn save_settings_file(&self) {
         let cfg = self.vision.cfg.lock().unwrap().clone();
         let profile = self.profile.lock().unwrap().clone();
+        let language = self.language.lock().unwrap().clone();
         let tts_en = self.tts_enabled.load(Ordering::Acquire);
         let owner_en = self.voiceprint.is_enabled();
         let vad_ms = self.vad_silence_ms.load(Ordering::Relaxed);
@@ -596,10 +666,11 @@ impl DesktopAppState {
             let _ = fs::create_dir_all(p);
         }
         let body = format!(
-            "{{\"gateway_url\":\"{}\",\"gateway_pin\":\"{}\",\"profile\":\"{}\",\"asr_endpoint\":\"{}\",\"llm_url\":\"{}\",\"llm_model\":\"{}\",\"fast_budget\":{},\"complex_budget\":{},\"always_vision\":{},\"set_of_mark\":{},\"vision_max_width\":{},\"vad_silence_ms\":{},\"tts_enabled\":{},\"owner_only\":{}}}\n",
+            "{{\"gateway_url\":\"{}\",\"gateway_pin\":\"{}\",\"profile\":\"{}\",\"language\":\"{}\",\"asr_endpoint\":\"{}\",\"llm_url\":\"{}\",\"llm_model\":\"{}\",\"fast_budget\":{},\"complex_budget\":{},\"always_vision\":{},\"set_of_mark\":{},\"vision_max_width\":{},\"vad_silence_ms\":{},\"tts_enabled\":{},\"owner_only\":{}}}\n",
             json_escape(&cfg.gateway_url),
             json_escape(&cfg.gateway_pin),
             json_escape(&profile),
+            json_escape(&language),
             json_escape(&cfg.asr_endpoint),
             json_escape(&cfg.local_smart_url),
             json_escape(&cfg.local_smart_model),
@@ -623,12 +694,14 @@ impl DesktopAppState {
 
 struct LoadedDiveExtras {
     profile: String,
+    language: Option<String>,
     tts_enabled: bool,
     owner_only: Option<bool>,
 }
 
 fn load_saved_desktop_settings(cfg: &mut DesktopVisionConfig) -> LoadedDiveExtras {
     let mut profile = "smart".to_owned();
+    let mut language = None;
     let mut tts_enabled = false;
     let mut owner_only = None;
     let path = config_dir().join("desktop-ai.json");
@@ -652,6 +725,11 @@ fn load_saved_desktop_settings(cfg: &mut DesktopVisionConfig) -> LoadedDiveExtra
             if let Some(pr) = v.get_str("profile") {
                 if pr == "smart" || pr == "accurate" || pr == "fast" {
                     profile = pr.to_owned();
+                }
+            }
+            if let Some(lg) = v.get_str("language") {
+                if !lg.trim().is_empty() {
+                    language = Some(crate::i18n::normalize_setting(lg).to_owned());
                 }
             }
             if let Some(lu) = v.get_str("llm_url").map(str::trim).filter(|s| s.starts_with("http://")) {
@@ -690,6 +768,7 @@ fn load_saved_desktop_settings(cfg: &mut DesktopVisionConfig) -> LoadedDiveExtra
     }
     LoadedDiveExtras {
         profile,
+        language,
         tts_enabled,
         owner_only,
     }
@@ -790,7 +869,13 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
             if ViewerBridgeClient::discover().is_some() {
                 app.disconnect_remote();
                 *app.mode.lock().unwrap() = "viewer".into();
-                app.update_hud("idle", "뷰어 연동됨", "Ctrl+Shift+Space 입력", 0.0, true);
+                app.update_hud(
+                    "idle",
+                    crate::i18n::tr("Viewer Linked", "뷰어 연동됨"),
+                    crate::i18n::tr("Ctrl+Shift+Space to type", "Ctrl+Shift+Space 입력"),
+                    0.0,
+                    true,
+                );
                 app.broadcast("{\"type\":\"state_changed\"}");
             }
         }
@@ -804,7 +889,10 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
                 }
             } else {
                 let hint = if app.mode.lock().unwrap().as_str() == "viewer" {
-                    "원격 뷰어 연동 중 · 명령 입력 후 Enter (Esc 닫기)"
+                    crate::i18n::tr(
+                        "Remote viewer linked · Type command and press Enter (Esc to close)",
+                        "원격 뷰어 연동 중 · 명령 입력 후 Enter (Esc 닫기)",
+                    )
                 } else {
                     ""
                 };
@@ -864,10 +952,14 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
                 .and_then(|v| v.get_str("mode").map(str::to_owned))
                 .unwrap_or_else(|| "local".into());
             if mode == "viewer" && ViewerBridgeClient::discover().is_none() {
+                let err = crate::i18n::tr(
+                    "No running Computer Mirror viewer was found.",
+                    "실행 중인 Computer Mirror 뷰어가 없습니다.",
+                );
                 return write_json_response(
                     &mut stream,
                     "409 Conflict",
-                    "{\"ok\":false,\"error\":\"실행 중인 Computer Mirror 뷰어가 없습니다.\"}",
+                    &format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(err)),
                 );
             }
             if let Some(host_id) = mode.strip_prefix("remote:") {
@@ -890,6 +982,14 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
                 if let Some(p) = v.get_str("profile") {
                     if p == "smart" || p == "fast" || p == "accurate" {
                         *app.profile.lock().unwrap() = p.to_owned();
+                    }
+                }
+                if let Some(lg) = v.get_str("language") {
+                    let norm = crate::i18n::normalize_setting(lg).to_owned();
+                    crate::i18n::set_lang_setting(&norm);
+                    *app.language.lock().unwrap() = norm;
+                    if !app.running.load(Ordering::Acquire) {
+                        app.sync_idle_hud();
                     }
                 }
                 {
@@ -920,7 +1020,9 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
             write_json_response(&mut stream, "200 OK", "{\"ok\":true}")
         }
         ("POST", "/api/stt") => {
-            let lang = req.query_param("lang").unwrap_or_else(|| "ko".into());
+            let lang = req
+                .query_param("lang")
+                .unwrap_or_else(|| crate::i18n::current_lang().code().into());
             // 1. Adaptive 3-zone CAM++ voiceprint gate (runs locally in ~20-50ms CPU, bypasses <0.55s stops)
             let vp = app.voiceprint.evaluate_pcm16(&req.body);
             if !vp.pass {
@@ -975,7 +1077,7 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
             if let Some(v) = parse_json(&body) {
                 let x = v.get_f64("x").unwrap_or(0.5);
                 let y = v.get_f64("y").unwrap_or(0.5);
-                let title = v.get_str("title").unwrap_or("안내");
+                let title = v.get_str("title").unwrap_or(crate::i18n::tr("Info", "안내"));
                 let text = v.get_str("text").unwrap_or("");
                 let dur = v.get_f64("duration_ms").unwrap_or(9000.0) as u32;
                 app.overlay.show_callout(x, y, title, text, dur);
@@ -1047,8 +1149,14 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
             }
             #[cfg(target_os = "macos")]
             {
+                let has_hangul = text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+                let voice = if has_hangul || crate::i18n::is_korean() {
+                    "Yuna"
+                } else {
+                    "Samantha"
+                };
                 let _ = std::process::Command::new("say")
-                    .args(["-v", "Yuna", &text])
+                    .args(["-v", voice, &text])
                     .status();
                 return write_json_response(&mut stream, "200 OK", "{\"ok\":true}");
             }
@@ -1073,10 +1181,11 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
                 .trim()
                 .to_owned();
             if prompt.is_empty() {
+                let err = crate::i18n::tr("Please enter a command.", "명령을 입력해 주세요.");
                 return write_json_response(
                     &mut stream,
                     "400 Bad Request",
-                    "{\"ok\":false,\"error\":\"명령을 입력해 주세요.\"}",
+                    &format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(err)),
                 );
             }
             let profile = parsed
@@ -1345,7 +1454,7 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
 
     let conv_snapshot: Vec<ChatTurn> = app.conversation.lock().unwrap().clone();
     let short_task: String = task.chars().take(24).collect();
-    app.update_hud("running", "AI 실행 중", &short_task, 0.0, true);
+    app.update_hud("running", crate::i18n::tr("AI Running", "AI 실행 중"), &short_task, 0.0, true);
     let start_mode = app.mode.lock().unwrap().clone();
     append_dive_trace(
         "START",
@@ -1365,9 +1474,11 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                 append_dive_trace("STEER", sn);
                 full_task_context.push(' ');
                 full_task_context.push_str(sn);
-                step_history.push_str(&format!(
-                    "- [실시간 사용자 방향 수정 — 최우선 반영]: {sn}\n"
-                ));
+                step_history.push_str(&if crate::i18n::is_korean() {
+                    format!("- [실시간 사용자 방향 수정 — 최우선 반영]: {sn}\n")
+                } else {
+                    format!("- [Live User Steering — Highest Priority]: {sn}\n")
+                });
             }
             force_vision = true;
         }
@@ -1481,7 +1592,12 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                         }
                         let mut resolved_xy: Option<(f64, f64)> = None;
                         let summary = if dry_run {
-                            format!("[미리보기 · 즉시규칙] {} {}", act.action, act.thought)
+                            format!(
+                                "{} {} {}",
+                                crate::i18n::tr("[Preview · Instant]", "[미리보기 · 즉시규칙]"),
+                                act.action,
+                                act.thought
+                            )
                         } else {
                             if let Err(reason) = check_action_safety(act) {
                                 app.report_error(&reason);
@@ -1564,12 +1680,28 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             if let Some(ann) = annotated_step1 {
                 let gx = (ann.center_x * 1000.0).round() as i32;
                 let gy = (ann.center_y * 1000.0).round() as i32;
-                annotated_hint = format!(
-                    "\n[빨간 펜 표시 좌표] 사용자가 화면의 ({gx},{gy}) 주변을 빨간 펜으로 직접 동그라미 쳐서 가리켰습니다. 이 영역을 기준으로 분석하고, 설명 요청이면 callout 액션(x:{gx}, y:{gy}) 또는 done.message로 60~160자 한국어 핵심 설명을 남기세요."
-                );
+                annotated_hint = if crate::i18n::is_korean() {
+                    format!(
+                        "\n[빨간 펜 표시 좌표] 사용자가 화면의 ({gx},{gy}) 주변을 빨간 펜으로 직접 동그라미 쳐서 가리켰습니다. 이 영역을 기준으로 분석하고, 설명 요청이면 callout 액션(x:{gx}, y:{gy}) 또는 done.message로 60~160자 한국어 핵심 설명을 남기세요."
+                    )
+                } else {
+                    format!(
+                        "\n[Red-Pen Circle Coordinates] The user circled around ({gx},{gy}) on screen with a red pen. Analyze that region, and if asked to explain, return a callout (x:{gx}, y:{gy}) or done.message with a clear 1-3 sentence English explanation."
+                    )
+                };
                 prev_img_hash = Some(fnv1a_64(&ann.jpeg));
                 last_screenshot = Some(ann.jpeg.clone());
-                (Some(ann.jpeg), "Windows".into(), Some("빨간 펜으로 표시된 영역의 실제 텍스트·아이콘을 확인하세요.".into()))
+                (
+                    Some(ann.jpeg),
+                    "Windows".into(),
+                    Some(
+                        crate::i18n::tr(
+                            "Inspect the actual text and icons inside the red-circled area.",
+                            "빨간 펜으로 표시된 영역의 실제 텍스트·아이콘을 확인하세요.",
+                        )
+                        .into(),
+                    ),
+                )
             } else if attach_screenshot {
                 #[cfg(windows)]
                 let snap_res = {
@@ -1588,9 +1720,10 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                         if let Some(ph) = prev_img_hash {
                             if ph == cur_hash {
                                 consecutive_stuck += 1;
-                                step_history.push_str(
+                                step_history.push_str(crate::i18n::tr(
+                                    "- ⚠️ Screen did not change after the last action. Try click_element, focus_window, or another approach.\n",
                                     "- ⚠️ 직전 행동 후 화면 변화가 없었습니다. click_element·focus_window·다른 접근을 시도하세요.\n",
-                                );
+                                ));
                             } else {
                                 consecutive_stuck = 0;
                             }
@@ -1609,7 +1742,13 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                 (
                     None,
                     "Windows".into(),
-                    Some("화면 가장자리의 'Computer Mirror AI' 제어 창은 클릭하지 마세요.".into()),
+                    Some(
+                        crate::i18n::tr(
+                            "Do not click the 'Computer Mirror AI' control window on the edge of the screen.",
+                            "화면 가장자리의 'Computer Mirror AI' 제어 창은 클릭하지 마세요.",
+                        )
+                        .into(),
+                    ),
                 )
             };
 
@@ -1630,15 +1769,26 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             String::new()
         };
         let stuck_line = if consecutive_stuck >= 2 {
-            "\n[STUCK_WARNING]: 같은 화면/행동이 반복되고 있습니다! 동일한 클릭·명령을 절대 반복하지 말고 focus_window·drag·단축키 등 다른 전략으로 즉시 전환하세요."
+            crate::i18n::tr(
+                "\n[STUCK_WARNING]: The same screen/action is repeating! Do NOT repeat the same click/command — switch strategy immediately (focus_window, drag, shortcut, etc.).",
+                "\n[STUCK_WARNING]: 같은 화면/행동이 반복되고 있습니다! 동일한 클릭·명령을 절대 반복하지 말고 focus_window·drag·단축키 등 다른 전략으로 즉시 전환하세요.",
+            )
         } else {
             ""
         };
         let user_prompt = if step_history.is_empty() {
-            format!("{dyn_ctx}\n사용자 요청: {task}{annotated_hint}{ledger_line}\n가장 빠르고 정확한 1단계 행동(또는 callout/done)을 JSON으로 반환하세요.")
-        } else {
+            if crate::i18n::is_korean() {
+                format!("{dyn_ctx}\n사용자 요청: {task}{annotated_hint}{ledger_line}\n가장 빠르고 정확한 1단계 행동(또는 callout/done)을 JSON으로 반환하세요.")
+            } else {
+                format!("{dyn_ctx}\nUser request: {task}{annotated_hint}{ledger_line}\nReturn the fastest, most accurate next single action (or callout/done) as JSON.")
+            }
+        } else if crate::i18n::is_korean() {
             format!(
                 "{dyn_ctx}\n사용자 요청: {task}{annotated_hint}{ledger_line}{stuck_line}\n[이번 작업 진행 기록]\n{step_history}\n위 도구 결과를 반영해 다음 1단계 행동(또는 모든 단계 완료 시 done)을 JSON으로 반환하세요."
+            )
+        } else {
+            format!(
+                "{dyn_ctx}\nUser request: {task}{annotated_hint}{ledger_line}{stuck_line}\n[Task Progress Log]\n{step_history}\nBased on the tool results above, return the next single action (or done when finished) as JSON."
             )
         };
 
@@ -1682,7 +1832,11 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             let summary = if !act.thought.is_empty() {
                 act.thought.clone()
             } else {
-                "실시간 화면을 확인하는 중입니다.".into()
+                crate::i18n::tr(
+                    "Inspecting the live screen.",
+                    "실시간 화면을 확인하는 중입니다.",
+                )
+                .into()
             };
             append_dive_trace(
                 &format!("STEP {step}"),
@@ -1697,7 +1851,10 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                 json_escape(&summary),
                 json_escape(&used_model),
             ));
-            step_history.push_str(&format!("- Step {step}: see_screen -> 최신 스크린샷 첨부 완료\n"));
+            step_history.push_str(&format!(
+                "- Step {step}: see_screen -> {}\n",
+                crate::i18n::tr("Latest screenshot attached", "최신 스크린샷 첨부 완료")
+            ));
             continue;
         }
 
@@ -1733,16 +1890,18 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                         act.action, act.title, act.app
                     ),
                 );
-                app.report_error(&format!(
-                    "같은 동작({})이 3회 반복되어 중단했습니다. 화면 상태를 확인해 주세요.",
-                    act.action
-                ));
+                app.report_error(&if crate::i18n::is_korean() {
+                    format!("같은 동작({})이 3회 반복되어 중단했습니다. 화면 상태를 확인해 주세요.", act.action)
+                } else {
+                    format!("Stopped after repeating the same action ({}) 3 times. Please check the screen.", act.action)
+                });
                 app.running.store(false, Ordering::Release);
                 return;
             }
-            step_history.push_str(
+            step_history.push_str(crate::i18n::tr(
+                "- ⚠️ You repeated the exact same action! Use a different tool, coordinates, or window switch — or report why via done.\n",
                 "- ⚠️ 직전과 동일한 행동을 반복했습니다! 다른 도구·좌표·창 전환을 사용하거나 불가능하면 done으로 이유를 보고하세요.\n",
-            );
+            ));
         } else if cur_sig != prev_action_sig {
             same_action_streak = 0;
         }
@@ -1758,9 +1917,10 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                         act.action, act.element_id, act.key
                     ),
                 );
-                step_history.push_str(
+                step_history.push_str(crate::i18n::tr(
+                    "- ⚠️ [Safety Block] A window/tab was already closed. Do not close additional unrelated windows; check Open Windows or return done.\n",
                     "- ⚠️ [안전 차단] 이미 창/탭을 닫았습니다. 다른 앱 창을 추가로 닫지 말고 열려 있는 창 목록을 확인하거나 done으로 보고하세요.\n",
-                );
+                ));
                 consecutive_stuck += 1;
                 continue;
             }
@@ -1774,9 +1934,15 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                                 act.action, act.element_id, act.key
                             ),
                         );
-                        step_history.push_str(&format!(
-                            "- ⚠️ [안전 차단] 현재 활성 창('{uia_win_title}')은 닫으려는 '{named}' 창이 아니므로 닫지 않았습니다. 엉뚱한 앱을 닫지 말고 열려 있는 창 목록을 확인하거나 done으로 보고하세요.\n"
-                        ));
+                        step_history.push_str(&if crate::i18n::is_korean() {
+                            format!(
+                                "- ⚠️ [안전 차단] 현재 활성 창('{uia_win_title}')은 닫으려는 '{named}' 창이 아니므로 닫지 않았습니다. 엉뚱한 앱을 닫지 말고 열려 있는 창 목록을 확인하거나 done으로 보고하세요.\n"
+                            )
+                        } else {
+                            format!(
+                                "- ⚠️ [Safety Block] Active window ('{uia_win_title}') is not the requested '{named}' window, so it was not closed. Check Open Windows or return done.\n"
+                            )
+                        });
                         consecutive_stuck += 1;
                         continue;
                     }
@@ -1788,7 +1954,8 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
         let mut resolved_xy: Option<(f64, f64)> = None;
         let summary = if dry_run {
             format!(
-                "[미리보기] {} {}",
+                "{} {} {}",
+                crate::i18n::tr("[Preview]", "[미리보기]"),
                 act.action,
                 if !act.message.is_empty() {
                     act.message.as_str()
@@ -1805,7 +1972,7 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             let title_txt = if !act.label.is_empty() {
                 act.label.clone()
             } else {
-                "화면 설명".into()
+                crate::i18n::tr("Screen Info", "화면 설명").into()
             };
             app.overlay.show_callout(act.x, act.y, &title_txt, &body_txt, 10_000);
             app.broadcast(&format!(
@@ -1830,13 +1997,20 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             } else if !act.thought.is_empty() {
                 act.thought.clone()
             } else {
-                "완료했습니다.".into()
+                crate::i18n::tr("Done.", "완료했습니다.").into()
             };
             // Anti-Fake-Explain Guard: if user asked to explain and LLM returned empty filler, force 1 real visual readout!
             if is_korean_explain_request(&task) && is_lazy_explain_reply(&raw_done) {
                 if let Some(ref scr) = last_screenshot {
-                    let explain_sys = "당신은 화면 내용을 근거로 정확하게 설명하는 한국어 비전 도우미입니다. JSON이나 코드펜스 없이 실제 보이는 텍스트·아이콘·기능을 2~4문장(60~160자)으로 핵심만 설명하세요. '설명했습니다' 같은 빈 말 금지.";
-                    let explain_usr = format!("사용자 질문: {task}\n화면 내용을 근거로 지금 바로 핵심 설명을 작성해 주세요.");
+                    let explain_sys = crate::i18n::tr(
+                        "You are a grounded vision assistant. Without JSON or code fences, explain the visible text, icons, and functionality accurately in 2-4 concise English sentences. Never give empty filler like 'Done'.",
+                        "당신은 화면 내용을 근거로 정확하게 설명하는 한국어 비전 도우미입니다. JSON이나 코드펜스 없이 실제 보이는 텍스트·아이콘·기능을 2~4문장(60~160자)으로 핵심만 설명하세요. '설명했습니다' 같은 빈 말 금지.",
+                    );
+                    let explain_usr = if crate::i18n::is_korean() {
+                        format!("사용자 질문: {task}\n화면 내용을 근거로 지금 바로 핵심 설명을 작성해 주세요.")
+                    } else {
+                        format!("User question: {task}\nWrite a grounded, concise explanation based on what is actually visible on screen.")
+                    };
                     if let Ok((grounded, _, _)) = app.vision.plan_step_structured(
                         explain_sys,
                         &[],
@@ -1847,7 +2021,13 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                     ) {
                         let clean_g = grounded.trim().to_owned();
                         if clean_g.chars().count() >= 20 {
-                            app.overlay.show_callout(act.x, act.y, "화면 해설", &clean_g, 11_000);
+                            app.overlay.show_callout(
+                                act.x,
+                                act.y,
+                                crate::i18n::tr("Screen Guide", "화면 해설"),
+                                &clean_g,
+                                11_000,
+                            );
                             clean_g
                         } else {
                             raw_done
@@ -1884,7 +2064,7 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                 }
                 #[cfg(not(windows))]
                 {
-                    "미지원 OS".into()
+                    crate::i18n::tr("Unsupported OS", "미지원 OS").into()
                 }
             } else {
                 let mut logs = Vec::new();
@@ -1938,7 +2118,7 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                 }
                 #[cfg(not(windows))]
                 {
-                    "미지원 OS".into()
+                    crate::i18n::tr("Unsupported OS", "미지원 OS").into()
                 }
             } else {
                 match app.execute_action_on_target_ex(&act, prefer_existing_app) {
@@ -1964,10 +2144,11 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                 act.action, act.element_id, act.title, act.app, act.key, act.text, act.path, act.thought, summary
             ),
         );
-        if !dry_run && !summary.starts_with("[실패") && is_tab_or_dismiss_close_action(&act, &uia_pairs) {
+        let is_fail_summary = summary.starts_with("[실패") || summary.starts_with("[FAIL");
+        if !dry_run && !is_fail_summary && is_tab_or_dismiss_close_action(&act, &uia_pairs) {
             closed_count += 1;
         }
-        if !dry_run && (summary.starts_with("[실패") || summary.contains("UIPI")) {
+        if !dry_run && (is_fail_summary || summary.contains("UIPI")) {
             consecutive_stuck += 1;
             if summary.contains("UIPI") {
                 app.report_error(&summary);
@@ -2024,7 +2205,11 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
         if !memory_notes.is_empty() {
             let joined = memory_notes.join(" | ");
             let clipped: String = joined.chars().take(480).collect();
-            assistant_mem = format!("{final_msg}\n(실행 결과 참고: {clipped})");
+            assistant_mem = if crate::i18n::is_korean() {
+                format!("{final_msg}\n(실행 결과 참고: {clipped})")
+            } else {
+                format!("{final_msg}\n(Execution note: {clipped})")
+            };
         }
         let mut conv = app.conversation.lock().unwrap();
         conv.push(ChatTurn {
@@ -2075,7 +2260,7 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             .show_hud_marquee(state_tag, &marquee_lbl, &final_msg, will_speak_tts);
     } else {
         let done_det: String = final_msg.chars().take(24).collect();
-        app.update_hud("done", "완료", &done_det, 0.0, true);
+        app.update_hud("done", crate::i18n::tr("Done", "완료"), &done_det, 0.0, true);
     }
 
     // Optional natural-voice TTS report ONLY when explicitly enabled in zero-web native mode.
@@ -2143,7 +2328,13 @@ fn submit_native_command(app: &Arc<DesktopAppState>, raw_prompt: String, utt_id:
                     });
                     q.len()
                 };
-                app.update_hud("running", &format!("다음 예약 #{qlen}"), &prompt, 0.0, true);
+                app.update_hud(
+                    "running",
+                    &format!("{} #{qlen}", crate::i18n::tr("Queued", "다음 예약")),
+                    &prompt,
+                    0.0,
+                    true,
+                );
                 app.broadcast(&format!(
                     "{{\"type\":\"ai_queued\",\"text\":\"{}\",\"queue_len\":{qlen}}}",
                     json_escape(&prompt)
@@ -2152,7 +2343,13 @@ fn submit_native_command(app: &Arc<DesktopAppState>, raw_prompt: String, utt_id:
             DuplexIntent::LiveSteer => {
                 app.voiceprint.confirm_owner(utt_id);
                 app.live_steering.lock().unwrap().push(prompt.clone());
-                app.update_hud("running", "방향 수정 반영", &prompt, 0.0, true);
+                app.update_hud(
+                    "running",
+                    crate::i18n::tr("Steering Applied", "방향 수정 반영"),
+                    &prompt,
+                    0.0,
+                    true,
+                );
                 app.broadcast(&format!(
                     "{{\"type\":\"ai_steering\",\"text\":\"{}\"}}",
                     json_escape(&prompt)
@@ -2509,7 +2706,13 @@ pub fn activate_embedded_dive(
         existing.sync_ui_flags();
         if let Some((sx, sy, sw, sh)) = morph_from {
             existing.overlay.morph_hud_from_rect(
-                sx, sy, sw, sh, "listening", "듣는 중", "클릭 시 중지 · 우클릭 설정",
+                sx,
+                sy,
+                sw,
+                sh,
+                "listening",
+                crate::i18n::tr("Listening", "듣는 중"),
+                crate::i18n::tr("Click to stop · Right-click Settings", "클릭 시 중지 · 우클릭 설정"),
             );
         } else {
             existing.sync_idle_hud();
@@ -2535,7 +2738,13 @@ pub fn activate_embedded_dive(
             app.sync_ui_flags();
             if let Some((sx, sy, sw, sh)) = morph_from {
                 app.overlay.morph_hud_from_rect(
-                    sx, sy, sw, sh, "listening", "듣는 중", "클릭 시 중지 · 우클릭 설정",
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    "listening",
+                    crate::i18n::tr("Listening", "듣는 중"),
+                    crate::i18n::tr("Click to stop · Right-click Settings", "클릭 시 중지 · 우클릭 설정"),
                 );
             } else {
                 app.sync_idle_hud();
@@ -2636,7 +2845,10 @@ fn start_dive_runtime_core(
                     } else {
                         a.overlay.show_command_bar(
                             a.mic_armed.load(Ordering::Acquire),
-                            "빨간 펜 영역 캡처됨! 질문을 입력하거나 말씀하세요",
+                            crate::i18n::tr(
+                                "Red-pen area captured! Type or speak your question",
+                                "빨간 펜 영역 캡처됨! 질문을 입력하거나 말씀하세요",
+                            ),
                         );
                     }
                 }
@@ -2652,7 +2864,13 @@ fn start_dive_runtime_core(
                         a.stop_immediately();
                         a.mic_armed.store(false, Ordering::Release);
                         a.sync_ui_flags();
-                        a.update_hud("idle", "중단됨", "클릭해서 다시 시작", 0.0, true);
+                        a.update_hud(
+                            "idle",
+                            crate::i18n::tr("Stopped", "중단됨"),
+                            crate::i18n::tr("Click to restart", "클릭해서 다시 시작"),
+                            0.0,
+                            true,
+                        );
                     } else if a.mic_armed.load(Ordering::Acquire) {
                         a.cancel_epoch.fetch_add(1, Ordering::AcqRel);
                         a.mic_armed.store(false, Ordering::Release);
@@ -2732,7 +2950,7 @@ fn start_dive_runtime_core(
                     a.sync_ui_flags();
                     a.save_settings_file();
                     let short_m: String = snap.llm_model.chars().take(18).collect();
-                    a.update_hud("done", "설정 저장됨", &short_m, 0.0, true);
+                    a.update_hud("done", crate::i18n::tr("Settings Saved", "설정 저장됨"), &short_m, 0.0, true);
                     let app_reset = a.clone();
                     thread::spawn(move || {
                         thread::sleep(Duration::from_millis(1400));
@@ -2808,8 +3026,16 @@ fn start_dive_runtime_core(
                     a.save_settings_file();
                     a.update_hud(
                         "idle",
-                        if next { "자연음성 보고 ON" } else { "무음 모드 (기본)" },
-                        if next { "완료 시 음성 재생" } else { "HUD로만 표시" },
+                        if next {
+                            crate::i18n::tr("Voice Reply ON", "자연음성 보고 ON")
+                        } else {
+                            crate::i18n::tr("Silent Mode (Default)", "무음 모드 (기본)")
+                        },
+                        if next {
+                            crate::i18n::tr("Speaks on completion", "완료 시 음성 재생")
+                        } else {
+                            crate::i18n::tr("HUD display only", "HUD로만 표시")
+                        },
                         0.0,
                         true,
                     );
@@ -2852,17 +3078,24 @@ fn start_dive_runtime_core(
         vp.set_enabled(owner_en);
     }
 
+    let app_cfg = AppConfig::load(None);
+    let initial_lang = extras
+        .language
+        .unwrap_or_else(|| crate::i18n::normalize_setting(&app_cfg.language).to_owned());
+    crate::i18n::init_from_config(&initial_lang);
+
     let app = Arc::new(DesktopAppState {
         port,
         headless,
         open_web,
         session_token: session_token.clone(),
-        app_cfg: AppConfig::load(None),
+        app_cfg,
         vision: Arc::new(DesktopVisionClient::new(vcfg)),
         voiceprint: vp,
         overlay,
         mode: Mutex::new(initial_mode),
         profile: Mutex::new(extras.profile),
+        language: Mutex::new(initial_lang),
         conversation: Mutex::new(Vec::new()),
         live_steering: Mutex::new(Vec::new()),
         turn_queue: Mutex::new(VecDeque::new()),
@@ -2949,7 +3182,13 @@ fn start_dive_runtime_core(
                             return;
                         }
                         if is_speech {
-                            mic_app.update_hud("speech", "말씀 듣는 중…", "로컬 Whisper", level, true);
+                            mic_app.update_hud(
+                                "speech",
+                                crate::i18n::tr("Hearing speech…", "말씀 듣는 중…"),
+                                crate::i18n::tr("Local Whisper", "로컬 Whisper"),
+                                level,
+                                true,
+                            );
                         } else {
                             let (lbl, det) = mic_app.idle_hud_texts();
                             mic_app.update_hud("listening", &lbl, &det, level, true);
@@ -2975,7 +3214,13 @@ fn start_dive_runtime_core(
                             if !vp.pass {
                                 a.transcribing.store(false, Ordering::Release);
                                 append_dive_trace("ASR_BLOCK", "voiceprint rejected utterance");
-                                a.update_hud("blocked", "다른 목소리 차단", "화자 락", 0.0, true);
+                                a.update_hud(
+                                    "blocked",
+                                    crate::i18n::tr("Other voice blocked", "다른 목소리 차단"),
+                                    crate::i18n::tr("Voiceprint Lock", "화자 락"),
+                                    0.0,
+                                    true,
+                                );
                                 thread::sleep(Duration::from_millis(1200));
                                 if !a.running.load(Ordering::Acquire)
                                     && a.cancel_epoch.load(Ordering::Acquire) == my_epoch
@@ -2984,9 +3229,19 @@ fn start_dive_runtime_core(
                                 }
                                 return;
                             }
-                            a.update_hud("transcribing", "음성 인식 중…", "로컬 Whisper", 0.25, true);
+                            a.update_hud(
+                                "transcribing",
+                                crate::i18n::tr("Transcribing…", "음성 인식 중…"),
+                                crate::i18n::tr("Local Whisper", "로컬 Whisper"),
+                                0.25,
+                                true,
+                            );
                             let ep = a.vision.cfg.lock().unwrap().asr_endpoint.clone();
-                            let asr_res = transcribe_pcm16_via_zgx_asr(&ep, &pcm16, "ko");
+                            let asr_res = transcribe_pcm16_via_zgx_asr(
+                                &ep,
+                                &pcm16,
+                                crate::i18n::current_lang().code(),
+                            );
                             a.transcribing.store(false, Ordering::Release);
                             if !a.mic_armed.load(Ordering::Acquire)
                                 || a.cancel_epoch.load(Ordering::Acquire) != my_epoch
@@ -3010,7 +3265,13 @@ fn start_dive_runtime_core(
                                 }
                                 Err(err) => {
                                     let short_err: String = err.chars().take(24).collect();
-                                    a.update_hud("error", "음성 인식 오류", &short_err, 0.0, true);
+                                    a.update_hud(
+                                        "error",
+                                        crate::i18n::tr("Voice Recognition Error", "음성 인식 오류"),
+                                        &short_err,
+                                        0.0,
+                                        true,
+                                    );
                                     thread::sleep(Duration::from_millis(1800));
                                     if !a.running.load(Ordering::Acquire)
                                         && a.cancel_epoch.load(Ordering::Acquire) == my_epoch

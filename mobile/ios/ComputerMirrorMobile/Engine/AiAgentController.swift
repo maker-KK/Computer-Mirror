@@ -102,45 +102,87 @@ final class AiAgentController {
         return .idle
     }
 
-    static func systemPrompt(for hostOS: HostOS) -> String {
+    static func systemPrompt(for hostOS: HostOS, isKorean: Bool = L10n.isKorean) -> String {
+        if isKorean {
+            let osHint: String
+            switch hostOS {
+            case .macos:
+                osHint = """
+                대상 OS는 macOS입니다. 중요: Computer Mirror 프로토콜에서 "ctrl" 키가 macOS의 Command(⌘)로 자동 매핑됩니다!
+                따라서 픽셀 클릭보다 단축키를 우선 사용하세요:
+                - 앱 실행: {"action":"key","key":"ctrl+space"} (Spotlight) -> 다음 스텝에서 {"action":"type","text":"Chrome\\n"}
+                - 브라우저 주소창: {"action":"key","key":"ctrl+l"} -> {"action":"type","text":"https://naver.com\\n"}
+                - 새 탭: "ctrl+t", 탭 닫기: "ctrl+w", 창 전환: "ctrl+tab", 복사/붙여넣기: "ctrl+c"/"ctrl+v"
+                """
+            case .windows:
+                osHint = """
+                대상 OS는 Windows입니다. 픽셀 클릭보다 단축키를 우선 사용하세요:
+                - 앱 실행: {"action":"key","key":"win"} 또는 {"action":"key","key":"win+r"} -> {"action":"type","text":"notepad\\n"}
+                - 브라우저 주소창: {"action":"key","key":"ctrl+l"} -> {"action":"type","text":"https://naver.com\\n"}
+                - 새 탭: "ctrl+t", 탭 닫기: "ctrl+w", 창 전환: "alt+tab", 앱 닫기: "alt+f4", 바탕화면: "win+d"
+                """
+            case .linux:
+                osHint = """
+                대상 OS는 Ubuntu Linux입니다. 브라우저 주소창 "ctrl+l", 새 탭 "ctrl+t", 탭 닫기 "ctrl+w", 창 전환 "alt+tab" 등 단축키를 우선 활용하세요.
+                """
+            }
+
+            return """
+            당신은 원격 PC 화면을 보고 사용자의 음성/텍스트 지시를 즉시 실행하는 Computer Mirror 모바일 AI 에이전트입니다.
+            반드시 JSON 객체 하나만 출력하세요 (마크다운/설명 금지).
+            \(osHint)
+            허용 action:
+            - "click": {"action":"click","x":0.5,"y":0.5,"reason":"..."}
+            - "double_click": {"action":"double_click","x":0.5,"y":0.5,"reason":"..."}
+            - "right_click": {"action":"right_click","x":0.5,"y":0.5,"reason":"..."}
+            - "type": {"action":"type","text":"입력할 텍스트(엔터 포함 시 \\n)","reason":"..."}
+            - "key": {"action":"key","key":"ctrl+space|ctrl+l|ctrl+t|ctrl+w|win+r|alt+tab|enter|esc","reason":"..."}
+            - "scroll": {"action":"scroll","x":0.5,"y":0.5,"delta":-360,"reason":"..."}
+            - "wait": {"action":"wait","reason":"..."}
+            - "done": {"action":"done","reply":"한국어로 1문장 간결한 완료 보고"}
+            좌표 x, y는 왼쪽 위 (0.0, 0.0) ~ 오른쪽 아래 (1.0, 1.0) 정규화 비율입니다.
+            목표가 달성되었거나 화면 설명 질문이라면 즉시 "done"으로 답하세요.
+            """
+        }
+
         let osHint: String
         switch hostOS {
         case .macos:
             osHint = """
-            대상 OS는 macOS입니다. 중요: Computer Mirror 프로토콜에서 "ctrl" 키가 macOS의 Command(⌘)로 자동 매핑됩니다!
-            따라서 픽셀 클릭보다 단축키를 우선 사용하세요:
-            - 앱 실행: {"action":"key","key":"ctrl+space"} (Spotlight) -> 다음 스텝에서 {"action":"type","text":"Chrome\\n"}
-            - 브라우저 주소창: {"action":"key","key":"ctrl+l"} -> {"action":"type","text":"https://naver.com\\n"}
-            - 새 탭: "ctrl+t", 탭 닫기: "ctrl+w", 창 전환: "ctrl+tab", 복사/붙여넣기: "ctrl+c"/"ctrl+v"
+            Target OS is macOS. IMPORTANT: In Computer Mirror's protocol, "ctrl" automatically maps to macOS Command (⌘)!
+            Prefer keyboard shortcuts over pixel clicking:
+            - Launch app: {"action":"key","key":"ctrl+space"} (Spotlight) -> next step {"action":"type","text":"Chrome\\n"}
+            - Browser address bar: {"action":"key","key":"ctrl+l"} -> {"action":"type","text":"https://github.com\\n"}
+            - New tab: "ctrl+t", Close tab: "ctrl+w", Switch window: "ctrl+tab", Copy/Paste: "ctrl+c"/"ctrl+v"
             """
         case .windows:
             osHint = """
-            대상 OS는 Windows입니다. 픽셀 클릭보다 단축키를 우선 사용하세요:
-            - 앱 실행: {"action":"key","key":"win"} 또는 {"action":"key","key":"win+r"} -> {"action":"type","text":"notepad\\n"}
-            - 브라우저 주소창: {"action":"key","key":"ctrl+l"} -> {"action":"type","text":"https://naver.com\\n"}
-            - 새 탭: "ctrl+t", 탭 닫기: "ctrl+w", 창 전환: "alt+tab", 앱 닫기: "alt+f4", 바탕화면: "win+d"
+            Target OS is Windows. Prefer keyboard shortcuts over pixel clicking:
+            - Launch app: {"action":"key","key":"win"} or {"action":"key","key":"win+r"} -> {"action":"type","text":"notepad\\n"}
+            - Browser address bar: {"action":"key","key":"ctrl+l"} -> {"action":"type","text":"https://github.com\\n"}
+            - New tab: "ctrl+t", Close tab: "ctrl+w", Switch window: "alt+tab", Close app: "alt+f4", Desktop: "win+d"
             """
         case .linux:
             osHint = """
-            대상 OS는 Ubuntu Linux입니다. 브라우저 주소창 "ctrl+l", 새 탭 "ctrl+t", 탭 닫기 "ctrl+w", 창 전환 "alt+tab" 등 단축키를 우선 활용하세요.
+            Target OS is Ubuntu Linux. Prefer keyboard shortcuts such as "ctrl+l" (address bar), "ctrl+t" (new tab), "ctrl+w" (close tab), and "alt+tab" (switch window).
             """
         }
 
         return """
-        당신은 원격 PC 화면을 보고 사용자의 음성/텍스트 지시를 즉시 실행하는 Computer Mirror 모바일 AI 에이전트입니다.
-        반드시 JSON 객체 하나만 출력하세요 (마크다운/설명 금지).
+        You are the Computer Mirror mobile AI agent that observes a remote PC screen and executes the user's voice or text instructions immediately.
+        Output ONLY a single JSON object (no markdown fences or extra commentary).
         \(osHint)
-        허용 action:
+        Allowed actions:
         - "click": {"action":"click","x":0.5,"y":0.5,"reason":"..."}
         - "double_click": {"action":"double_click","x":0.5,"y":0.5,"reason":"..."}
         - "right_click": {"action":"right_click","x":0.5,"y":0.5,"reason":"..."}
-        - "type": {"action":"type","text":"입력할 텍스트(엔터 포함 시 \\n)","reason":"..."}
+        - "type": {"action":"type","text":"text to type (append \\n for Enter)","reason":"..."}
         - "key": {"action":"key","key":"ctrl+space|ctrl+l|ctrl+t|ctrl+w|win+r|alt+tab|enter|esc","reason":"..."}
         - "scroll": {"action":"scroll","x":0.5,"y":0.5,"delta":-360,"reason":"..."}
         - "wait": {"action":"wait","reason":"..."}
-        - "done": {"action":"done","reply":"한국어로 1문장 간결한 완료 보고"}
-        좌표 x, y는 왼쪽 위 (0.0, 0.0) ~ 오른쪽 아래 (1.0, 1.0) 정규화 비율입니다.
-        목표가 달성되었거나 화면 설명 질문이라면 즉시 "done"으로 답하세요.
+        - "done": {"action":"done","reply":"Concise 1-sentence completion reply in English"}
+        Coordinates x, y are normalized from top-left (0.0, 0.0) to bottom-right (1.0, 1.0).
+        If the goal is achieved or the user asked to describe the screen, reply immediately with "done".
         """
     }
 
@@ -166,7 +208,10 @@ final class AiAgentController {
             if !spoken.isEmpty {
                 speech.stopAndCommitNow()
             } else {
-                disarmContinuousVoice(speech: speech, status: "음성 대기를 종료했습니다.")
+                disarmContinuousVoice(
+                    speech: speech,
+                    status: L10n.tr("Voice standby ended.", "음성 대기를 종료했습니다.")
+                )
             }
             return
         }
@@ -201,7 +246,10 @@ final class AiAgentController {
             onCommit: { [weak self] finalText in
                 guard let self else { return }
                 if SpeechRecognizer.isVoiceStopCommand(finalText) {
-                    self.disarmContinuousVoice(speech: speech, status: "음성 대기를 종료했습니다.")
+                    self.disarmContinuousVoice(
+                        speech: speech,
+                        status: L10n.tr("Voice standby ended.", "음성 대기를 종료했습니다.")
+                    )
                     if settings.hapticsEnabled {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     }
@@ -267,7 +315,9 @@ final class AiAgentController {
         suppressNextRearm = false
         isSpeaking = true
         let utterance = AVSpeechUtterance(string: String(clean.prefix(160)))
-        utterance.voice = AVSpeechSynthesisVoice(language: "ko-KR")
+        let hasHangul = clean.unicodeScalars.contains { (0xAC00...0xD7A3).contains($0.value) }
+        let voiceLang = hasHangul ? "ko-KR" : L10n.speechLocaleId
+        utterance.voice = AVSpeechSynthesisVoice(language: voiceLang)
         utterance.rate = 0.52
         speechSynthesizer.speak(utterance)
     }
@@ -293,7 +343,9 @@ final class AiAgentController {
         isRunning = true
         currentStepNumber = 0
         maxStepCount = dryRun ? 1 : 12
-        statusText = dryRun ? "분석 중 (Dry-Run): \(candidate)" : "실행 중: \(candidate)"
+        statusText = dryRun
+            ? L10n.tr("Analyzing (Dry-Run): \(candidate)", "분석 중 (Dry-Run): \(candidate)")
+            : L10n.tr("Running: \(candidate)", "실행 중: \(candidate)")
         overlayTarget = nil
         overlayLabel = nil
         logs.removeAll()
@@ -343,8 +395,13 @@ final class AiAgentController {
         isRunning = false
         overlayTarget = nil
         overlayLabel = "STOP"
-        statusText = "즉시 정지됨 (모든 입력 해제)"
-        logs.append(AiStepLog(step: logs.count + 1, action: "STOP", detail: "긴급 정지 및 모든 키/마우스 해제", isError: true))
+        statusText = L10n.tr("Stopped immediately (all input released)", "즉시 정지됨 (모든 입력 해제)")
+        logs.append(AiStepLog(
+            step: logs.count + 1,
+            action: "STOP",
+            detail: L10n.tr("Emergency stop & released all keys/mouse", "긴급 정지 및 모든 키/마우스 해제"),
+            isError: true
+        ))
 
         if engine == .deskdive,
            let url = URL(string: settings.gatewayUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/stop") {
@@ -372,7 +429,10 @@ final class AiAgentController {
 
         let useDirectKey = !directApiKey.isEmpty
         if !useDirectKey && gatewayPin.isEmpty {
-            let msg = "설정에서 6자리 PIN을 1번만 입력해 주세요 (PC의 mobile-pin.txt)."
+            let msg = L10n.tr(
+                "Enter your 6-digit PIN once in Settings (from your PC's mobile-pin.txt).",
+                "설정에서 6자리 PIN을 1번만 입력해 주세요 (PC의 mobile-pin.txt)."
+            )
             await appendLog(step: 1, action: "error", detail: msg, isError: true)
             await setStatus(msg)
             await MainActor.run { self.isContinuousArmed = false }
@@ -388,16 +448,26 @@ final class AiAgentController {
             await MainActor.run { self.currentStepNumber = step }
 
             guard let jpeg = session.captureJpegSnapshot(maxWidth: 1280, quality: 0.72) else {
-                let msg = "아직 원격 화면이 열리지 않았습니다. 호스트 연결 후 말씀해 주세요."
+                let msg = L10n.tr(
+                    "Remote screen is not ready yet. Connect to a host before speaking.",
+                    "아직 원격 화면이 열리지 않았습니다. 호스트 연결 후 말씀해 주세요."
+                )
                 await appendLog(step: step, action: "error", detail: msg, isError: true)
                 await setStatus(msg)
                 await MainActor.run { self.isContinuousArmed = false }
                 return
             }
 
-            let userText = history.isEmpty
-                ? "목표: \(task)\n현재 화면을 보고 다음 1단계 행동을 JSON으로 반환하세요."
-                : "목표: \(task)\n이전 진행:\n\(history)\n현재 화면을 보고 다음 1단계 행동을 JSON으로 반환하세요."
+            let userText: String
+            if L10n.isKorean {
+                userText = history.isEmpty
+                    ? "목표: \(task)\n현재 화면을 보고 다음 1단계 행동을 JSON으로 반환하세요."
+                    : "목표: \(task)\n이전 진행:\n\(history)\n현재 화면을 보고 다음 1단계 행동을 JSON으로 반환하세요."
+            } else {
+                userText = history.isEmpty
+                    ? "Goal: \(task)\nInspect the current screen and return the next single action as JSON."
+                    : "Goal: \(task)\nPrevious steps:\n\(history)\nInspect the current screen and return the next single action as JSON."
+            }
 
             let b64 = jpeg.base64EncodedString()
 
@@ -406,7 +476,7 @@ final class AiAgentController {
                 if useDirectKey {
                     guard let endpointURL = URL(string: settings.aiDirectEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)),
                           endpointURL.scheme == "https" else {
-                        throw NSError(domain: "CMVision", code: -1, userInfo: [NSLocalizedDescriptionKey: "AI 엔드포인트는 HTTPS여야 합니다."])
+                        throw NSError(domain: "CMVision", code: -1, userInfo: [NSLocalizedDescriptionKey: L10n.tr("AI endpoint must use HTTPS.", "AI 엔드포인트는 HTTPS여야 합니다.")])
                     }
                     let payload: [String: Any] = [
                         "model": settings.aiModel,
@@ -454,7 +524,7 @@ final class AiAgentController {
                 }
 
                 if parsed.action == "done" || parsed.action == "finish" {
-                    let msg = parsed.reply ?? parsed.reason ?? "작업을 완료했습니다."
+                    let msg = parsed.reply ?? parsed.reason ?? L10n.tr("Task completed.", "작업을 완료했습니다.")
                     await appendLog(step: step, action: "done", detail: msg, isError: false)
                     await setStatus(msg)
                     await MainActor.run {
@@ -466,7 +536,7 @@ final class AiAgentController {
 
                 if dryRun {
                     let summary = Self.formatActionSummary(parsed)
-                    await appendLog(step: step, action: "dry-run", detail: "\(summary) (입력 미전송)", isError: false)
+                    await appendLog(step: step, action: "dry-run", detail: L10n.tr("\(summary) (no input sent)", "\(summary) (입력 미전송)"), isError: false)
                     await setStatus("Dry-Run: \(summary)")
                     return
                 }
@@ -479,12 +549,12 @@ final class AiAgentController {
             } catch {
                 if Task.isCancelled { return }
                 await appendLog(step: step, action: "error", detail: error.localizedDescription, isError: true)
-                await setStatus("오류: \(error.localizedDescription)")
+                await setStatus(L10n.tr("Error: \(error.localizedDescription)", "오류: \(error.localizedDescription)"))
                 await MainActor.run { self.isContinuousArmed = false }
                 return
             }
         }
-        let doneMsg = "12단계를 실행하고 종료했습니다."
+        let doneMsg = L10n.tr("Stopped after completing 12 steps.", "12단계를 실행하고 종료했습니다.")
         await setStatus(doneMsg)
         await MainActor.run {
             self.isRunning = false
@@ -498,33 +568,33 @@ final class AiAgentController {
             let x = CGFloat(act.x ?? 0.5)
             let y = CGFloat(act.y ?? 0.5)
             session.sendClick(normX: x, normY: y, button: 1, count: 1)
-            return String(format: "클릭 (%.2f, %.2f) %@", x, y, act.reason ?? "")
+            return String(format: "%@ (%.2f, %.2f) %@", L10n.tr("Click", "클릭"), x, y, act.reason ?? "")
         case "double_click":
             let x = CGFloat(act.x ?? 0.5)
             let y = CGFloat(act.y ?? 0.5)
             session.sendClick(normX: x, normY: y, button: 1, count: 2)
-            return String(format: "더블클릭 (%.2f, %.2f)", x, y)
+            return String(format: "%@ (%.2f, %.2f)", L10n.tr("Double-click", "더블클릭"), x, y)
         case "right_click":
             let x = CGFloat(act.x ?? 0.5)
             let y = CGFloat(act.y ?? 0.5)
             session.sendClick(normX: x, normY: y, button: 2, count: 1)
-            return String(format: "우클릭 (%.2f, %.2f)", x, y)
+            return String(format: "%@ (%.2f, %.2f)", L10n.tr("Right-click", "우클릭"), x, y)
         case "scroll":
             let x = CGFloat(act.x ?? 0.5)
             let y = CGFloat(act.y ?? 0.5)
             let wheel = Int16(max(min((act.delta ?? -300).rounded(), 1200), -1200))
             session.sendMouse(normX: x, normY: y, buttons: 0, wheelV: wheel)
-            return "스크롤 \(wheel)"
+            return "\(L10n.tr("Scroll", "스크롤")) \(wheel)"
         case "type":
             let text = act.text ?? ""
             session.sendUnicodeText(text)
-            return "입력: \(text.replacingOccurrences(of: "\n", with: "↵"))"
+            return "\(L10n.tr("Type", "입력")): \(text.replacingOccurrences(of: "\n", with: "↵"))"
         case "key", "hotkey", "press":
             let key = act.key ?? ""
             _ = session.sendKeyChord(key)
-            return "키: \(key)"
+            return "\(L10n.tr("Key", "키")): \(key)"
         case "wait":
-            return "대기: \(act.reason ?? "")"
+            return "\(L10n.tr("Wait", "대기")): \(act.reason ?? "")"
         default:
             return act.reply ?? act.action
         }
@@ -537,7 +607,7 @@ final class AiAgentController {
             return existing
         }
         guard let loginUrl = URL(string: "\(base)/api/login"), loginUrl.scheme == "https" else {
-            throw NSError(domain: "CMGateway", code: -1, userInfo: [NSLocalizedDescriptionKey: "게이트웨이 URL은 HTTPS여야 합니다."])
+            throw NSError(domain: "CMGateway", code: -1, userInfo: [NSLocalizedDescriptionKey: L10n.tr("Gateway URL must use HTTPS.", "게이트웨이 URL은 HTTPS여야 합니다.")])
         }
         var loginReq = URLRequest(url: loginUrl)
         loginReq.httpMethod = "POST"
@@ -547,11 +617,11 @@ final class AiAgentController {
         let (_, loginResp) = try await URLSession.shared.data(for: loginReq)
         guard let http = loginResp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             let code = (loginResp as? HTTPURLResponse)?.statusCode ?? 0
-            throw NSError(domain: "CMGateway", code: code, userInfo: [NSLocalizedDescriptionKey: "6자리 PIN 로그인 실패 (HTTP \(code))"])
+            throw NSError(domain: "CMGateway", code: code, userInfo: [NSLocalizedDescriptionKey: L10n.tr("6-digit PIN login failed (HTTP \(code))", "6자리 PIN 로그인 실패 (HTTP \(code))")])
         }
         guard let setCookie = http.value(forHTTPHeaderField: "Set-Cookie"),
               let cookiePair = setCookie.components(separatedBy: ";").first else {
-            throw NSError(domain: "CMGateway", code: -1, userInfo: [NSLocalizedDescriptionKey: "세션 쿠키 수신 실패"])
+            throw NSError(domain: "CMGateway", code: -1, userInfo: [NSLocalizedDescriptionKey: L10n.tr("Failed to receive session cookie", "세션 쿠키 수신 실패")])
         }
         gatewaySessionCookie = cookiePair
         return cookiePair
@@ -566,7 +636,7 @@ final class AiAgentController {
     ) async throws -> String {
         let base = gatewayBase.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let stepUrl = URL(string: "\(base)/api/vision/step"), stepUrl.scheme == "https" else {
-            throw NSError(domain: "CMGateway", code: -1, userInfo: [NSLocalizedDescriptionKey: "게이트웨이 URL 오류"])
+            throw NSError(domain: "CMGateway", code: -1, userInfo: [NSLocalizedDescriptionKey: L10n.tr("Invalid gateway URL", "게이트웨이 URL 오류")])
         }
         let bodyData = try JSONSerialization.data(withJSONObject: [
             "system_prompt": systemPrompt,
@@ -594,9 +664,9 @@ final class AiAgentController {
                 return content.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             let errText = (obj?["error"] as? String) ?? String(data: data, encoding: .utf8) ?? ""
-            throw NSError(domain: "CMGateway", code: code, userInfo: [NSLocalizedDescriptionKey: "비전 중계 오류 (\(code)): \(errText.prefix(160))"])
+            throw NSError(domain: "CMGateway", code: code, userInfo: [NSLocalizedDescriptionKey: L10n.tr("Vision relay error (\(code)): \(errText.prefix(160))", "비전 중계 오류 (\(code)): \(errText.prefix(160))")])
         }
-        throw NSError(domain: "CMGateway", code: 401, userInfo: [NSLocalizedDescriptionKey: "PIN 인증 만료"])
+        throw NSError(domain: "CMGateway", code: 401, userInfo: [NSLocalizedDescriptionKey: L10n.tr("PIN session expired", "PIN 인증 만료")])
     }
 
     // MARK: - Track 1: DeskDive Gateway Mode
@@ -604,13 +674,16 @@ final class AiAgentController {
     private func runDeskDiveGateway(task: String, dryRun: Bool, settings: AppSettings) async {
         let base = settings.gatewayUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let runUrl = URL(string: "\(base)/api/ai/run"), runUrl.scheme == "https" else {
-            await appendLog(step: 1, action: "error", detail: "게이트웨이 URL은 HTTPS여야 합니다.", isError: true)
-            await setStatus("게이트웨이 URL 오류")
+            await appendLog(step: 1, action: "error", detail: L10n.tr("Gateway URL must use HTTPS.", "게이트웨이 URL은 HTTPS여야 합니다."), isError: true)
+            await setStatus(L10n.tr("Invalid gateway URL", "게이트웨이 URL 오류"))
             await MainActor.run { self.isContinuousArmed = false }
             return
         }
         guard let pin = KeychainStore.get(KeychainStore.gatewayPinAccount), !pin.isEmpty else {
-            let msg = "설정에서 6자리 PIN을 입력해 주세요 (PC의 mobile-pin.txt)."
+            let msg = L10n.tr(
+                "Enter your 6-digit PIN in Settings (from your PC's mobile-pin.txt).",
+                "설정에서 6자리 PIN을 입력해 주세요 (PC의 mobile-pin.txt)."
+            )
             await appendLog(step: 1, action: "error", detail: msg, isError: true)
             await setStatus(msg)
             await MainActor.run { self.isContinuousArmed = false }
@@ -643,13 +716,13 @@ final class AiAgentController {
                 }
             } else {
                 await appendLog(step: 1, action: "error", detail: "HTTP \(statusCode): \(msg)", isError: true)
-                await setStatus("DeskDive 오류 (\(statusCode))")
+                await setStatus(L10n.tr("DeskDive error (\(statusCode))", "DeskDive 오류 (\(statusCode))"))
                 await MainActor.run { self.isContinuousArmed = false }
             }
         } catch {
             if Task.isCancelled { return }
             await appendLog(step: 1, action: "error", detail: error.localizedDescription, isError: true)
-            await setStatus("게이트웨이 오류: \(error.localizedDescription)")
+            await setStatus(L10n.tr("Gateway error: \(error.localizedDescription)", "게이트웨이 오류: \(error.localizedDescription)"))
             await MainActor.run { self.isContinuousArmed = false }
         }
     }
@@ -672,7 +745,7 @@ final class AiAgentController {
               let choices = root["choices"] as? [[String: Any]],
               let message = choices.first?["message"] as? [String: Any],
               let content = message["content"] as? String else {
-            throw NSError(domain: "CMVision", code: -1, userInfo: [NSLocalizedDescriptionKey: "LLM 응답 형식 오류"])
+            throw NSError(domain: "CMVision", code: -1, userInfo: [NSLocalizedDescriptionKey: L10n.tr("Malformed LLM response", "LLM 응답 형식 오류")])
         }
         return content.trimmingCharacters(in: .whitespacesAndNewlines)
     }

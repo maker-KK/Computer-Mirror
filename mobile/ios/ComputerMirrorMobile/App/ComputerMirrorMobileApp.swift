@@ -39,6 +39,7 @@ struct ComputerMirrorMobileApp: App {
             }
             .preferredColorScheme(.dark)
             .onAppear {
+                L10n.shared.sync(setting: settings.language)
                 if settings.faceIdEnabled && !isUnlocked {
                     authenticate()
                 } else {
@@ -55,13 +56,16 @@ struct ComputerMirrorMobileApp: App {
             isUnlocked = true
             return
         }
-        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Computer Mirror Mobile 잠금 해제") { ok, evalErr in
+        context.evaluatePolicy(
+            .deviceOwnerAuthentication,
+            localizedReason: L10n.tr("Unlock Computer Mirror Mobile", "Computer Mirror Mobile 잠금 해제")
+        ) { ok, evalErr in
             DispatchQueue.main.async {
                 if ok {
                     isUnlocked = true
                     lockError = nil
                 } else {
-                    lockError = evalErr?.localizedDescription ?? "인증에 실패했습니다."
+                    lockError = evalErr?.localizedDescription ?? L10n.tr("Authentication failed.", "인증에 실패했습니다.")
                 }
             }
         }
@@ -80,7 +84,7 @@ private struct LockGateView: View {
                 .foregroundStyle(.cyan)
             Text("Computer Mirror")
                 .font(.title2.bold())
-            Text("원격 호스트 접근 보호가 활성화되어 있습니다.")
+            Text(L10n.tr("Remote host access protection is enabled.", "원격 호스트 접근 보호가 활성화되어 있습니다."))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -89,7 +93,7 @@ private struct LockGateView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
             }
-            Button("Face ID / 암호로 열기", action: onUnlock)
+            Button(L10n.tr("Unlock with Face ID / Passcode", "Face ID / 암호로 열기"), action: onUnlock)
                 .buttonStyle(.borderedProminent)
                 .tint(.cyan)
                 .controlSize(.large)

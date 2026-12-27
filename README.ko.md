@@ -19,6 +19,7 @@
 - **로컬 3-프로필 LLM 라우팅:** `smart` / `fast` / `accurate` 로컬 OpenAI 호환 서버를 CLI 옵션 또는 환경 변수(`CM_LLM_SMART_URL`, `CM_LLM_FAST_URL`, `CM_LLM_ACCURATE_URL`, `CM_LLM_API_KEY_FILE`, `CM_GATEWAY_URL`, `CM_ASR_ENDPOINT`)로 자유롭게 연결합니다.
 - **유령 우클릭 없는 상태 추적형 `STOP` 킬스위치:** AI가 실제로 누르고 있던 마우스 버튼 비트마스크와 키만 선별 해제해 `STOP` 시 `WM_CONTEXTMENU` 팝업이 뜨지 않습니다.
 - **사설 VPN 소유자 기반 무PIN 자동 인증:** 사설 VPN HTTPS 리버스 프록시가 주입한 인증 사용자 헤더와 로컬 소유자 계정을 대조해 PIN 없이 바로 연결하며, 비인가 직접 접속은 HTTP 401(Fail-Closed)로 차단합니다.
+- **영어·한국어 다국어 지원 (`en` / `ko`):** Windows·macOS·Ubuntu·웹·iOS 전 플랫폼에서 OS 표시 언어를 자동 감지합니다(한국어 OS에서는 한국어, 그 외 모든 OS에서는 영어 기본 적용). `computer-mirror.toml`의 `[viewer] language = "auto" | "en" | "ko"`, `CM_LANG=en|ko` 환경 변수, 또는 각 앱의 언어 전환 메뉴(Windows 런처 상단 토글, Desktop AI 설정, 모바일 웹 토글, iOS/macOS 설정)에서 즉시 전환할 수 있으며 음성 인식(STT)/음성 출력(TTS)과 AI 시스템 프롬프트도 함께 전환됩니다.
 - **네이티브 모바일·데스크탑 앱 포함:** `mirror-ai`(Windows/macOS), `mobile/macos/ComputerMirrorAI`(SwiftUI macOS), `mobile/ios/ComputerMirrorMobile`(SwiftUI + Metal + Rust C-ABI `cm-ios-core` iOS).
 
 ---
@@ -128,6 +129,20 @@ sh packaging/build-ubuntu.sh
 | `한/영` *(Windows → macOS)* | macOS 입력 소스(한글/영문) 자동 전환 |
 | `Alt+=` / `Alt+-` / `Alt+0` *(Windows)* | 최대 400% 확대 / 축소 / 초기화 (`Alt+좌클릭 드래그` 패닝) |
 | `Ctrl+Alt+Shift+P` *(Windows 호스트)* | Windows 프라이버시 블랙 스크린 긴급 해제 |
+
+---
+
+## 언어 설정 (영어 · 한국어)
+
+Computer Mirror는 실행 시 OS 표시 언어를 자동으로 감지합니다(한국어 OS → 한국어, 비한국어 OS → 영어 기본값). 필요에 따라 아래 방법으로 언어를 직접 지정할 수도 있습니다:
+
+- **설정 파일 (`computer-mirror.toml`):** `[viewer]` 섹션에 `language = "auto" | "en" | "ko"` 지정
+- **환경 변수:** `CM_LANG=en` 또는 `CM_LANG=ko` (또는 `COMPUTER_MIRROR_LANG`)
+- **앱 내 즉시 전환:**
+  - **Windows 런처:** 우측 상단 `EN` / `한국어` 버튼 클릭
+  - **Desktop AI (`mirror-ai`):** **설정 → 언어** 선택
+  - **모바일 웹 (`mirror-mobile`):** 상단 바 또는 로그인 화면의 `EN` / `한국어` 토글
+  - **iOS (`ComputerMirrorMobile`) · macOS (`ComputerMirrorAI`):** **설정 → 언어** (`자동 / English / 한국어`)
 
 ---
 

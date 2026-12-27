@@ -17,6 +17,7 @@ pub mod fec;
 pub mod fec_transport;
 pub mod file_transfer;
 pub mod gestures;
+pub mod i18n;
 pub mod instant_cmd;
 pub mod mobile_ai;
 pub mod mobile_ws;

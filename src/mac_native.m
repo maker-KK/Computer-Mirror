@@ -133,10 +133,27 @@ static void cm_init_cursor_refs_on_main(void) {
     });
 }
 
+static BOOL cm_mac_is_korean(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+    const char *env = getenv("CM_LANG");
+    if (!env || !*env) env = getenv("COMPUTER_MIRROR_LANG");
+    if (env && *env && strcasecmp(env, "auto") != 0) {
+        cached = (strncasecmp(env, "ko", 2) == 0) ? 1 : 0;
+        return cached != 0;
+    }
+    NSArray<NSString *> *langs = [NSLocale preferredLanguages];
+    NSString *first = langs.firstObject.lowercaseString;
+    cached = (first && ([first isEqualToString:@"ko"] || [first hasPrefix:@"ko-"] || [first hasPrefix:@"ko_"])) ? 1 : 0;
+    return cached != 0;
+}
+
+#define CM_TR(en_str, ko_str) (cm_mac_is_korean() ? (ko_str) : (en_str))
+
 static atomic_bool g_mac_shutdown = false;
 static atomic_bool g_mac_lock_on_disc = true;
 static atomic_bool g_mac_audio_enabled = true;
-static NSString *g_mac_status_text = @"대기 중";
+static NSString *g_mac_status_text = nil;
 static NSStatusItem *g_status_item = nil;
 static NSMenu *g_status_menu = nil;
 static NSMenuItem *g_item_status = nil;
@@ -341,15 +358,15 @@ void cm_mac_lock_screen(void) {
         }
         g_status_item.button.toolTip = (scr && acc)
             ? [NSString stringWithFormat:@"Computer Mirror v%@ Native Host", cm_mac_app_version()]
-            : [NSString stringWithFormat:@"Computer Mirror v%@ — 권한 설정 필요 (클릭)", cm_mac_app_version()];
+            : [NSString stringWithFormat:CM_TR(@"Computer Mirror v%@ — Permissions Required (Click)", @"Computer Mirror v%@ — 권한 설정 필요 (클릭)"), cm_mac_app_version()];
     }
-    g_item_status.title = [NSString stringWithFormat:@"Computer Mirror v%@ · %@", cm_mac_app_version(), g_mac_status_text ?: @"대기 중"];
+    g_item_status.title = [NSString stringWithFormat:@"Computer Mirror v%@ · %@", cm_mac_app_version(), g_mac_status_text ?: CM_TR(@"Idle", @"대기 중")];
     g_item_screen.title = scr
-        ? @"화면 녹화 권한: 허용됨 ✓"
-        : @"화면 녹화 권한: 필요 (클릭하여 설정 열기)";
+        ? CM_TR(@"Screen Recording: Allowed ✓", @"화면 녹화 권한: 허용됨 ✓")
+        : CM_TR(@"Screen Recording: Required (Click to open Settings)", @"화면 녹화 권한: 필요 (클릭하여 설정 열기)");
     g_item_access.title = acc
-        ? @"손쉬운 사용 권한: 허용됨 ✓"
-        : @"손쉬운 사용 권한: 필요 (클릭하여 설정 열기)";
+        ? CM_TR(@"Accessibility: Allowed ✓", @"손쉬운 사용 권한: 허용됨 ✓")
+        : CM_TR(@"Accessibility: Required (Click to open Settings)", @"손쉬운 사용 권한: 필요 (클릭하여 설정 열기)");
     g_item_lock.state = atomic_load(&g_mac_lock_on_disc) ? NSControlStateValueOn : NSControlStateValueOff;
     if (g_item_audio) {
         g_item_audio.state = atomic_load(&g_mac_audio_enabled) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -376,40 +393,40 @@ void cm_mac_lock_screen(void) {
     g_status_menu = [[NSMenu alloc] initWithTitle:@"Computer Mirror"];
     g_status_menu.delegate = self;
 
-    g_item_status = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Computer Mirror v%@ · 대기 중", cm_mac_app_version()] action:nil keyEquivalent:@""];
+    g_item_status = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Computer Mirror v%@ · %@", cm_mac_app_version(), CM_TR(@"Idle", @"대기 중")] action:nil keyEquivalent:@""];
     g_item_status.enabled = NO;
     [g_status_menu addItem:g_item_status];
     [g_status_menu addItem:[NSMenuItem separatorItem]];
 
-    g_item_screen = [[NSMenuItem alloc] initWithTitle:@"화면 녹화 권한 확인 중..." action:@selector(openScreenSettings:) keyEquivalent:@""];
+    g_item_screen = [[NSMenuItem alloc] initWithTitle:CM_TR(@"Checking Screen Recording permission...", @"화면 녹화 권한 확인 중...") action:@selector(openScreenSettings:) keyEquivalent:@""];
     g_item_screen.target = self;
     [g_status_menu addItem:g_item_screen];
 
-    g_item_access = [[NSMenuItem alloc] initWithTitle:@"손쉬운 사용 권한 확인 중..." action:@selector(openAccessSettings:) keyEquivalent:@""];
+    g_item_access = [[NSMenuItem alloc] initWithTitle:CM_TR(@"Checking Accessibility permission...", @"손쉬운 사용 권한 확인 중...") action:@selector(openAccessSettings:) keyEquivalent:@""];
     g_item_access.target = self;
     [g_status_menu addItem:g_item_access];
 
     [g_status_menu addItem:[NSMenuItem separatorItem]];
 
-    g_item_lock = [[NSMenuItem alloc] initWithTitle:@"원격 종료 시 화면 잠금" action:@selector(toggleLock:) keyEquivalent:@""];
+    g_item_lock = [[NSMenuItem alloc] initWithTitle:CM_TR(@"Lock screen on remote disconnect", @"원격 종료 시 화면 잠금") action:@selector(toggleLock:) keyEquivalent:@""];
     g_item_lock.target = self;
     [g_status_menu addItem:g_item_lock];
 
-    g_item_audio = [[NSMenuItem alloc] initWithTitle:@"원격 오디오 스트리밍 (48kHz 스테레오)" action:@selector(toggleAudio:) keyEquivalent:@""];
+    g_item_audio = [[NSMenuItem alloc] initWithTitle:CM_TR(@"Remote audio streaming (48 kHz stereo)", @"원격 오디오 스트리밍 (48kHz 스테레오)") action:@selector(toggleAudio:) keyEquivalent:@""];
     g_item_audio.target = self;
     [g_status_menu addItem:g_item_audio];
 
-    NSMenuItem *recv_item = [[NSMenuItem alloc] initWithTitle:@"받은 파일 폴더 열기" action:@selector(openRecvFolder:) keyEquivalent:@""];
+    NSMenuItem *recv_item = [[NSMenuItem alloc] initWithTitle:CM_TR(@"Open received files folder", @"받은 파일 폴더 열기") action:@selector(openRecvFolder:) keyEquivalent:@""];
     recv_item.target = self;
     [g_status_menu addItem:recv_item];
 
-    NSMenuItem *log_item = [[NSMenuItem alloc] initWithTitle:@"호스트 로그 열기" action:@selector(openLog:) keyEquivalent:@""];
+    NSMenuItem *log_item = [[NSMenuItem alloc] initWithTitle:CM_TR(@"Open host log", @"호스트 로그 열기") action:@selector(openLog:) keyEquivalent:@""];
     log_item.target = self;
     [g_status_menu addItem:log_item];
 
     [g_status_menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *quit_item = [[NSMenuItem alloc] initWithTitle:@"Computer Mirror 종료" action:@selector(quitHost:) keyEquivalent:@"q"];
+    NSMenuItem *quit_item = [[NSMenuItem alloc] initWithTitle:CM_TR(@"Quit Computer Mirror", @"Computer Mirror 종료") action:@selector(quitHost:) keyEquivalent:@"q"];
     quit_item.target = self;
     [g_status_menu addItem:quit_item];
 

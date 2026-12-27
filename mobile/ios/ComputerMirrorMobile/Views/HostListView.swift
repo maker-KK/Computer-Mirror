@@ -27,30 +27,36 @@ struct HostListView: View {
                                     settings.hosts.remove(at: idx)
                                 }
                             } label: {
-                                Label("삭제", systemImage: "trash")
+                                Label(L10n.tr("Delete", "삭제"), systemImage: "trash")
                             }
                             Button {
                                 editingHost = host
                             } label: {
-                                Label("편집", systemImage: "pencil")
+                                Label(L10n.tr("Edit", "편집"), systemImage: "pencil")
                             }
                             .tint(.blue)
                         }
                     }
                 } header: {
                     HStack {
-                        Text("호스트 목록")
+                        Text(L10n.tr("Hosts", "호스트 목록"))
                         Spacer()
                         Button {
                             probeAllHosts()
                         } label: {
-                            Label(probing ? "측정 중…" : "RTT 점검", systemImage: "arrow.clockwise")
+                            Label(
+                                probing ? L10n.tr("Probing…", "측정 중…") : L10n.tr("Check RTT", "RTT 점검"),
+                                systemImage: "arrow.clockwise"
+                            )
                                 .font(.caption.weight(.semibold))
                         }
                         .disabled(probing)
                     }
                 } footer: {
-                    Text("iPhone Tailscale 앱이 켜져 있어야 사설 IP(100.x.x.x)로 연결됩니다. 접속 후 하단 중앙 마이크로 연속 음성 제어를 바로 시작할 수 있습니다.")
+                    Text(L10n.tr(
+                        "Keep your private VPN (e.g. Tailscale) active to reach private IPs (100.x.x.x). After connecting, tap the center mic to start hands-free voice control.",
+                        "iPhone Tailscale 앱이 켜져 있어야 사설 IP(100.x.x.x)로 연결됩니다. 접속 후 하단 중앙 마이크로 연속 음성 제어를 바로 시작할 수 있습니다."
+                    ))
                         .font(.caption)
                 }
             }
@@ -64,7 +70,7 @@ struct HostListView: View {
                         Image(systemName: "gearshape")
                             .frame(minWidth: 44, minHeight: 44)
                     }
-                    .accessibilityLabel("설정")
+                    .accessibilityLabel(L10n.tr("Settings", "설정"))
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -73,7 +79,7 @@ struct HostListView: View {
                         Image(systemName: "plus")
                             .frame(minWidth: 44, minHeight: 44)
                     }
-                    .accessibilityLabel("호스트 추가")
+                    .accessibilityLabel(L10n.tr("Add Host", "호스트 추가"))
                 }
             }
             .refreshable {
@@ -190,7 +196,7 @@ private struct HostRowCard: View {
             ProgressView()
                 .scaleEffect(0.75)
         } else {
-            Text("대기")
+            Text(L10n.tr("Idle", "대기"))
                 .font(.caption.weight(.medium))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)

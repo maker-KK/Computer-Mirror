@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ko">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -372,35 +372,39 @@
   </style>
 </head>
 <body>
-  <section id="login-screen" aria-label="PIN 인증">
+  <section id="login-screen" aria-label="PIN Authentication">
     <form id="login-form" class="login-card">
-      <h1>Computer Mirror · Mobile Skydive</h1>
-      <p class="login-sub">Tailscale 전용 원격 화면 + 로컬 AI 제어입니다. 6자리 접속 PIN을 입력해 주세요.</p>
-      <label for="pin-field" class="visually-hidden">6자리 접속 PIN</label>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;">
+        <h1>Computer Mirror · Mobile Skydive</h1>
+        <button type="button" class="chip-btn" id="btn-lang-login" title="Switch language (EN / 한국어)">한국어</button>
+      </div>
+      <p id="login-sub" class="login-sub">Private VPN remote desktop + local AI control. Enter your 6-digit access PIN.</p>
+      <label for="pin-field" id="lbl-pin" class="visually-hidden">6-digit access PIN</label>
       <input id="pin-field" class="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" maxlength="12" placeholder="••••••" required>
-      <button type="submit" class="btn-primary">잠금 해제</button>
+      <button type="submit" id="btn-unlock" class="btn-primary">Unlock</button>
       <p id="login-error" class="err-text" role="alert"></p>
     </form>
   </section>
 
   <main id="app">
     <header class="topbar">
-      <label for="host-select" class="visually-hidden">원격 호스트 선택</label>
+      <label for="host-select" id="lbl-host-select" class="visually-hidden">Select remote host</label>
       <select id="host-select" class="host-select"></select>
-      <span class="pill" id="status-pill"><span class="dot" id="status-dot"></span><span id="status-text">연결 대기</span></span>
-      <button type="button" class="chip-btn" id="btn-decoder" aria-pressed="false" title="디코더 전환">Auto</button>
-      <button type="button" class="chip-btn" id="btn-touch" aria-pressed="true" title="터치 제어 전환">터치 ON</button>
-      <button type="button" class="chip-btn" id="btn-keys" aria-pressed="false" aria-label="가상 키보드 열기">키보드</button>
+      <span class="pill" id="status-pill"><span class="dot" id="status-dot"></span><span id="status-text">Waiting</span></span>
+      <button type="button" class="chip-btn" id="btn-decoder" aria-pressed="false" title="Switch decoder">Auto</button>
+      <button type="button" class="chip-btn" id="btn-touch" aria-pressed="true" title="Toggle touch control">Touch ON</button>
+      <button type="button" class="chip-btn" id="btn-keys" aria-pressed="false" aria-label="Open virtual keyboard">Keys</button>
+      <button type="button" class="chip-btn" id="btn-lang" title="Switch language (EN / 한국어)">한국어</button>
     </header>
 
-    <section class="stage" id="stage" aria-label="원격 화면">
+    <section class="stage" id="stage" aria-label="Remote Screen">
       <canvas id="video-canvas"></canvas>
-      <img id="video-img" alt="원격 데스크톱 실시간 화면">
+      <img id="video-img" alt="Live remote desktop screen">
       <div class="crosshair" id="ai-crosshair" aria-hidden="true"></div>
-      <div class="stage-hint" id="stage-hint">탭: 클릭 · 2회: 더블 · 길게: 우클릭 · 드래그: 이동</div>
+      <div class="stage-hint" id="stage-hint">Tap: Click · 2x: Double · Hold: Right-click · Drag: Move</div>
     </section>
 
-    <section class="keys-bar" id="keys-bar" aria-label="원격 키 입력">
+    <section class="keys-bar" id="keys-bar" aria-label="Remote Key Input">
       <div class="keys-row">
         <button type="button" class="chip-btn" data-key="esc">Esc</button>
         <button type="button" class="chip-btn" data-key="enter">Enter</button>
@@ -414,23 +418,23 @@
         <button type="button" class="chip-btn" data-scroll="-240">▼</button>
       </div>
       <form id="type-form" class="text-type-form">
-        <label for="remote-text-input" class="visually-hidden">원격 PC 텍스트 전송</label>
-        <input id="remote-text-input" class="text-input" type="text" placeholder="원격 PC에 입력할 텍스트 (한글/영문)">
-        <button type="submit" class="btn-send">입력</button>
+        <label for="remote-text-input" id="lbl-remote-text" class="visually-hidden">Send text to remote PC</label>
+        <input id="remote-text-input" class="text-input" type="text" placeholder="Type text to send to remote PC">
+        <button type="submit" id="btn-type-send" class="btn-send">Send</button>
       </form>
     </section>
 
     <footer class="ai-dock">
-      <div id="ai-log" class="ai-log scroller" aria-live="polite">AI 대기 중 · 자동 실행(Live)을 켜면 무승인으로 바로 조작하고 STOP으로 즉시 멈출 수 있습니다.</div>
+      <div id="ai-log" class="ai-log scroller" aria-live="polite">AI ready · Enable Auto Run (LIVE) for direct execution, and tap STOP anytime to halt immediately.</div>
       <div class="ai-meta">
-        <button type="button" class="chip-btn" id="btn-engine" aria-pressed="false">엔진: CM-Native</button>
+        <button type="button" class="chip-btn" id="btn-engine" aria-pressed="false">Engine: CM-Native</button>
         <button type="button" class="mode-badge" id="btn-mode" aria-pressed="false">Dry-Run</button>
-        <button type="button" class="chip-btn" id="btn-mic" aria-label="음성 입력" hidden>🎤</button>
+        <button type="button" class="chip-btn" id="btn-mic" aria-label="Voice input" hidden>🎤</button>
       </div>
       <form id="ai-form" class="ai-form">
-        <label for="ai-prompt" class="visually-hidden">AI 지시 입력</label>
-        <input id="ai-prompt" class="text-input" type="text" placeholder="예: 현재 화면 설명해줘 / 메모장 열어줘">
-        <button type="submit" class="btn-send">실행</button>
+        <label for="ai-prompt" id="lbl-ai-prompt" class="visually-hidden">AI instruction input</label>
+        <input id="ai-prompt" class="text-input" type="text" placeholder="e.g. Describe the screen / Open Notepad">
+        <button type="submit" id="btn-ai-send" class="btn-send">Run</button>
         <button type="button" class="btn-stop" id="btn-stop">STOP</button>
       </form>
     </footer>
@@ -449,8 +453,11 @@
       const btnDecoder = document.getElementById('btn-decoder');
       const btnTouch = document.getElementById('btn-touch');
       const btnKeys = document.getElementById('btn-keys');
+      const btnLang = document.getElementById('btn-lang');
+      const btnLangLogin = document.getElementById('btn-lang-login');
       const keysBar = document.getElementById('keys-bar');
       const stage = document.getElementById('stage');
+      const stageHint = document.getElementById('stage-hint');
       const canvas = document.getElementById('video-canvas');
       const ctx = canvas.getContext('2d');
       const imgEl = document.getElementById('video-img');
@@ -465,6 +472,12 @@
       const typeForm = document.getElementById('type-form');
       const remoteTextInput = document.getElementById('remote-text-input');
 
+      let lang = localStorage.getItem('cm_mobile_lang') || ((navigator.language || 'en').toLowerCase().startsWith('ko') ? 'ko' : 'en');
+      if (lang !== 'en' && lang !== 'ko') lang = 'en';
+      const tr = (en, ko) => (lang === 'ko' ? ko : en);
+      let hasCustomLog = false;
+      let hasCustomStatus = false;
+
       let ws = null;
       let sessionToken = '';
       let touchEnabled = true;
@@ -477,11 +490,65 @@
       let lastJpegUrl = null;
       let frameTs = 0;
 
+      function applyI18n() {
+        document.documentElement.lang = lang;
+        const nextBtnText = lang === 'ko' ? 'EN' : '한국어';
+        btnLang.textContent = nextBtnText;
+        btnLangLogin.textContent = nextBtnText;
+        loginScreen.setAttribute('aria-label', tr('PIN Authentication', 'PIN 인증'));
+        document.getElementById('login-sub').textContent = tr(
+          'Private VPN remote desktop + local AI control. Enter your 6-digit access PIN.',
+          '사설 VPN 전용 원격 화면 + 로컬 AI 제어입니다. 6자리 접속 PIN을 입력해 주세요.'
+        );
+        document.getElementById('lbl-pin').textContent = tr('6-digit access PIN', '6자리 접속 PIN');
+        document.getElementById('btn-unlock').textContent = tr('Unlock', '잠금 해제');
+
+        document.getElementById('lbl-host-select').textContent = tr('Select remote host', '원격 호스트 선택');
+        if (!hasCustomStatus) statusText.textContent = tr('Waiting', '연결 대기');
+        btnDecoder.title = tr('Switch decoder', '디코더 전환');
+        btnTouch.title = tr('Toggle touch control', '터치 제어 전환');
+        btnTouch.textContent = touchEnabled ? tr('Touch ON', '터치 ON') : tr('View Only', '보기 전용');
+        btnKeys.textContent = tr('Keys', '키보드');
+        btnKeys.setAttribute('aria-label', tr('Open virtual keyboard', '가상 키보드 열기'));
+
+        stage.setAttribute('aria-label', tr('Remote Screen', '원격 화면'));
+        imgEl.alt = tr('Live remote desktop screen', '원격 데스크톱 실시간 화면');
+        stageHint.textContent = tr('Tap: Click · 2x: Double · Hold: Right-click · Drag: Move', '탭: 클릭 · 2회: 더블 · 길게: 우클릭 · 드래그: 이동');
+
+        keysBar.setAttribute('aria-label', tr('Remote Key Input', '원격 키 입력'));
+        document.getElementById('lbl-remote-text').textContent = tr('Send text to remote PC', '원격 PC 텍스트 전송');
+        remoteTextInput.placeholder = tr('Type text to send to remote PC', '원격 PC에 입력할 텍스트 (한글/영문)');
+        document.getElementById('btn-type-send').textContent = tr('Send', '입력');
+
+        if (!hasCustomLog) {
+          aiLog.textContent = tr(
+            'AI ready · Enable Auto Run (LIVE) for direct execution, and tap STOP anytime to halt immediately.',
+            'AI 대기 중 · 자동 실행(Live)을 켜면 무승인으로 바로 조작하고 STOP으로 즉시 멈출 수 있습니다.'
+          );
+        }
+        btnEngine.textContent = engine === 'native' ? tr('Engine: CM-Native', '엔진: CM-Native') : tr('Engine: DeskDive', '엔진: DeskDive');
+        btnMode.textContent = dryRun ? 'Dry-Run' : tr('Auto Run (LIVE)', '자동 실행 (LIVE)');
+        btnMic.setAttribute('aria-label', tr('Voice input', '음성 입력'));
+        document.getElementById('lbl-ai-prompt').textContent = tr('AI instruction input', 'AI 지시 입력');
+        aiPrompt.placeholder = tr('e.g. Describe the screen / Open Notepad', '예: 현재 화면 설명해줘 / 메모장 열어줘');
+        document.getElementById('btn-ai-send').textContent = tr('Run', '실행');
+      }
+
+      function toggleLang() {
+        lang = lang === 'ko' ? 'en' : 'ko';
+        localStorage.setItem('cm_mobile_lang', lang);
+        applyI18n();
+      }
+      btnLang.addEventListener('click', toggleLang);
+      btnLangLogin.addEventListener('click', toggleLang);
+
       function logLine(msg) {
+        hasCustomLog = true;
         aiLog.textContent = msg;
       }
 
       function setStatus(kind, text) {
+        hasCustomStatus = true;
         statusDot.className = 'dot ' + kind;
         statusText.textContent = text;
       }
@@ -553,15 +620,15 @@
           const data = await res.json().catch(() => ({}));
           if (!res.ok || !data.ok) {
             loginError.textContent = data.error === 'locked_out'
-              ? '입력 실패가 많아 30초간 잠겼습니다.'
-              : 'PIN이 일치하지 않습니다.';
+              ? tr('Too many failed attempts. Locked for 30 seconds.', '입력 실패가 많아 30초간 잠겼습니다.')
+              : tr('Invalid PIN.', 'PIN이 일치하지 않습니다.');
             return;
           }
           sessionToken = data.token || '';
           pinField.value = '';
           await checkSession();
         } catch {
-          loginError.textContent = '서버 연결에 실패했습니다.';
+          loginError.textContent = tr('Failed to connect to server.', '서버 연결에 실패했습니다.');
         }
       });
 
@@ -658,10 +725,10 @@
         const q = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : '';
         ws = new WebSocket(`${proto}//${location.host}/ws${q}`);
         ws.binaryType = 'arraybuffer';
-        setStatus('warn', '연결 중...');
+        setStatus('warn', tr('Connecting...', '연결 중...'));
 
         ws.addEventListener('open', () => {
-          setStatus('ok', '연결됨');
+          setStatus('ok', tr('Connected', '연결됨'));
           const mode = canUseWebCodecs() ? 'auto' : 'jpeg';
           sendWs({ type: 'video_mode', mode });
         });
@@ -675,27 +742,27 @@
             if (msg.type === 'telemetry') {
               const label = msg.connected
                 ? `${msg.codec || 'H.264'} · ${msg.fps || 0}fps · ${msg.rtt_ms || 0}ms`
-                : (msg.status || '대기');
+                : (msg.status || tr('Idle', '대기'));
               setStatus(msg.connected ? 'ok' : 'warn', label);
             } else if (msg.type === 'ai_status') {
               if (msg.state === 'running') {
-                logLine(`[${msg.engine}/${msg.dry_run ? 'Dry-Run' : 'LIVE'}] 실행 중: ${msg.prompt || ''}`);
+                logLine(tr(`[${msg.engine}/${msg.dry_run ? 'Dry-Run' : 'LIVE'}] Running: ${msg.prompt || ''}`, `[${msg.engine}/${msg.dry_run ? 'Dry-Run' : 'LIVE'}] 실행 중: ${msg.prompt || ''}`));
               } else {
-                logLine(`[${msg.engine} 완료] ${msg.message || ''}`);
+                logLine(tr(`[${msg.engine} Done] ${msg.message || ''}`, `[${msg.engine} 완료] ${msg.message || ''}`));
               }
             } else if (msg.type === 'ai_step') {
               showCrosshair(msg.x, msg.y, !msg.dry_run);
               const detail = msg.message || msg.thought || msg.action;
               logLine(`#${msg.step} ${msg.action} (${msg.llm_ms}ms) · ${detail}`);
             } else if (msg.type === 'ai_stopped') {
-              logLine(msg.message || 'STOP 완료');
+              logLine(msg.message || tr('Stopped', 'STOP 완료'));
             } else if (msg.type === 'ai_error') {
-              logLine('오류: ' + (msg.error || 'unknown'));
+              logLine(tr('Error: ', '오류: ') + (msg.error || 'unknown'));
             }
           } catch {}
         });
         ws.addEventListener('close', () => {
-          setStatus('err', '재연결 대기');
+          setStatus('err', tr('Reconnecting...', '재연결 대기'));
           setTimeout(() => { if (appEl.style.display === 'flex') connectWs(); }, 2000);
         });
       }
@@ -772,7 +839,7 @@
         const id = hostSelect.value;
         decoderConfigured = false;
         if (decoder) { try { decoder.close(); } catch {} decoder = null; }
-        setStatus('warn', `${id} 전환 중...`);
+        setStatus('warn', tr(`Switching to ${id}...`, `${id} 전환 중...`));
         await apiFetch('/api/host/switch', {
           method: 'POST',
           body: JSON.stringify({ id }),
@@ -790,7 +857,7 @@
       btnTouch.addEventListener('click', () => {
         touchEnabled = !touchEnabled;
         btnTouch.setAttribute('aria-pressed', String(touchEnabled));
-        btnTouch.textContent = touchEnabled ? '터치 ON' : '보기 전용';
+        btnTouch.textContent = touchEnabled ? tr('Touch ON', '터치 ON') : tr('View Only', '보기 전용');
       });
 
       btnKeys.addEventListener('click', () => {
@@ -815,13 +882,13 @@
 
       btnEngine.addEventListener('click', () => {
         engine = engine === 'native' ? 'deskdive' : 'native';
-        btnEngine.textContent = engine === 'native' ? '엔진: CM-Native' : '엔진: DeskDive';
+        btnEngine.textContent = engine === 'native' ? tr('Engine: CM-Native', '엔진: CM-Native') : tr('Engine: DeskDive', '엔진: DeskDive');
         btnEngine.setAttribute('aria-pressed', String(engine === 'deskdive'));
       });
 
       btnMode.addEventListener('click', () => {
         dryRun = !dryRun;
-        btnMode.textContent = dryRun ? 'Dry-Run' : '자동 실행 (LIVE)';
+        btnMode.textContent = dryRun ? 'Dry-Run' : tr('Auto Run (LIVE)', '자동 실행 (LIVE)');
         btnMode.classList.toggle('live', !dryRun);
         btnMode.setAttribute('aria-pressed', String(!dryRun));
       });
@@ -834,7 +901,7 @@
         btnMic.addEventListener('click', () => {
           if (rec) { rec.stop(); rec = null; btnMic.setAttribute('aria-pressed', 'false'); return; }
           rec = new SR();
-          rec.lang = 'ko-KR';
+          rec.lang = lang === 'ko' ? 'ko-KR' : 'en-US';
           rec.interimResults = false;
           btnMic.setAttribute('aria-pressed', 'true');
           rec.onresult = (ev) => {
@@ -852,7 +919,7 @@
         const prompt = aiPrompt.value.trim();
         if (!prompt) return;
         aiPrompt.value = '';
-        logLine(`[${engine}/${dryRun ? 'Dry-Run' : 'LIVE'}] 전송 중...`);
+        logLine(tr(`[${engine}/${dryRun ? 'Dry-Run' : 'LIVE'}] Sending...`, `[${engine}/${dryRun ? 'Dry-Run' : 'LIVE'}] 전송 중...`));
         await apiFetch('/api/ai/run', {
           method: 'POST',
           body: JSON.stringify({ prompt, engine, dry_run: dryRun }),
@@ -864,6 +931,7 @@
         await apiFetch('/api/stop', { method: 'POST', body: '{}' });
       });
 
+      applyI18n();
       checkSession();
     })();
   </script>

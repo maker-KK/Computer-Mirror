@@ -35,7 +35,7 @@ enum CodecOption: String, Codable, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .auto: return "자동 (HEVC 우선)"
+        case .auto: return L10n.tr("Auto (HEVC Preferred)", "자동 (HEVC 우선)")
         case .hevc: return "HEVC"
         case .h264: return "H.264"
         }
@@ -114,6 +114,7 @@ final class AppSettings {
     private static let hapticsKey = "cm_mobile_haptics_v1"
     private static let voiceRepliesKey = "cm_mobile_voice_replies_v1"
     private static let continuousVoiceKey = "cm_mobile_continuous_voice_v1"
+    private static let languageKey = "cm_mobile_language_v1"
 
     var hosts: [HostProfile] {
         didSet { saveHosts() }
@@ -155,6 +156,13 @@ final class AppSettings {
         didSet { UserDefaults.standard.set(continuousVoiceMode, forKey: Self.continuousVoiceKey) }
     }
 
+    var language: AppLanguage {
+        didSet {
+            UserDefaults.standard.set(language.rawValue, forKey: Self.languageKey)
+            L10n.shared.sync(setting: language)
+        }
+    }
+
     init() {
         let defaults = UserDefaults.standard
         if let raw = defaults.data(forKey: Self.hostsKey),
@@ -174,6 +182,9 @@ final class AppSettings {
         self.hapticsEnabled = defaults.object(forKey: Self.hapticsKey) as? Bool ?? true
         self.voiceRepliesEnabled = defaults.object(forKey: Self.voiceRepliesKey) as? Bool ?? true
         self.continuousVoiceMode = defaults.object(forKey: Self.continuousVoiceKey) as? Bool ?? true
+        let savedLang = defaults.string(forKey: Self.languageKey).flatMap(AppLanguage.init(rawValue:)) ?? .auto
+        self.language = savedLang
+        L10n.shared.sync(setting: savedLang)
     }
 
     private func saveHosts() {

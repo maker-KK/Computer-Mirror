@@ -169,13 +169,13 @@ struct KeyboardAccessoryBar: View {
         VStack(spacing: 6) {
             if showTextField {
                 HStack(spacing: 8) {
-                    TextField("원격 PC에 입력할 텍스트 (한글 지원)", text: $textDraft)
+                    TextField(L10n.tr("Type text to send to remote PC", "원격 PC에 입력할 텍스트 (한글 지원)"), text: $textDraft)
                         .textFieldStyle(.roundedBorder)
                         .submitLabel(.send)
                         .onSubmit {
                             sendDraft()
                         }
-                    Button("전송") {
+                    Button(L10n.tr("Send", "전송")) {
                         sendDraft()
                     }
                     .buttonStyle(.borderedProminent)

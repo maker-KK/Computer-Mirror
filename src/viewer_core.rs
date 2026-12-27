@@ -490,7 +490,10 @@ impl ViewerCoreState {
         let Some(sess) = self.active_session() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "원격 호스트에 아직 연결되지 않았습니다.",
+                crate::i18n::tr(
+                    "Not yet connected to the remote host.",
+                    "원격 호스트에 아직 연결되지 않았습니다.",
+                ),
             ));
         };
         FileTransferClient::connect(
@@ -905,9 +908,17 @@ fn run_control_loop(
                     if body.len() >= 16 && body[0..16] == nonce {
                         let replaced = body.get(16).copied() == Some(1);
                         let msg = if replaced {
-                            "다른 기기에서 연결되어 세션이 전환되었습니다.".to_owned()
+                            crate::i18n::tr(
+                                "Session taken over by another device.",
+                                "다른 기기에서 연결되어 세션이 전환되었습니다.",
+                            )
+                            .to_owned()
                         } else {
-                            "호스트에서 연결이 종료되었습니다.".to_owned()
+                            crate::i18n::tr(
+                                "Connection closed by host.",
+                                "호스트에서 연결이 종료되었습니다.",
+                            )
+                            .to_owned()
                         };
                         state.telemetry.connected.store(false, Ordering::Relaxed);
                         state.telemetry.reconnecting.store(false, Ordering::Relaxed);
@@ -1422,7 +1433,7 @@ mod tests {
         );
         let status = sess.state.telemetry.status_line.lock().unwrap().clone();
         assert!(
-            status.contains("다른 기기"),
+            status.contains("다른 기기") || status.contains("another device"),
             "expected replacement message, got: {status}"
         );
         let hello_count = host_mock.join().unwrap();

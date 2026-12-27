@@ -6,6 +6,7 @@ use computer_mirror::agent_ipc::{key_name_to_events, unicode_text_to_events};
 use computer_mirror::audio::{AudioJitterBuffer, AUDIO_FRAME_I16_COUNT};
 use computer_mirror::config::{CodecChoice, DEFAULT_VIDEO_PORT};
 use computer_mirror::file_transfer::format_bytes;
+use computer_mirror::i18n::{is_korean, set_lang_setting, tr};
 use computer_mirror::protocol::{ClipboardFormat, KeyEvent, VideoCodec};
 use computer_mirror::viewer_core::{
     probe_host_rtt, CoreViewerOptions, ViewerCoreSession, ViewerCoreState,
@@ -158,6 +159,14 @@ unsafe fn write_err(err_buf: *mut c_char, err_cap: usize, msg: &str) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn cm_ios_set_lang(lang_code: *const c_char) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let code = cstr_to_string(lang_code).unwrap_or_default();
+        set_lang_setting(&code);
+    }));
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn cm_ios_probe_rtt(
     ip: *const c_char,
     video_port: u16,
@@ -192,13 +201,13 @@ pub unsafe extern "C" fn cm_ios_session_start(
 ) -> *mut CmIosSession {
     let res = catch_unwind(AssertUnwindSafe(|| {
         if cfg.is_null() {
-            write_err(err_buf, err_cap, "설정이 비어 있습니다.");
+            write_err(err_buf, err_cap, tr("Configuration is empty.", "설정이 비어 있습니다."));
             return std::ptr::null_mut();
         }
         let c = &*cfg;
         let host_ip_str = cstr_to_string(c.host_ip).unwrap_or_default();
         let Ok(host_ip) = host_ip_str.trim().parse::<Ipv4Addr>() else {
-            write_err(err_buf, err_cap, "올바르지 않은 IPv4 주소입니다.");
+            write_err(err_buf, err_cap, tr("Invalid IPv4 address.", "올바르지 않은 IPv4 주소입니다."));
             return std::ptr::null_mut();
         };
         let lan_ip = cstr_to_string(c.lan_ip)
@@ -251,7 +260,11 @@ pub unsafe extern "C" fn cm_ios_session_start(
         let mut core = match ViewerCoreSession::start(opts) {
             Ok(s) => s,
             Err(e) => {
-                write_err(err_buf, err_cap, &format!("세션 시작 실패: {e}"));
+                write_err(
+                    err_buf,
+                    err_cap,
+                    &format!("{}: {e}", tr("Failed to start session", "세션 시작 실패")),
+                );
                 return std::ptr::null_mut();
             }
         };
@@ -379,7 +392,14 @@ pub unsafe extern "C" fn cm_ios_session_start(
     match res {
         Ok(ptr) => ptr,
         Err(_) => {
-            write_err(err_buf, err_cap, "Rust 코어 초기화 중 예외가 발생했습니다.");
+            write_err(
+                err_buf,
+                err_cap,
+                tr(
+                    "Exception while initializing Rust core.",
+                    "Rust 코어 초기화 중 예외가 발생했습니다.",
+                ),
+            );
             std::ptr::null_mut()
         }
     }
@@ -651,22 +671,26 @@ pub unsafe extern "C" fn cm_ios_upload_file(
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if s.is_null() {
-            write_err(out_msg, out_cap, "활성 세션이 없습니다.");
+            write_err(out_msg, out_cap, tr("No active session.", "활성 세션이 없습니다."));
             return 0;
         }
         let Some(path_str) = cstr_to_string(local_path) else {
-            write_err(out_msg, out_cap, "잘못된 파일 경로입니다.");
+            write_err(out_msg, out_cap, tr("Invalid file path.", "잘못된 파일 경로입니다."));
             return 0;
         };
         let path = PathBuf::from(path_str);
         if !path.exists() {
-            write_err(out_msg, out_cap, "파일을 찾을 수 없습니다.");
+            write_err(out_msg, out_cap, tr("File not found.", "파일을 찾을 수 없습니다."));
             return 0;
         }
         let mut client = match (*s).state.connect_file_client() {
             Ok(c) => c,
             Err(e) => {
-                write_err(out_msg, out_cap, &format!("파일 채널 연결 실패: {e}"));
+                write_err(
+                    out_msg,
+                    out_cap,
+                    &format!("{}: {e}", tr("Failed to connect file channel", "파일 채널 연결 실패")),
+                );
                 return 0;
             }
         };
@@ -674,20 +698,30 @@ pub unsafe extern "C" fn cm_ios_upload_file(
         let cancel = Arc::new(AtomicBool::new(false));
         match client.upload_paths(&[path], &dest, &cancel, &mut |_| {}) {
             Ok(summary) => {
-                write_err(
-                    out_msg,
-                    out_cap,
-                    &format!(
+                let msg = if is_korean() {
+                    format!(
                         "전송 완료 ({}개, {}) → {}",
                         summary.files_transferred,
                         format_bytes(summary.total_bytes),
                         dest
-                    ),
-                );
+                    )
+                } else {
+                    format!(
+                        "Transfer complete ({} files, {}) → {}",
+                        summary.files_transferred,
+                        format_bytes(summary.total_bytes),
+                        dest
+                    )
+                };
+                write_err(out_msg, out_cap, &msg);
                 1
             }
             Err(e) => {
-                write_err(out_msg, out_cap, &format!("전송 실패: {e}"));
+                write_err(
+                    out_msg,
+                    out_cap,
+                    &format!("{}: {e}", tr("Transfer failed", "전송 실패")),
+                );
                 0
             }
         }

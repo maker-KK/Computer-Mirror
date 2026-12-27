@@ -604,11 +604,17 @@ impl AdaptiveVoiceprintLock {
         let st = self.state.lock().unwrap();
         let locked = st.owner_emb.is_some();
         let label = if !st.enabled {
-            "꺼짐".into()
+            crate::i18n::tr("Off", "꺼짐").into()
         } else if locked {
-            format!("자동 학습 완료 ({}회)", st.samples_seen)
-        } else {
+            if crate::i18n::is_korean() {
+                format!("자동 학습 완료 ({}회)", st.samples_seen)
+            } else {
+                format!("Enrolled ({} samples)", st.samples_seen)
+            }
+        } else if crate::i18n::is_korean() {
             format!("자동 학습 중 ({}/2)", st.seed_embs.len())
+        } else {
+            format!("Learning ({}/2)", st.seed_embs.len())
         };
         format!(
             "{{\"ok\":true,\"enabled\":{},\"locked\":{locked},\"samples_seen\":{},\"seeds\":{},\"engine\":\"{}\",\"label\":\"{}\"}}",

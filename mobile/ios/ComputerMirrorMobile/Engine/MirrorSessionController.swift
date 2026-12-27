@@ -24,7 +24,7 @@ struct TelemetrySnapshot: Equatable {
     var audioBufMs = 0
     var isMacosHost = false
     var encoderName = ""
-    var statusLine = "대기 중"
+    var statusLine = L10n.tr("Idle", "대기 중")
 }
 
 @Observable
@@ -68,7 +68,7 @@ final class MirrorSessionController {
         activeHost = host
         lastError = nil
         replacedByOtherDevice = false
-        telemetry = TelemetrySnapshot(statusLine: "\(host.ip) 연결 중...")
+        telemetry = TelemetrySnapshot(statusLine: L10n.tr("Connecting to \(host.ip)...", "\(host.ip) 연결 중..."))
 
         let psk = KeychainStore.get(KeychainStore.hostPskAccount(for: host.id)) ?? ""
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
@@ -118,7 +118,9 @@ final class MirrorSessionController {
                         if ptr == nil {
                             let msg = String(cString: errBuf)
                             DispatchQueue.main.async {
-                                self.lastError = msg.isEmpty ? "세션을 시작할 수 없습니다." : msg
+                                self.lastError = msg.isEmpty
+                                    ? L10n.tr("Unable to start session.", "세션을 시작할 수 없습니다.")
+                                    : msg
                             }
                         }
                         return ptr
@@ -243,10 +245,10 @@ final class MirrorSessionController {
             audioBufMs: Int(raw.audio_buf_ms),
             isMacosHost: raw.is_macos_host != 0,
             encoderName: encoder,
-            statusLine: raw.connected != 0 ? "연결됨" : status
+            statusLine: raw.connected != 0 ? L10n.tr("Connected", "연결됨") : status
         )
 
-        if raw.connected == 0 && raw.reconnecting == 0 && status.contains("다른 기기") {
+        if raw.connected == 0 && raw.reconnecting == 0 && (status.contains("다른 기기") || status.lowercased().contains("another device")) {
             replacedByOtherDevice = true
             disconnect()
             telemetry.statusLine = status
@@ -260,7 +262,7 @@ final class MirrorSessionController {
             if !text.isEmpty && text.hashValue != lastWrittenClipHash {
                 lastWrittenClipHash = text.hashValue
                 UIPasteboard.general.string = text
-                showBanner("원격 클립보드를 복사했습니다.")
+                showBanner(L10n.tr("Copied remote clipboard.", "원격 클립보드를 복사했습니다."))
             }
         }
         if let exp = lastBannerExpiry, Date() >= exp {
@@ -358,19 +360,19 @@ final class MirrorSessionController {
 
     func sendLocalClipboard() {
         guard let s = sessionPtr, let text = UIPasteboard.general.string, !text.isEmpty else {
-            showBanner("보낼 클립보드 텍스트가 없습니다.")
+            showBanner(L10n.tr("No clipboard text to send.", "보낼 클립보드 텍스트가 없습니다."))
             return
         }
         text.withCString { cm_ios_send_clipboard_text(s, $0) }
-        showBanner("iPhone 클립보드를 원격 PC로 전송했습니다.")
+        showBanner(L10n.tr("Sent iPhone clipboard to remote PC.", "iPhone 클립보드를 원격 PC로 전송했습니다."))
     }
 
     func uploadFile(url: URL) {
         guard let s = sessionPtr else {
-            showBanner("먼저 호스트에 연결해 주세요.")
+            showBanner(L10n.tr("Please connect to a host first.", "먼저 호스트에 연결해 주세요."))
             return
         }
-        showBanner("파일 전송 중: \(url.lastPathComponent)", seconds: 15)
+        showBanner(L10n.tr("Uploading file: \(url.lastPathComponent)", "파일 전송 중: \(url.lastPathComponent)"), seconds: 15)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let scoped = url.startAccessingSecurityScopedResource()
             defer {
@@ -395,7 +397,10 @@ final class MirrorSessionController {
             }
             let msg = String(cString: msgBuf)
             DispatchQueue.main.async {
-                self?.showBanner(msg.isEmpty ? (ok == 1 ? "전송 완료" : "전송 실패") : msg, seconds: 6)
+                let fallback = ok == 1
+                    ? L10n.tr("Transfer complete", "전송 완료")
+                    : L10n.tr("Transfer failed", "전송 실패")
+                self?.showBanner(msg.isEmpty ? fallback : msg, seconds: 6)
             }
         }
     }

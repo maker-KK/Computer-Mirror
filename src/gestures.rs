@@ -114,12 +114,20 @@ pub fn estimate_batch_ms(actions: &[ParsedAiAction]) -> u64 {
 }
 
 fn resolve_single_vk(key_name: &str) -> Result<(u16, bool), String> {
-    let evs = key_name_to_events(key_name)
-        .ok_or_else(|| format!("지원하지 않는 키 이름입니다: '{key_name}'"))?;
-    let first_down = evs
-        .iter()
-        .find(|e| e.is_down())
-        .ok_or_else(|| format!("키 이벤트를 해석할 수 없습니다: '{key_name}'"))?;
+    let evs = key_name_to_events(key_name).ok_or_else(|| {
+        if crate::i18n::is_korean() {
+            format!("지원하지 않는 키 이름입니다: '{key_name}'")
+        } else {
+            format!("Unsupported key name: '{key_name}'")
+        }
+    })?;
+    let first_down = evs.iter().find(|e| e.is_down()).ok_or_else(|| {
+        if crate::i18n::is_korean() {
+            format!("키 이벤트를 해석할 수 없습니다: '{key_name}'")
+        } else {
+            format!("Failed to parse key event: '{key_name}'")
+        }
+    })?;
     Ok((first_down.vk, (first_down.flags & KEY_FLAG_EXTENDED) != 0))
 }
 
@@ -169,13 +177,21 @@ impl<'a, D: GestureDriver> GestureRunner<'a, D> {
 
     fn check_batch(&self) -> Result<(), String> {
         if self.abort.load(Ordering::Acquire) {
-            return Err("사용자가 즉시 정지했습니다.".into());
+            return Err(crate::i18n::tr("Stopped by user.", "사용자가 즉시 정지했습니다.").into());
         }
         if self.driver.cursor_in_failsafe_corner() {
-            return Err("좌상단 비상 정지 코너 감지로 입력을 중단했습니다.".into());
+            return Err(crate::i18n::tr(
+                "Input aborted by top-left emergency corner failsafe.",
+                "좌상단 비상 정지 코너 감지로 입력을 중단했습니다.",
+            )
+            .into());
         }
         if Instant::now() >= self.batch_deadline {
-            return Err(format!("입력 배치 시간({MAX_BATCH_MS}ms) 초과"));
+            return Err(if crate::i18n::is_korean() {
+                format!("입력 배치 시간({MAX_BATCH_MS}ms) 초과")
+            } else {
+                format!("Input batch timeout ({MAX_BATCH_MS}ms) exceeded")
+            });
         }
         Ok(())
     }
@@ -184,11 +200,19 @@ impl<'a, D: GestureDriver> GestureRunner<'a, D> {
         self.check_batch()?;
         let cur_fg = self.driver.foreground_id();
         if self.initial_fg != 0 && cur_fg != self.initial_fg {
-            return Err("활성 창 포커스가 변경되어 홀드/드래그 입력을 즉시 해제했습니다.".into());
+            return Err(crate::i18n::tr(
+                "Active window focus changed; released held/dragged inputs immediately.",
+                "활성 창 포커스가 변경되어 홀드/드래그 입력을 즉시 해제했습니다.",
+            )
+            .into());
         }
         if let Some(dl) = self.hold_deadline {
             if Instant::now() >= dl {
-                return Err(format!("연속 홀드 제한({MAX_HOLD_MS}ms) 초과로 입력을 해제했습니다."));
+                return Err(if crate::i18n::is_korean() {
+                    format!("연속 홀드 제한({MAX_HOLD_MS}ms) 초과로 입력을 해제했습니다.")
+                } else {
+                    format!("Continuous hold limit ({MAX_HOLD_MS}ms) exceeded; released inputs.")
+                });
             }
         }
         Ok(())
@@ -261,22 +285,22 @@ impl<'a, D: GestureDriver> GestureRunner<'a, D> {
         match act.action.as_str() {
             "release_all" => {
                 self.release_all();
-                Ok("보유 중인 입력 전체 해제 완료".into())
+                Ok(crate::i18n::tr("Released all held inputs", "보유 중인 입력 전체 해제 완료").into())
             }
             "wait" => {
                 let ms = clamped_gesture_ms("wait", act.duration_ms);
                 self.pause_ms(ms as u64, self.has_held())?;
-                Ok(format!("대기 ({ms}ms)"))
+                Ok(format!("{} ({ms}ms)", crate::i18n::tr("Wait", "대기")))
             }
             "key_down" => {
                 let (vk, ext) = resolve_single_vk(&act.key)?;
                 self.press_token(HeldToken::Key { vk, extended: ext })?;
-                Ok(format!("키 누름 유지: {}", act.key))
+                Ok(format!("{}: {}", crate::i18n::tr("Key down", "키 누름 유지"), act.key))
             }
             "key_up" => {
                 let (vk, ext) = resolve_single_vk(&act.key)?;
                 self.release_token(&HeldToken::Key { vk, extended: ext });
-                Ok(format!("키 해제: {}", act.key))
+                Ok(format!("{}: {}", crate::i18n::tr("Key up", "키 해제"), act.key))
             }
             "key_hold" => {
                 let (vk, ext) = resolve_single_vk(&act.key)?;
@@ -286,17 +310,17 @@ impl<'a, D: GestureDriver> GestureRunner<'a, D> {
                 let res = self.pause_ms(ms as u64, true);
                 self.release_token(&tok);
                 res?;
-                Ok(format!("키 홀드 완료: {} ({ms}ms)", act.key))
+                Ok(format!("{}: {} ({ms}ms)", crate::i18n::tr("Key hold", "키 홀드 완료"), act.key))
             }
             "mouse_down" => {
                 let btn = MouseBtn::from_name(&act.button);
                 self.press_token(HeldToken::Mouse(btn))?;
-                Ok(format!("마우스 누름 유지: {:?}", btn))
+                Ok(format!("{}: {:?}", crate::i18n::tr("Mouse down", "마우스 누름 유지"), btn))
             }
             "mouse_up" => {
                 let btn = MouseBtn::from_name(&act.button);
                 self.release_token(&HeldToken::Mouse(btn));
-                Ok(format!("마우스 해제: {:?}", btn))
+                Ok(format!("{}: {:?}", crate::i18n::tr("Mouse up", "마우스 해제"), btn))
             }
             "mouse_hold" => {
                 let btn = MouseBtn::from_name(&act.button);
@@ -306,7 +330,7 @@ impl<'a, D: GestureDriver> GestureRunner<'a, D> {
                 let res = self.pause_ms(ms as u64, true);
                 self.release_token(&tok);
                 res?;
-                Ok(format!("마우스 홀드 완료: {:?} ({ms}ms)", btn))
+                Ok(format!("{}: {:?} ({ms}ms)", crate::i18n::tr("Mouse hold", "마우스 홀드 완료"), btn))
             }
             "mouse_move_relative" => {
                 let dx = act.dx.clamp(-MAX_DELTA, MAX_DELTA);
@@ -339,7 +363,7 @@ impl<'a, D: GestureDriver> GestureRunner<'a, D> {
                         self.pause_ms(step_sleep, true)?;
                     }
                 }
-                Ok(format!("상대 이동 완료: ({dx}, {dy}) {ms}ms"))
+                Ok(format!("{}: ({dx}, {dy}) {ms}ms", crate::i18n::tr("Relative move", "상대 이동 완료")))
             }
             "drag" => {
                 let x1 = act.x.clamp(0.0, 1.0);
@@ -381,19 +405,26 @@ impl<'a, D: GestureDriver> GestureRunner<'a, D> {
                 self.release_token(&tok);
                 res?;
                 Ok(format!(
-                    "드래그 완료: ({x1:.2},{y1:.2}) → ({x2:.2},{y2:.2}) {ms}ms"
+                    "{}: ({x1:.2},{y1:.2}) → ({x2:.2},{y2:.2}) {ms}ms",
+                    crate::i18n::tr("Drag", "드래그 완료")
                 ))
             }
-            other => Err(format!("제스처 러너 미지원 액션: '{other}'")),
+            other => Err(if crate::i18n::is_korean() {
+                format!("제스처 러너 미지원 액션: '{other}'")
+            } else {
+                format!("Unsupported gesture action: '{other}'")
+            }),
         }
     }
 
     pub fn run_batch(&mut self, actions: &[ParsedAiAction]) -> Result<Vec<String>, String> {
         let total_ms = estimate_batch_ms(actions);
         if total_ms >= MAX_BATCH_MS {
-            return Err(format!(
-                "배치 총 시간({total_ms}ms)이 상한({MAX_BATCH_MS}ms)을 초과해 실행 전 차단했습니다."
-            ));
+            return Err(if crate::i18n::is_korean() {
+                format!("배치 총 시간({total_ms}ms)이 상한({MAX_BATCH_MS}ms)을 초과해 실행 전 차단했습니다.")
+            } else {
+                format!("Batch duration ({total_ms}ms) exceeded limit ({MAX_BATCH_MS}ms); blocked before execution.")
+            });
         }
         let mut logs = Vec::with_capacity(actions.len());
         for a in actions {

@@ -7,18 +7,32 @@ struct AiAgentPanelView: View {
     let session: MirrorSessionController
     @Environment(\.dismiss) private var dismiss
 
-    private let quickCommands: [(label: String, prompt: String)] = [
-        ("화면 설명", "현재 화면에 무엇이 보이는지 한 문장으로 설명해줘."),
-        ("새 탭", "브라우저에서 새 탭을 열어줘."),
-        ("아래 스크롤", "화면을 아래로 스크롤해줘."),
-        ("창 닫기", "현재 활성 탭이나 창을 닫아줘."),
-    ]
+    private var quickCommands: [(label: String, prompt: String)] {
+        [
+            (
+                L10n.tr("Describe Screen", "화면 설명"),
+                L10n.tr("Describe what is currently visible on the screen in one sentence.", "현재 화면에 무엇이 보이는지 한 문장으로 설명해줘.")
+            ),
+            (
+                L10n.tr("New Tab", "새 탭"),
+                L10n.tr("Open a new tab in the browser.", "브라우저에서 새 탭을 열어줘.")
+            ),
+            (
+                L10n.tr("Scroll Down", "아래 스크롤"),
+                L10n.tr("Scroll down on the screen.", "화면을 아래로 스크롤해줘.")
+            ),
+            (
+                L10n.tr("Close Tab", "창 닫기"),
+                L10n.tr("Close the currently active tab or window.", "현재 활성 탭이나 창을 닫아줘.")
+            ),
+        ]
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
                 HStack(spacing: 8) {
-                    Picker("엔진", selection: $ai.engine) {
+                    Picker(L10n.tr("Engine", "엔진"), selection: $ai.engine) {
                         ForEach(AiEngineMode.allCases) { mode in
                             Text(mode.label).tag(mode)
                         }
@@ -64,9 +78,9 @@ struct AiAgentPanelView: View {
                             .background(speech.isRecording ? Color.green : Color.cyan, in: Circle())
                             .foregroundStyle(.black)
                     }
-                    .accessibilityLabel("음성으로 명령 입력")
+                    .accessibilityLabel(L10n.tr("Speak voice command", "음성으로 명령 입력"))
 
-                    TextField("지시 입력 (예: 네이버 열어줘)", text: $ai.prompt)
+                    TextField(L10n.tr("Enter command (e.g. Open browser)", "지시 입력 (예: 네이버 열어줘)"), text: $ai.prompt)
                         .textFieldStyle(.roundedBorder)
                         .submitLabel(.go)
                         .onSubmit {
@@ -81,7 +95,7 @@ struct AiAgentPanelView: View {
                             .frame(width: 44, height: 44)
                     }
                     .disabled(ai.isRunning || ai.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityLabel("텍스트 실행")
+                    .accessibilityLabel(L10n.tr("Run text command", "텍스트 실행"))
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -119,9 +133,12 @@ struct AiAgentPanelView: View {
                         Image(systemName: "waveform.and.mic")
                             .font(.title2)
                             .foregroundStyle(.cyan.opacity(0.8))
-                        Text("아직 실행 기록이 없습니다")
+                        Text(L10n.tr("No execution history yet", "아직 실행 기록이 없습니다"))
                             .font(.subheadline.weight(.semibold))
-                        Text("하단 중앙 마이크를 누르고 \"파이어폭스 열어서 네이버 들어가줘\"처럼 말씀해 보세요.")
+                        Text(L10n.tr(
+                            "Tap the bottom-center mic and try saying \"Open Firefox and go to GitHub\".",
+                            "하단 중앙 마이크를 누르고 \"파이어폭스 열어서 네이버 들어가줘\"처럼 말씀해 보세요."
+                        ))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -153,11 +170,11 @@ struct AiAgentPanelView: View {
                 }
             }
             .padding(16)
-            .navigationTitle("AI 기록 · 지시")
+            .navigationTitle(L10n.tr("AI Log & Commands", "AI 기록 · 지시"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("닫기") { dismiss() }
+                    Button(L10n.tr("Close", "닫기")) { dismiss() }
                 }
             }
         }

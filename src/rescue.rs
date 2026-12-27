@@ -22,6 +22,7 @@ use crate::auth::{
     ct_eq, hmac_sha256, unix_timestamp_secs, ReplayGuard, HELLO_AUTH_MAX_SKEW_SECS,
 };
 use crate::config::AppConfig;
+use crate::i18n::{is_korean, tr};
 use std::collections::VecDeque;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -88,13 +89,17 @@ impl RescueOp {
         !matches!(self, Self::StatusPing)
     }
 
-    pub fn label_ko(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::StatusPing => "상태 진단",
-            Self::RestartHost => "호스트 재시작",
-            Self::RebootGraceful => "원격 OS 재부팅 (안전)",
-            Self::RebootForce => "원격 OS 강제 재부팅",
+            Self::StatusPing => tr("Status check", "상태 진단"),
+            Self::RestartHost => tr("Restart host", "호스트 재시작"),
+            Self::RebootGraceful => tr("Remote OS reboot (graceful)", "원격 OS 재부팅 (안전)"),
+            Self::RebootForce => tr("Remote OS force reboot", "원격 OS 강제 재부팅"),
         }
+    }
+
+    pub fn label_ko(self) -> &'static str {
+        self.label()
     }
 
     pub fn cli_name(self) -> &'static str {
@@ -143,16 +148,20 @@ impl RescueStatus {
         }
     }
 
-    pub fn label_ko(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Ok => "성공",
-            Self::Disabled => "비활성화됨",
-            Self::AuthRequired => "인증 필요/실패",
-            Self::ReplayOrSkew => "시간 오차/재전송 거부",
-            Self::RateLimited => "쿨다운 대기 중",
-            Self::PermissionDenied => "OS 권한 부족",
-            Self::Failed => "실행 실패",
+            Self::Ok => tr("OK", "성공"),
+            Self::Disabled => tr("Disabled", "비활성화됨"),
+            Self::AuthRequired => tr("Authentication required/failed", "인증 필요/실패"),
+            Self::ReplayOrSkew => tr("Clock skew or replay rejected", "시간 오차/재전송 거부"),
+            Self::RateLimited => tr("Cooldown active", "쿨다운 대기 중"),
+            Self::PermissionDenied => tr("Insufficient OS privileges", "OS 권한 부족"),
+            Self::Failed => tr("Execution failed", "실행 실패"),
         }
+    }
+
+    pub fn label_ko(self) -> &'static str {
+        self.label()
     }
 }
 
@@ -1124,12 +1133,16 @@ pub fn send_rescue_request(
         }
     }
 
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
+    let timeout_msg = if is_korean() {
         format!(
             "Rescue 데몬 응답 없음 ({host_ip}:{rescue_port} UDP)\n호스트에 Rescue 서비스가 실행 중인지 또는 방화벽(UDP {rescue_port})을 확인해 주세요."
-        ),
-    ))
+        )
+    } else {
+        format!(
+            "No response from Rescue daemon ({host_ip}:{rescue_port} UDP)\nPlease check that the Rescue service is running on the host and UDP {rescue_port} is allowed by the firewall."
+        )
+    };
+    Err(io::Error::new(io::ErrorKind::TimedOut, timeout_msg))
 }
 
 /// Sends a Rescue command trying `lan_ip` quickly first (when configured) and falling back to `ip`.
@@ -1165,27 +1178,37 @@ pub fn probe_rescue_status(
     send_rescue_with_fallback(ip, lan_ip, video_port, RescueOp::StatusPing, psk, timeout).ok()
 }
 
-/// Formats an OS uptime in seconds into a readable Korean duration string.
+/// Formats an OS uptime in seconds into a localized duration string.
 pub fn format_uptime_ko(secs: u64) -> String {
     if secs == 0 {
-        return "알 수 없음".into();
+        return tr("Unknown", "알 수 없음").into();
     }
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3_600;
     let mins = (secs % 3_600) / 60;
     let rem = secs % 60;
-    if days > 0 {
-        format!("{days}일 {hours}시간 {mins}분")
+    if is_korean() {
+        if days > 0 {
+            format!("{days}일 {hours}시간 {mins}분")
+        } else if hours > 0 {
+            format!("{hours}시간 {mins}분")
+        } else if mins > 0 {
+            format!("{mins}분 {rem}초")
+        } else {
+            format!("{rem}초")
+        }
+    } else if days > 0 {
+        format!("{days}d {hours}h {mins}m")
     } else if hours > 0 {
-        format!("{hours}시간 {mins}분")
+        format!("{hours}h {mins}m")
     } else if mins > 0 {
-        format!("{mins}분 {rem}초")
+        format!("{mins}m {rem}s")
     } else {
-        format!("{rem}초")
+        format!("{rem}s")
     }
 }
 
-/// Formats a detailed Korean diagnostic summary for UI modals and CLI output.
+/// Formats a detailed localized diagnostic summary for UI modals and CLI output.
 pub fn format_status_report(
     host_name: &str,
     used_ip: Ipv4Addr,
@@ -1193,30 +1216,49 @@ pub fn format_status_report(
     resp: &RescueResponse,
 ) -> String {
     let worker_text = match (resp.worker_alive(), resp.worker_healthy()) {
-        (true, true) => "정상 실행 중 (Heartbeat 정상)",
-        (true, false) => "프로세스 응답 없음 / 행(Hang) 의심 — [호스트 재시작] 권장",
-        (false, _) => "중단됨 — [호스트 재시작] 또는 [원격 재부팅] 권장",
+        (true, true) => tr("Running normally (heartbeat OK)", "정상 실행 중 (Heartbeat 정상)"),
+        (true, false) => tr(
+            "Process unresponsive / possible hang — [Restart Host] recommended",
+            "프로세스 응답 없음 / 행(Hang) 의심 — [호스트 재시작] 권장",
+        ),
+        (false, _) => tr(
+            "Stopped — [Restart Host] or [Remote Reboot] recommended",
+            "중단됨 — [호스트 재시작] 또는 [원격 재부팅] 권장",
+        ),
     };
     let supervisor_text = if resp.is_supervisor() {
-        "독립 Supervisor 데몬 (워커 먹통 시에도 생존)"
+        tr(
+            "Independent Supervisor daemon (survives host worker freezes)",
+            "독립 Supervisor 데몬 (워커 먹통 시에도 생존)",
+        )
     } else {
-        "호스트 내장 폴백 모드"
+        tr("In-process host fallback mode", "호스트 내장 폴백 모드")
     };
     let reboot_text = if resp.reboot_allowed() && resp.privileged() {
-        "허용됨 (OS 권한 보유)"
+        tr("Allowed (OS privileges available)", "허용됨 (OS 권한 보유)")
     } else if resp.reboot_allowed() && !resp.privileged() {
-        "설정 허용됨 (단, OS 권한 부족 — 시스템 서비스 설치 필요)"
+        tr(
+            "Enabled in config (insufficient OS privileges — install system service)",
+            "설정 허용됨 (단, OS 권한 부족 — 시스템 서비스 설치 필요)",
+        )
     } else {
-        "비활성화됨 (호스트 computer-mirror.toml에서 allow_remote_reboot = true 필요)"
+        tr(
+            "Disabled (set allow_remote_reboot = true in host computer-mirror.toml)",
+            "비활성화됨 (호스트 computer-mirror.toml에서 allow_remote_reboot = true 필요)",
+        )
     };
     let auth_text = if resp.psk_configured() {
-        "HMAC-SHA256 PSK 보호 활성"
+        tr("HMAC-SHA256 PSK protection active", "HMAC-SHA256 PSK 보호 활성")
     } else {
-        "PSK 미설정 (원격 재부팅 시 auth_psk 또는 allowed_peers 필요)"
+        tr(
+            "No PSK configured (remote reboot requires auth_psk or explicit allowed_peers)",
+            "PSK 미설정 (원격 재부팅 시 auth_psk 또는 allowed_peers 필요)",
+        )
     };
 
-    format!(
-        "대상 호스트: {host_name} ({used_ip}, RTT {rtt_ms} ms)\n\
+    if is_korean() {
+        format!(
+            "대상 호스트: {host_name} ({used_ip}, RTT {rtt_ms} ms)\n\
 OS: {} · 가동 시간: {}\n\
 응답 상태: {:?} ({})\n\
 Rescue 모드: {supervisor_text}\n\
@@ -1224,12 +1266,29 @@ Rescue 모드: {supervisor_text}\n\
 원격 재부팅: {reboot_text}\n\
 인증 상태: {auth_text}\n\
 세부 메시지: {}",
-        resp.os_kind.name(),
-        format_uptime_ko(resp.uptime_secs),
-        resp.status,
-        resp.status.label_ko(),
-        resp.message
-    )
+            resp.os_kind.name(),
+            format_uptime_ko(resp.uptime_secs),
+            resp.status,
+            resp.status.label(),
+            resp.message
+        )
+    } else {
+        format!(
+            "Target Host: {host_name} ({used_ip}, RTT {rtt_ms} ms)\n\
+OS: {} · Uptime: {}\n\
+Status: {:?} ({})\n\
+Rescue Mode: {supervisor_text}\n\
+Streaming Worker: {worker_text}\n\
+Remote Reboot: {reboot_text}\n\
+Authentication: {auth_text}\n\
+Details: {}",
+            resp.os_kind.name(),
+            format_uptime_ko(resp.uptime_secs),
+            resp.status,
+            resp.status.label(),
+            resp.message
+        )
+    }
 }
 
 #[cfg(test)]

@@ -258,7 +258,7 @@ impl GatewayState {
                 let sl = st.telemetry.status_line.lock().unwrap().clone();
                 (conn, fps, rtt, c, sl)
             } else {
-                (false, 0, 0, "H.264", "대기 중".into())
+                (false, 0, 0, "H.264", computer_mirror::i18n::tr("Idle", "대기 중").into())
             };
 
         format!(

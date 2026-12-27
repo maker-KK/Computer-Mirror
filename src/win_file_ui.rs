@@ -14,6 +14,7 @@ use crate::file_transfer::{
     default_local_download_dir, format_bytes, DirListing, FileTransferClient, HostDirs,
     RemoteDirEntry, TransferDirection, TransferProgress,
 };
+use crate::i18n::{is_korean, tr};
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -267,7 +268,11 @@ impl FileTransferController {
             cancel: Arc::new(AtomicBool::new(false)),
             progress_pct: AtomicU32::new(0),
             status_text: Mutex::new(
-                "파일·폴더를 이 창이나 원격 화면에 드래그앤드랍하여 전송하거나, 위 버튼으로 선택하세요.".into(),
+                tr(
+                    "Drag & drop files or folders here or onto the remote screen, or use the buttons above.",
+                    "파일·폴더를 이 창이나 원격 화면에 드래그앤드랍하여 전송하거나, 위 버튼으로 선택하세요.",
+                )
+                .into(),
             ),
             banner_text: Mutex::new(String::new()),
             banner_until: Mutex::new(None),
@@ -313,8 +318,11 @@ impl FileTransferController {
         *self.pending_listing.lock().unwrap() = None;
         self.list_seq.fetch_add(1, Ordering::AcqRel);
         if self.ft_hwnd.load(Ordering::Acquire) != 0 {
-            *self.status_text.lock().unwrap() =
-                format!("{host_name} 호스트에 연결 중입니다. 연결되면 목록을 자동으로 불러옵니다.");
+            *self.status_text.lock().unwrap() = if is_korean() {
+                format!("{host_name} 호스트에 연결 중입니다. 연결되면 목록을 자동으로 불러옵니다.")
+            } else {
+                format!("Connecting to {host_name}... Folder listing will load automatically once connected.")
+            };
             self.post_ft_msg(WM_APP_FT_LIST_READY, 0, 0);
             self.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
         }
@@ -475,9 +483,11 @@ impl FileTransferController {
             }));
 
             let ep_name = self.endpoint_name();
-            let title = wide(&format!(
-                "Computer Mirror v2 · 파일 전송 ({ep_name})   —   드래그앤드랍 지원"
-            ));
+            let title = wide(&if is_korean() {
+                format!("Computer Mirror v2 · 파일 전송 ({ep_name})   —   드래그앤드랍 지원")
+            } else {
+                format!("Computer Mirror v2 · File Transfer ({ep_name})   —   Drag & Drop Supported")
+            });
             let hwnd = CreateWindowExW(
                 WS_EX_ACCEPTFILES,
                 cls.as_ptr(),
@@ -518,8 +528,11 @@ impl FileTransferController {
     /// Requests a remote directory listing asynchronously (defaulting to host's recv folder on first open).
     pub fn request_list_dir(self: &Arc<Self>, target_path: Option<String>) {
         let Some((target_ip, file_port, sid, nonce)) = self.active_connection_snapshot() else {
-            *self.status_text.lock().unwrap() =
-                "원격 호스트 연결 대기 중입니다. 연결되면 자동으로 목록을 불러옵니다.".into();
+            *self.status_text.lock().unwrap() = tr(
+                "Waiting for remote host connection. Folder listing will load automatically once connected.",
+                "원격 호스트 연결 대기 중입니다. 연결되면 자동으로 목록을 불러옵니다.",
+            )
+            .into();
             self.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
             return;
         };
@@ -531,8 +544,11 @@ impl FileTransferController {
                 Ok(c) => c,
                 Err(e) => {
                     if me.list_seq.load(Ordering::Acquire) == seq {
-                        *me.status_text.lock().unwrap() =
-                            format!("파일 서버 연결 실패 (TCP {file_port}): {e}");
+                        *me.status_text.lock().unwrap() = if is_korean() {
+                            format!("파일 서버 연결 실패 (TCP {file_port}): {e}")
+                        } else {
+                            format!("Failed to connect to file server (TCP {file_port}): {e}")
+                        };
                         me.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
                     }
                     return;
@@ -568,7 +584,11 @@ impl FileTransferController {
                             Ok(root) => root,
                             Err(_) => {
                                 if me.list_seq.load(Ordering::Acquire) == seq {
-                                    *me.status_text.lock().unwrap() = format!("목록 조회 실패: {e}");
+                                    *me.status_text.lock().unwrap() = if is_korean() {
+                                        format!("목록 조회 실패: {e}")
+                                    } else {
+                                        format!("Failed to list directory: {e}")
+                                    };
                                     me.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
                                 }
                                 return;
@@ -578,7 +598,11 @@ impl FileTransferController {
                 }
                 Err(e) => {
                     if me.list_seq.load(Ordering::Acquire) == seq {
-                        *me.status_text.lock().unwrap() = format!("폴더 열기 실패: {e}");
+                        *me.status_text.lock().unwrap() = if is_korean() {
+                            format!("폴더 열기 실패: {e}")
+                        } else {
+                            format!("Failed to open folder: {e}")
+                        };
                         me.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
                     }
                     return;
@@ -603,7 +627,11 @@ impl FileTransferController {
             return;
         }
         let Some((target_ip, file_port, sid, nonce)) = self.active_connection_snapshot() else {
-            let msg = "원격 호스트와 연결된 후 파일을 전송할 수 있습니다.".to_owned();
+            let msg = tr(
+                "Connect to a remote host before transferring files.",
+                "원격 호스트와 연결된 후 파일을 전송할 수 있습니다.",
+            )
+            .to_owned();
             *self.status_text.lock().unwrap() = msg.clone();
             self.set_banner(format!("⚠ {msg}"), Some(Duration::from_secs(4)));
             self.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
@@ -623,8 +651,19 @@ impl FileTransferController {
         };
 
         let label_count = paths.len();
-        *self.status_text.lock().unwrap() = format!("📤 {label_count}개 항목 전송 준비 중...");
-        self.set_banner(format!("📤 파일 전송 시작 ({label_count}개 항목)..."), None);
+        *self.status_text.lock().unwrap() = if is_korean() {
+            format!("📤 {label_count}개 항목 전송 준비 중...")
+        } else {
+            format!("📤 Preparing upload ({label_count} item(s))...")
+        };
+        self.set_banner(
+            if is_korean() {
+                format!("📤 파일 전송 시작 ({label_count}개 항목)...")
+            } else {
+                format!("📤 Starting upload ({label_count} item(s))...")
+            },
+            None,
+        );
         self.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
 
         let me = self.clone();
@@ -637,7 +676,8 @@ impl FileTransferController {
                     me.progress_pct.store(pct, Ordering::Relaxed);
                     let speed = format!("{}/s", format_bytes(p.bytes_per_sec));
                     let status = format!(
-                        "📤 보내는 중 [{}/{}] {}% ({} / {} · {}) — {}",
+                        "{} [{}/{}] {}% ({} / {} · {}) — {}",
+                        tr("📤 Uploading", "📤 보내는 중"),
                         p.file_index,
                         p.total_files,
                         pct,
@@ -649,7 +689,8 @@ impl FileTransferController {
                     *me.status_text.lock().unwrap() = status;
                     me.set_banner(
                         format!(
-                            "📤 전송 중 {}% ({}) [{}/{}] {}",
+                            "{} {}% ({}) [{}/{}] {}",
+                            tr("📤 Uploading", "📤 전송 중"),
                             pct, speed, p.file_index, p.total_files, p.current_name
                         ),
                         None,
@@ -664,26 +705,48 @@ impl FileTransferController {
                     me.progress_pct.store(100, Ordering::Release);
                     let secs = sum.elapsed.as_secs_f64().max(0.01);
                     let avg = format_bytes((sum.total_bytes as f64 / secs) as u64);
-                    let msg = format!(
-                        "✅ 전송 완료: {}개 파일 ({}, 평균 {}/s) → {}",
-                        sum.files_transferred,
-                        format_bytes(sum.total_bytes),
-                        avg,
-                        sum.last_saved_path
-                    );
+                    let msg = if is_korean() {
+                        format!(
+                            "✅ 전송 완료: {}개 파일 ({}, 평균 {}/s) → {}",
+                            sum.files_transferred,
+                            format_bytes(sum.total_bytes),
+                            avg,
+                            sum.last_saved_path
+                        )
+                    } else {
+                        format!(
+                            "✅ Upload complete: {} file(s) ({}, avg {}/s) → {}",
+                            sum.files_transferred,
+                            format_bytes(sum.total_bytes),
+                            avg,
+                            sum.last_saved_path
+                        )
+                    };
                     *me.status_text.lock().unwrap() = msg;
                     me.set_banner(
-                        format!(
-                            "✅ 원격 전송 완료: {}개 파일 ({})",
-                            sum.files_transferred,
-                            format_bytes(sum.total_bytes)
-                        ),
+                        if is_korean() {
+                            format!(
+                                "✅ 원격 전송 완료: {}개 파일 ({})",
+                                sum.files_transferred,
+                                format_bytes(sum.total_bytes)
+                            )
+                        } else {
+                            format!(
+                                "✅ Upload complete: {} file(s) ({})",
+                                sum.files_transferred,
+                                format_bytes(sum.total_bytes)
+                            )
+                        },
                         Some(Duration::from_secs(6)),
                     );
                     me.post_ft_msg(WM_APP_FT_DONE, 1, 0);
                 }
                 Err(e) => {
-                    let msg = format!("❌ 전송 중단/실패: {e}");
+                    let msg = if is_korean() {
+                        format!("❌ 전송 중단/실패: {e}")
+                    } else {
+                        format!("❌ Upload cancelled/failed: {e}")
+                    };
                     *me.status_text.lock().unwrap() = msg.clone();
                     me.set_banner(msg, Some(Duration::from_secs(6)));
                     me.post_ft_msg(WM_APP_FT_DONE, 0, 0);
@@ -698,7 +761,11 @@ impl FileTransferController {
             return;
         }
         let Some((target_ip, file_port, sid, nonce)) = self.active_connection_snapshot() else {
-            *self.status_text.lock().unwrap() = "원격 호스트와 연결되어 있지 않습니다.".into();
+            *self.status_text.lock().unwrap() = tr(
+                "Not connected to the remote host.",
+                "원격 호스트와 연결되어 있지 않습니다.",
+            )
+            .into();
             self.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
             return;
         };
@@ -710,8 +777,19 @@ impl FileTransferController {
         self.progress_pct.store(0, Ordering::Release);
         let local_dir = self.local_download_dir.lock().unwrap().clone();
         let count = remote_paths.len();
-        *self.status_text.lock().unwrap() = format!("📥 {count}개 항목 다운로드 준비 중...");
-        self.set_banner(format!("📥 다운로드 시작 ({count}개 항목)..."), None);
+        *self.status_text.lock().unwrap() = if is_korean() {
+            format!("📥 {count}개 항목 다운로드 준비 중...")
+        } else {
+            format!("📥 Preparing download ({count} item(s))...")
+        };
+        self.set_banner(
+            if is_korean() {
+                format!("📥 다운로드 시작 ({count}개 항목)...")
+            } else {
+                format!("📥 Starting download ({count} item(s))...")
+            },
+            None,
+        );
         self.post_ft_msg(WM_APP_FT_PROGRESS, 0, 0);
 
         let me = self.clone();
@@ -723,7 +801,11 @@ impl FileTransferController {
                     let pct = ((p.done_bytes.saturating_mul(100)) / p.total_bytes.max(1)).min(100) as u32;
                     me.progress_pct.store(pct, Ordering::Relaxed);
                     let speed = format!("{}/s", format_bytes(p.bytes_per_sec));
-                    let arrow = if p.direction == TransferDirection::Download { "📥 받는 중" } else { "📤 보내는 중" };
+                    let arrow = if p.direction == TransferDirection::Download {
+                        tr("📥 Downloading", "📥 받는 중")
+                    } else {
+                        tr("📤 Uploading", "📤 보내는 중")
+                    };
                     *me.status_text.lock().unwrap() = format!(
                         "{arrow} [{}/{}] {}% ({} / {} · {}) — {}",
                         p.file_index,
@@ -736,7 +818,8 @@ impl FileTransferController {
                     );
                     me.set_banner(
                         format!(
-                            "📥 다운로드 {}% ({}) [{}/{}] {}",
+                            "{} {}% ({}) [{}/{}] {}",
+                            tr("📥 Downloading", "📥 다운로드"),
                             pct, speed, p.file_index, p.total_files, p.current_name
                         ),
                         None,
@@ -751,25 +834,47 @@ impl FileTransferController {
                     me.progress_pct.store(100, Ordering::Release);
                     let secs = sum.elapsed.as_secs_f64().max(0.01);
                     let avg = format_bytes((sum.total_bytes as f64 / secs) as u64);
-                    *me.status_text.lock().unwrap() = format!(
-                        "✅ 다운로드 완료: {}개 파일 ({}, 평균 {}/s) → {}",
-                        sum.files_transferred,
-                        format_bytes(sum.total_bytes),
-                        avg,
-                        local_dir.display()
-                    );
-                    me.set_banner(
+                    *me.status_text.lock().unwrap() = if is_korean() {
                         format!(
-                            "✅ 다운로드 완료: {}개 파일 ({})",
+                            "✅ 다운로드 완료: {}개 파일 ({}, 평균 {}/s) → {}",
                             sum.files_transferred,
-                            format_bytes(sum.total_bytes)
-                        ),
+                            format_bytes(sum.total_bytes),
+                            avg,
+                            local_dir.display()
+                        )
+                    } else {
+                        format!(
+                            "✅ Download complete: {} file(s) ({}, avg {}/s) → {}",
+                            sum.files_transferred,
+                            format_bytes(sum.total_bytes),
+                            avg,
+                            local_dir.display()
+                        )
+                    };
+                    me.set_banner(
+                        if is_korean() {
+                            format!(
+                                "✅ 다운로드 완료: {}개 파일 ({})",
+                                sum.files_transferred,
+                                format_bytes(sum.total_bytes)
+                            )
+                        } else {
+                            format!(
+                                "✅ Download complete: {} file(s) ({})",
+                                sum.files_transferred,
+                                format_bytes(sum.total_bytes)
+                            )
+                        },
                         Some(Duration::from_secs(6)),
                     );
                     me.post_ft_msg(WM_APP_FT_DONE, 0, 0);
                 }
                 Err(e) => {
-                    let msg = format!("❌ 다운로드 중단/실패: {e}");
+                    let msg = if is_korean() {
+                        format!("❌ 다운로드 중단/실패: {e}")
+                    } else {
+                        format!("❌ Download cancelled/failed: {e}")
+                    };
                     *me.status_text.lock().unwrap() = msg.clone();
                     me.set_banner(msg, Some(Duration::from_secs(6)));
                     me.post_ft_msg(WM_APP_FT_DONE, 0, 0);
@@ -804,19 +909,19 @@ unsafe fn create_ft_controls(hwnd: HWND, st: &WindowUserState) {
     };
 
     // Row 1: Primary Transfer Action Buttons
-    add_btn(ID_BTN_SEND_FILES, "📤 파일 보내기...", true);
-    add_btn(ID_BTN_SEND_FOLDER, "📁 폴더 보내기...", false);
-    add_btn(ID_BTN_DOWNLOAD, "📥 선택 받기", true);
-    add_btn(ID_BTN_OPEN_LOCAL, "📂 받은 폴더 열기", false);
-    add_btn(ID_BTN_REFRESH, "↻ 새로고침", false);
-    add_btn(ID_BTN_UP, "⬆ 상위", false);
+    add_btn(ID_BTN_SEND_FILES, tr("📤 Send Files...", "📤 파일 보내기..."), true);
+    add_btn(ID_BTN_SEND_FOLDER, tr("📁 Send Folder...", "📁 폴더 보내기..."), false);
+    add_btn(ID_BTN_DOWNLOAD, tr("📥 Download", "📥 선택 받기"), true);
+    add_btn(ID_BTN_OPEN_LOCAL, tr("📂 Open Folder", "📂 받은 폴더 열기"), false);
+    add_btn(ID_BTN_REFRESH, tr("↻ Refresh", "↻ 새로고침"), false);
+    add_btn(ID_BTN_UP, tr("⬆ Up", "⬆ 상위"), false);
 
     // Row 2: Quick Jump Remote Folders + Current Remote Path Display
-    add_btn(ID_BTN_QUICK_RECV, "받은 파일", false);
-    add_btn(ID_BTN_QUICK_DESKTOP, "바탕 화면", false);
-    add_btn(ID_BTN_QUICK_DOWNLOADS, "다운로드", false);
-    add_btn(ID_BTN_QUICK_DOCS, "문서", false);
-    add_btn(ID_BTN_QUICK_ROOT, "홈/드라이브", false);
+    add_btn(ID_BTN_QUICK_RECV, tr("Received", "받은 파일"), false);
+    add_btn(ID_BTN_QUICK_DESKTOP, tr("Desktop", "바탕 화면"), false);
+    add_btn(ID_BTN_QUICK_DOWNLOADS, tr("Downloads", "다운로드"), false);
+    add_btn(ID_BTN_QUICK_DOCS, tr("Docs", "문서"), false);
+    add_btn(ID_BTN_QUICK_ROOT, tr("Home/Drives", "홈/드라이브"), false);
 
     let edit = CreateWindowExW(
         WS_EX_CLIENTEDGE,
@@ -849,17 +954,17 @@ unsafe fn create_ft_controls(hwnd: HWND, st: &WindowUserState) {
 
     let dpi = window_dpi(hwnd);
     let s = |px: i32| ((px * dpi) + 48) / 96;
-    insert_lv_col(lv, 0, "원격 파일 / 폴더 이름", s(390), LVCFMT_LEFT);
-    insert_lv_col(lv, 1, "종류", s(76), LVCFMT_LEFT);
-    insert_lv_col(lv, 2, "크기", s(110), LVCFMT_RIGHT);
-    insert_lv_col(lv, 3, "수정 시각", s(150), LVCFMT_LEFT);
+    insert_lv_col(lv, 0, tr("Remote File / Folder", "원격 파일 / 폴더 이름"), s(390), LVCFMT_LEFT);
+    insert_lv_col(lv, 1, tr("Type", "종류"), s(76), LVCFMT_LEFT);
+    insert_lv_col(lv, 2, tr("Size", "크기"), s(110), LVCFMT_RIGHT);
+    insert_lv_col(lv, 3, tr("Modified", "수정 시각"), s(150), LVCFMT_LEFT);
 
     // Row 4: Local download destination row
     let local_dir = st.ctrl.local_download_dir.lock().unwrap().clone();
     let local_lbl = CreateWindowExW(
         0,
         wide("STATIC").as_ptr(),
-        wide(&format!("로컬 저장 위치: {}", local_dir.display())).as_ptr(),
+        wide(&format!("{}: {}", tr("Local save folder", "로컬 저장 위치"), local_dir.display())).as_ptr(),
         WS_CHILD | WS_VISIBLE | SS_PATHELLIPSIS_STYLE | SS_CENTERIMAGE_STYLE,
         0, 0, 300, 24,
         hwnd,
@@ -868,7 +973,7 @@ unsafe fn create_ft_controls(hwnd: HWND, st: &WindowUserState) {
         null(),
     );
     SendMessageW(local_lbl, WM_SETFONT, font as usize, 1);
-    add_btn(ID_BTN_CHANGE_LOCAL, "위치 변경...", false);
+    add_btn(ID_BTN_CHANGE_LOCAL, tr("Change...", "위치 변경..."), false);
 
     // Row 5: Progress bar + Cancel + Status line
     let prog = CreateWindowExW(
@@ -885,7 +990,7 @@ unsafe fn create_ft_controls(hwnd: HWND, st: &WindowUserState) {
     SendMessageW(prog, PBM_SETRANGE32, 0, 100);
     SendMessageW(prog, PBM_SETPOS, 0, 0);
 
-    add_btn(ID_BTN_CANCEL, "취소", false);
+    add_btn(ID_BTN_CANCEL, tr("Cancel", "취소"), false);
     EnableWindow(GetDlgItem(hwnd, ID_BTN_CANCEL), 0);
 
     let status_lbl = CreateWindowExW(
@@ -1000,9 +1105,15 @@ unsafe fn populate_remote_list(hwnd: HWND, ctrl: &FileTransferController) {
             *ctrl.parent_remote_dir.lock().unwrap() = listing.parent_path;
             *ctrl.entries.lock().unwrap() = listing.entries;
             if !ctrl.busy.load(Ordering::Acquire) {
-                *ctrl.status_text.lock().unwrap() = format!(
-                    "항목 {count}개  ·  여기에 파일/폴더를 드래그앤드랍하면 현재 원격 폴더로 전송됩니다."
-                );
+                *ctrl.status_text.lock().unwrap() = if is_korean() {
+                    format!(
+                        "항목 {count}개  ·  여기에 파일/폴더를 드래그앤드랍하면 현재 원격 폴더로 전송됩니다."
+                    )
+                } else {
+                    format!(
+                        "{count} item(s)  ·  Drag & drop files or folders here to upload to this remote folder."
+                    )
+                };
             }
         }
     }
@@ -1010,13 +1121,18 @@ unsafe fn populate_remote_list(hwnd: HWND, ctrl: &FileTransferController) {
     let cur = ctrl.current_remote_dir.lock().unwrap().clone();
     let ep_name = ctrl.endpoint_name();
     let display_path = if cur.is_empty() {
-        format!("{ep_name} · 빠른 액세스 / 드라이브")
+        format!("{ep_name} · {}", tr("Quick Access / Drives", "빠른 액세스 / 드라이브"))
     } else {
         cur
     };
     SetWindowTextW(
         hwnd,
-        wide(&format!("Computer Mirror v2 · 파일 전송 ({ep_name})   —   드래그앤드랍 지원")).as_ptr(),
+        wide(&if is_korean() {
+            format!("Computer Mirror v2 · 파일 전송 ({ep_name})   —   드래그앤드랍 지원")
+        } else {
+            format!("Computer Mirror v2 · File Transfer ({ep_name})   —   Drag & Drop Supported")
+        })
+        .as_ptr(),
     );
     SetWindowTextW(GetDlgItem(hwnd, ID_EDIT_REMOTE_PATH), wide(&display_path).as_ptr());
 
@@ -1043,7 +1159,16 @@ unsafe fn populate_remote_list(hwnd: HWND, ctrl: &FileTransferController) {
         };
         let row = SendMessageW(lv, LVM_INSERTITEMW, 0, (&item as *const LVITEMW) as isize) as i32;
         if row >= 0 {
-            set_lv_subitem(lv, row, 1, if e.is_dir { "폴더" } else { "파일" });
+            set_lv_subitem(
+                lv,
+                row,
+                1,
+                if e.is_dir {
+                    tr("Folder", "폴더")
+                } else {
+                    tr("File", "파일")
+                },
+            );
             let size_s = if e.is_dir {
                 String::new()
             } else {
@@ -1234,7 +1359,15 @@ unsafe extern "system" fn ft_wndproc(
             let id = (wp & 0xFFFF) as i32;
             match id {
                 ID_BTN_SEND_FILES => {
-                    let paths = pick_local_paths(hwnd, false, true, "원격 PC로 보낼 파일 선택 (다중 선택 가능)");
+                    let paths = pick_local_paths(
+                        hwnd,
+                        false,
+                        true,
+                        tr(
+                            "Select files to send to the remote PC (multi-select supported)",
+                            "원격 PC로 보낼 파일 선택 (다중 선택 가능)",
+                        ),
+                    );
                     if IsWindow(hwnd) == 0 {
                         return 0;
                     }
@@ -1243,7 +1376,12 @@ unsafe extern "system" fn ft_wndproc(
                     }
                 }
                 ID_BTN_SEND_FOLDER => {
-                    let paths = pick_local_paths(hwnd, true, true, "원격 PC로 보낼 폴더 선택");
+                    let paths = pick_local_paths(
+                        hwnd,
+                        true,
+                        true,
+                        tr("Select folder(s) to send to the remote PC", "원격 PC로 보낼 폴더 선택"),
+                    );
                     if IsWindow(hwnd) == 0 {
                         return 0;
                     }
@@ -1255,8 +1393,11 @@ unsafe extern "system" fn ft_wndproc(
                     let lv = GetDlgItem(hwnd, ID_LIST_REMOTE);
                     let sel = selected_remote_indices(lv);
                     if sel.is_empty() {
-                        *ctrl.status_text.lock().unwrap() =
-                            "목록에서 받을 파일이나 폴더를 먼저 선택하세요 (더블클릭으로도 바로 받을 수 있습니다).".into();
+                        *ctrl.status_text.lock().unwrap() = tr(
+                            "Select a file or folder from the list first (or double-click a file to download immediately).",
+                            "목록에서 받을 파일이나 폴더를 먼저 선택하세요 (더블클릭으로도 바로 받을 수 있습니다).",
+                        )
+                        .into();
                         sync_ft_progress_ui(hwnd, &ctrl);
                     } else {
                         let entries = ctrl.entries.lock().unwrap();
@@ -1281,7 +1422,12 @@ unsafe extern "system" fn ft_wndproc(
                     }
                 }
                 ID_BTN_CHANGE_LOCAL => {
-                    let picked = pick_local_paths(hwnd, true, false, "원격 파일을 저장할 로컬 폴더 선택");
+                    let picked = pick_local_paths(
+                        hwnd,
+                        true,
+                        false,
+                        tr("Select local folder to save remote files", "원격 파일을 저장할 로컬 폴더 선택"),
+                    );
                     if IsWindow(hwnd) == 0 {
                         return 0;
                     }
@@ -1289,7 +1435,7 @@ unsafe extern "system" fn ft_wndproc(
                         *ctrl.local_download_dir.lock().unwrap() = dir.clone();
                         SetWindowTextW(
                             GetDlgItem(hwnd, ID_STATIC_LOCAL_DIR),
-                            wide(&format!("로컬 저장 위치: {}", dir.display())).as_ptr(),
+                            wide(&format!("{}: {}", tr("Local save folder", "로컬 저장 위치"), dir.display())).as_ptr(),
                         );
                     }
                 }
@@ -1322,7 +1468,8 @@ unsafe extern "system" fn ft_wndproc(
                 }
                 ID_BTN_CANCEL => {
                     ctrl.cancel.store(true, Ordering::Release);
-                    *ctrl.status_text.lock().unwrap() = "전송 취소 요청 중...".into();
+                    *ctrl.status_text.lock().unwrap() =
+                        tr("Cancelling transfer...", "전송 취소 요청 중...").into();
                     sync_ft_progress_ui(hwnd, &ctrl);
                 }
                 _ => return DefWindowProcW(hwnd, msg, wp, lp),

@@ -656,12 +656,15 @@ impl ViewerShared {
             .map(VideoCodec::name)
             .unwrap_or("...");
         let ctrl = if self.control_enabled.load(Ordering::Relaxed) {
-            "조작 중"
+            crate::i18n::tr("Control", "조작 중")
         } else {
-            "보기 전용"
+            crate::i18n::tr("View-Only", "보기 전용")
         };
         let uipi = if self.telemetry.uipi_blocked.load(Ordering::Relaxed) {
-            "  [⚠ 관리자 창 입력 차단 - 호스트 관리자 실행 필요]"
+            crate::i18n::tr(
+                "  [⚠ Elevated window blocked — run host as Admin]",
+                "  [⚠ 관리자 창 입력 차단 - 호스트 관리자 실행 필요]",
+            )
         } else {
             ""
         };
@@ -677,7 +680,7 @@ impl ViewerShared {
             return base;
         }
         let audio_info = if !self.audio_enabled.load(Ordering::Relaxed) {
-            "Audio 음소거".to_string()
+            crate::i18n::tr("Audio Muted", "Audio 음소거").to_string()
         } else if self.audio_telemetry.active.load(Ordering::Relaxed) {
             let ac = AudioCodec::from_u8(self.audio_telemetry.codec.load(Ordering::Relaxed))
                 .map(AudioCodec::name)
@@ -690,12 +693,23 @@ impl ViewerShared {
                 format!("Audio {ac} {buf}ms")
             }
         } else {
-            "Audio 대기".to_string()
+            crate::i18n::tr("Audio Idle", "Audio 대기").to_string()
         };
         let switch_hint = if self.has_multiple_targets() {
-            " · Ctrl+Alt+` 호스트전환"
+            crate::i18n::tr(" · Ctrl+Alt+` Switch Host", " · Ctrl+Alt+` 호스트전환")
         } else {
             ""
+        };
+        let shortcuts_line = if crate::i18n::is_korean() {
+            format!(
+                "\nHW: {} -> {}   |   F9 적정맞춤 · F10 상단바 · F8 조작 · F11 전체화면{switch_hint} · Ctrl+Shift+T 파일 · Ctrl+Shift+A 소리 · Ctrl+, 설정",
+                enc_name, dec_name
+            )
+        } else {
+            format!(
+                "\nHW: {} -> {}   |   F9 Smart Fit · F10 Toolbar · F8 Control · F11 Fullscreen{switch_hint} · Ctrl+Shift+T Files · Ctrl+Shift+A Audio · Ctrl+, Settings",
+                enc_name, dec_name
+            )
         };
         let base = format!(
             "{} ({}x{} {:.1}fps)  {}  {:.1}Mbps  |  Enc {:.1}ms + Net {:.1}ms + Dec/Rnd {:.1}ms ≈ E2E {:.1}ms  |  Loss {:.1}%  FEC {}  |  {}  |  {}{}",
@@ -714,10 +728,7 @@ impl ViewerShared {
             audio_info,
             ctrl,
             uipi
-        ) + &format!(
-            "\nHW: {} -> {}   |   F9 적정맞춤 · F10 상단바 · F8 조작 · F11 전체화면{switch_hint} · Ctrl+Shift+T 파일 · Ctrl+Shift+A 소리 · Ctrl+, 설정",
-            enc_name, dec_name
-        );
+        ) + &shortcuts_line;
         if let Some(banner) = self.active_banner() {
             if self.hud_visible.load(Ordering::Relaxed) {
                 format!("{base}\n{banner}")
@@ -995,7 +1006,10 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
         ai_snapshot_max_width: AtomicU32::new(960),
         ai_snapshot_req: Mutex::new(None),
     });
-    *shared.telemetry.status_line.lock().unwrap() = format!("연결 중 ({target_ip})...");
+    *shared.telemetry.status_line.lock().unwrap() = format!(
+        "{} ({target_ip})...",
+        crate::i18n::tr("Connecting", "연결 중")
+    );
 
     // Create native Win32 window (or skip visible window in headless loopback benchmark mode).
     let headless = opts.headless_bench_secs.is_some();
@@ -1145,13 +1159,24 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
             sup_shared.view.zoom_pct.store(100, Ordering::Relaxed);
             sup_shared.view.pan_x_milli.store(0, Ordering::Relaxed);
             sup_shared.view.pan_y_milli.store(0, Ordering::Relaxed);
-            sup_shared.telemetry.reset_for_switch(format!(
-                "🔄 {}({})로 전환 중... (Ctrl+Alt+` 직전 호스트 복귀)",
-                target.name, target.ip
-            ));
+            sup_shared.telemetry.reset_for_switch(if crate::i18n::is_korean() {
+                format!(
+                    "🔄 {}({})로 전환 중... (Ctrl+Alt+` 직전 호스트 복귀)",
+                    target.name, target.ip
+                )
+            } else {
+                format!(
+                    "🔄 Switching to {}({})... (Ctrl+Alt+` return to previous host)",
+                    target.name, target.ip
+                )
+            });
             sup_shared.dec_reset_gen.fetch_add(1, Ordering::Release);
             sup_shared.set_switch_banner(
-                format!("🔄 {old_name} → {}   (Ctrl+Alt+` 복귀)", target.name),
+                if crate::i18n::is_korean() {
+                    format!("🔄 {old_name} → {}   (Ctrl+Alt+` 복귀)", target.name)
+                } else {
+                    format!("🔄 {old_name} → {}   (Ctrl+Alt+` return)", target.name)
+                },
                 Duration::from_secs(3),
             );
             let hwnd = sup_shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
@@ -1213,8 +1238,11 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
             ) {
                 Ok(conn) => active = Some(conn),
                 Err(e) => {
-                    *sup_shared.telemetry.status_line.lock().unwrap() =
-                        format!("호스트 전환 오류: {e} (Ctrl+Alt+` 복귀)");
+                    *sup_shared.telemetry.status_line.lock().unwrap() = if crate::i18n::is_korean() {
+                        format!("호스트 전환 오류: {e} (Ctrl+Alt+` 복귀)")
+                    } else {
+                        format!("Host switch error: {e} (Ctrl+Alt+` return)")
+                    };
                     if !hwnd.is_null() {
                         unsafe {
                             PostMessageW(hwnd, WM_APP_HUD, 0, 0);
@@ -1241,7 +1269,8 @@ pub fn run_viewer(opts: ViewerLaunchOptions) -> io::Result<ViewerExit> {
     let render_thread = std::thread::spawn(move || {
         if let Err(e) = decode_and_render_loop(rnd_shared.clone(), frame_rx, headless, allow_tearing) {
             eprintln!("[viewer render] error: {e}");
-            *rnd_shared.telemetry.status_line.lock().unwrap() = format!("렌더 오류: {e}");
+            *rnd_shared.telemetry.status_line.lock().unwrap() =
+                format!("{}: {e}", crate::i18n::tr("Render error", "렌더 오류"));
             let hwnd = rnd_shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
             if !hwnd.is_null() {
                 unsafe {
@@ -1470,8 +1499,11 @@ fn control_loop(
             if last_host_activity.elapsed() > Duration::from_secs(4) {
                 shared.telemetry.connected.store(false, Ordering::Relaxed);
                 shared.telemetry.reconnecting.store(true, Ordering::Relaxed);
-                *shared.telemetry.status_line.lock().unwrap() =
-                    "신호 끊김 — 자동 재연결 중...".into();
+                *shared.telemetry.status_line.lock().unwrap() = crate::i18n::tr(
+                    "Signal lost — reconnecting automatically...",
+                    "신호 끊김 — 자동 재연결 중...",
+                )
+                .into();
                 *shared.session.lock().unwrap() = None;
                 shared.audio_session_id.store(0, Ordering::Release);
                 // Clear stale unacked buffer ONLY; keep `KeyWindow.seq` intact so a 4..6s hiccup
@@ -1525,12 +1557,18 @@ fn control_loop(
             CtrlOp::AuthRejected => {
                 if current_nonce.is_none() {
                     let reason = decode_auth_rejected(&buf[..n]).unwrap_or_else(|| {
-                        "호스트 비밀번호(PSK) 인증에 실패했습니다.".into()
+                        crate::i18n::tr(
+                            "Host password (PSK) authentication failed.",
+                            "호스트 비밀번호(PSK) 인증에 실패했습니다.",
+                        )
+                        .into()
                     });
                     if spec.headless_bench || !shared.has_multiple_targets() {
                         *shared.fatal_error.lock().unwrap() = Some(reason.clone());
-                        *shared.telemetry.status_line.lock().unwrap() =
-                            format!("인증 실패: {reason}");
+                        *shared.telemetry.status_line.lock().unwrap() = format!(
+                            "{}: {reason}",
+                            crate::i18n::tr("Authentication failed", "인증 실패")
+                        );
                         shared.running.store(false, Ordering::Release);
                         let hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
                         if !hwnd.is_null() {
@@ -1540,9 +1578,11 @@ fn control_loop(
                         }
                     } else {
                         *shared.switch_banner.lock().unwrap() = None;
-                        *shared.telemetry.status_line.lock().unwrap() = format!(
-                            "인증 실패: {reason}  (Ctrl+Alt+` 로 직전 호스트 복귀)"
-                        );
+                        *shared.telemetry.status_line.lock().unwrap() = if crate::i18n::is_korean() {
+                            format!("인증 실패: {reason}  (Ctrl+Alt+` 로 직전 호스트 복귀)")
+                        } else {
+                            format!("Authentication failed: {reason}  (Ctrl+Alt+` return to previous host)")
+                        };
                         let hwnd = shared.hwnd_raw.load(Ordering::Relaxed) as HWND;
                         if !hwnd.is_null() {
                             unsafe {
@@ -1752,9 +1792,17 @@ fn control_loop(
                     if body.len() >= 16 && body[0..16] == nonce {
                         let replaced = body.get(16).copied() == Some(1);
                         let msg = if replaced {
-                            "다른 기기에서 연결되어 세션이 전환되었습니다 (재연결하려면 호스트를 다시 선택하세요)".to_owned()
+                            crate::i18n::tr(
+                                "Session taken over by another device (select the host again to reconnect)",
+                                "다른 기기에서 연결되어 세션이 전환되었습니다 (재연결하려면 호스트를 다시 선택하세요)",
+                            )
+                            .to_owned()
                         } else {
-                            "호스트에서 연결이 종료되었습니다".to_owned()
+                            crate::i18n::tr(
+                                "Connection closed by host",
+                                "호스트에서 연결이 종료되었습니다",
+                            )
+                            .to_owned()
                         };
                         shared.telemetry.connected.store(false, Ordering::Relaxed);
                         shared.telemetry.reconnecting.store(false, Ordering::Relaxed);
@@ -2906,9 +2954,9 @@ fn compute_bar_buttons(w: i32, h: i32, dpi: i32, shared: &ViewerShared) -> Vec<B
     }
 
     let left_specs: [(u8, i32, bool, &'static str); 3] = [
-        (BTN_SMART_FIT, s(96), true, "⊞ 적정 맞춤"),
-        (BTN_SIZE_MENU, s(82), false, "창 크기 ▾"),
-        (BTN_TRIM_BARS, s(76), false, "여백 제거"),
+        (BTN_SMART_FIT, s(96), true, crate::i18n::tr("⊞ Smart Fit", "⊞ 적정 맞춤")),
+        (BTN_SIZE_MENU, s(82), false, crate::i18n::tr("Size ▾", "창 크기 ▾")),
+        (BTN_TRIM_BARS, s(76), false, crate::i18n::tr("Trim Bars", "여백 제거")),
     ];
     for (id, bw, primary, label) in left_specs {
         if lx + bw > w - pad_x {
@@ -2940,18 +2988,26 @@ fn compute_bar_buttons(w: i32, h: i32, dpi: i32, shared: &ViewerShared) -> Vec<B
     let mut right_specs: Vec<(u8, i32, bool, Option<u32>, &'static str)> = vec![
         (
             BTN_FULLSCREEN,
-            s(74),
+            s(78),
             is_fs,
             None,
-            if is_fs { "창 모드" } else { "전체화면" },
+            if is_fs {
+                crate::i18n::tr("Windowed", "창 모드")
+            } else {
+                crate::i18n::tr("Fullscreen", "전체화면")
+            },
         ),
-        (BTN_SETTINGS, s(66), false, None, "⚙ 설정"),
+        (BTN_SETTINGS, s(74), false, None, crate::i18n::tr("⚙ Settings", "⚙ 설정")),
         (
             BTN_FILES,
             s(72),
             files_busy,
             if files_busy { Some(0x00F6_B24A) } else { None },
-            if files_busy { "전송중" } else { "📁 파일" },
+            if files_busy {
+                crate::i18n::tr("Busy", "전송중")
+            } else {
+                crate::i18n::tr("📁 Files", "📁 파일")
+            },
         ),
         (BTN_HUD, s(54), hud_on, None, "HUD"),
         (BTN_AI, s(62), false, Some(0x00F5_C438), "✨ AI"),
@@ -2960,18 +3016,26 @@ fn compute_bar_buttons(w: i32, h: i32, dpi: i32, shared: &ViewerShared) -> Vec<B
             s(82),
             audio_on,
             Some(if audio_on { 0x006A_D33F } else { 0x0078_808A }),
-            if audio_on { "소리 켜짐" } else { "음소거" },
+            if audio_on {
+                crate::i18n::tr("Audio On", "소리 켜짐")
+            } else {
+                crate::i18n::tr("Muted", "음소거")
+            },
         ),
     ];
     if mon_count > 1 {
-        right_specs.insert(2, (BTN_MONITOR, s(64), false, None, "모니터"));
+        right_specs.insert(2, (BTN_MONITOR, s(68), false, None, crate::i18n::tr("Monitor", "모니터")));
     }
     right_specs.push((
         BTN_CONTROL,
         s(88),
         false,
         Some(if ctrl_on { 0x006A_D33F } else { 0x0022_A5F5 }), // RGB(63,211,106) emerald / RGB(245,165,34) amber
-        if ctrl_on { "조작 중" } else { "보기 전용" },
+        if ctrl_on {
+            crate::i18n::tr("Control", "조작 중")
+        } else {
+            crate::i18n::tr("View-Only", "보기 전용")
+        },
     ));
 
     let mut rx = w - pad_x;
@@ -3005,17 +3069,35 @@ unsafe fn append_rescue_submenu(menu: HMENU, host_name: &str) {
         return;
     }
     let sub_items: &[(u32, Option<&str>)] = &[
-        (CMD_RESCUE_STATUS, Some("🔍 호스트 상태 진단 (Rescue Ping)")),
+        (
+            CMD_RESCUE_STATUS,
+            Some(crate::i18n::tr(
+                "🔍 Host Status Diagnostics (Rescue Ping)",
+                "🔍 호스트 상태 진단 (Rescue Ping)",
+            )),
+        ),
         (0, None),
         (
             CMD_RESCUE_RESTART,
-            Some("🔄 호스트 재시작 (빠른 복구 · 작업 유지)"),
+            Some(crate::i18n::tr(
+                "🔄 Restart Host (Quick Recovery · Keep Apps)",
+                "🔄 호스트 재시작 (빠른 복구 · 작업 유지)",
+            )),
         ),
         (0, None),
-        (CMD_RESCUE_REBOOT, Some("⏻ 원격 OS 재부팅 (안전)")),
+        (
+            CMD_RESCUE_REBOOT,
+            Some(crate::i18n::tr(
+                "⏻ Remote OS Reboot (Graceful)",
+                "⏻ 원격 OS 재부팅 (안전)",
+            )),
+        ),
         (
             CMD_RESCUE_FORCE_REBOOT,
-            Some("⚡ 원격 OS 강제 재부팅 (먹통/프리징 시)"),
+            Some(crate::i18n::tr(
+                "⚡ Remote OS Force Reboot (When Frozen)",
+                "⚡ 원격 OS 강제 재부팅 (먹통/프리징 시)",
+            )),
         ),
     ];
     for &(id, label) in sub_items {
@@ -3026,7 +3108,10 @@ unsafe fn append_rescue_submenu(menu: HMENU, host_name: &str) {
             AppendMenuW(sub, MF_SEPARATOR, 0, null());
         }
     }
-    let w_title = wide(&format!("⚡ 원격 복구 / 재부팅 ({host_name})"));
+    let w_title = wide(&format!(
+        "{} ({host_name})",
+        crate::i18n::tr("⚡ Remote Rescue / Reboot", "⚡ 원격 복구 / 재부팅")
+    ));
     if AppendMenuW(menu, MF_POPUP, sub as usize, w_title.as_ptr()) == 0 {
         DestroyMenu(sub);
     }
@@ -3050,27 +3135,48 @@ unsafe fn execute_viewer_rescue(main_hwnd: HWND, shared: &ViewerShared, op: Resc
     if op.is_mutating() {
         let (title, prompt, icon) = match op {
             RescueOp::RestartHost => (
-                "호스트 재시작 확인",
-                format!(
-                    "'{}' ({})의 ComputerMirrorHost를 원격 재시작할까요?\n\n열려 있는 OS 프로그램은 유지되며 2~5초 뒤 자동으로 다시 연결됩니다.",
-                    host_name, ep.ip
-                ),
+                crate::i18n::tr("Confirm Host Restart", "호스트 재시작 확인"),
+                if crate::i18n::is_korean() {
+                    format!(
+                        "'{}' ({})의 ComputerMirrorHost를 원격 재시작할까요?\n\n열려 있는 OS 프로그램은 유지되며 2~5초 뒤 자동으로 다시 연결됩니다.",
+                        host_name, ep.ip
+                    )
+                } else {
+                    format!(
+                        "Remotely restart ComputerMirrorHost on '{}' ({})?\n\nOpen apps will stay running and the viewer will reconnect automatically in 2–5 seconds.",
+                        host_name, ep.ip
+                    )
+                },
                 MB_ICONQUESTION,
             ),
             RescueOp::RebootGraceful => (
-                "원격 OS 재부팅 확인",
-                format!(
-                    "'{}' ({}) PC를 원격으로 재부팅할까요?\n\n저장하지 않은 작업은 손실될 수 있으며, 부팅이 완료되면 자동으로 다시 연결됩니다.",
-                    host_name, ep.ip
-                ),
+                crate::i18n::tr("Confirm Remote OS Reboot", "원격 OS 재부팅 확인"),
+                if crate::i18n::is_korean() {
+                    format!(
+                        "'{}' ({}) PC를 원격으로 재부팅할까요?\n\n저장하지 않은 작업은 손실될 수 있으며, 부팅이 완료되면 자동으로 다시 연결됩니다.",
+                        host_name, ep.ip
+                    )
+                } else {
+                    format!(
+                        "Remotely reboot '{}' ({})?\n\nUnsaved work may be lost. The viewer will reconnect automatically once booting finishes.",
+                        host_name, ep.ip
+                    )
+                },
                 MB_ICONWARNING,
             ),
             RescueOp::RebootForce => (
-                "원격 OS 강제 재부팅 경고",
-                format!(
-                    "'{}' ({}) PC를 지금 즉시 강제 재부팅할까요?\n\n[주의] 응답 없는 앱/CUDA 작업을 기다리지 않고 즉시 재부팅합니다.\n저장되지 않은 모든 작업이 손실됩니다. 계속하시겠습니까?",
-                    host_name, ep.ip
-                ),
+                crate::i18n::tr("Remote Force Reboot Warning", "원격 OS 강제 재부팅 경고"),
+                if crate::i18n::is_korean() {
+                    format!(
+                        "'{}' ({}) PC를 지금 즉시 강제 재부팅할까요?\n\n[주의] 응답 없는 앱/CUDA 작업을 기다리지 않고 즉시 재부팅합니다.\n저장되지 않은 모든 작업이 손실됩니다. 계속하시겠습니까?",
+                        host_name, ep.ip
+                    )
+                } else {
+                    format!(
+                        "Force-reboot '{}' ({}) immediately?\n\n[Warning] Reboots immediately without waiting for unresponsive apps or GPU jobs.\nAll unsaved work will be lost. Continue?",
+                        host_name, ep.ip
+                    )
+                },
                 MB_ICONWARNING,
             ),
             RescueOp::StatusPing => unreachable!(),
@@ -3115,48 +3221,74 @@ unsafe fn execute_viewer_rescue(main_hwnd: HWND, shared: &ViewerShared, op: Resc
                 MessageBoxW(
                     main_hwnd,
                     wide(&body).as_ptr(),
-                    wide("호스트 상태 진단 (Out-of-Band Rescue)").as_ptr(),
+                    wide(crate::i18n::tr(
+                        "Host Status Diagnostics (Out-of-Band Rescue)",
+                        "호스트 상태 진단 (Out-of-Band Rescue)",
+                    ))
+                    .as_ptr(),
                     MB_OK | icon,
                 );
             } else if resp.status == RescueStatus::Ok {
                 let banner = match op {
-                    RescueOp::RestartHost => format!(
-                        "🔄 {host_name} 호스트 재시작 명령 전달됨 — 자동 재연결 대기 중..."
-                    ),
-                    RescueOp::RebootGraceful => format!(
-                        "⏻ {host_name} 원격 재부팅 명령 전달됨 — 부팅 후 자동 재연결 대기 중..."
-                    ),
-                    RescueOp::RebootForce => format!(
-                        "⚡ {host_name} 강제 재부팅 명령 전달됨 — 부팅 후 자동 재연결 대기 중..."
-                    ),
+                    RescueOp::RestartHost => if crate::i18n::is_korean() {
+                        format!("🔄 {host_name} 호스트 재시작 명령 전달됨 — 자동 재연결 대기 중...")
+                    } else {
+                        format!("🔄 Host restart sent to {host_name} — waiting to reconnect...")
+                    },
+                    RescueOp::RebootGraceful => if crate::i18n::is_korean() {
+                        format!("⏻ {host_name} 원격 재부팅 명령 전달됨 — 부팅 후 자동 재연결 대기 중...")
+                    } else {
+                        format!("⏻ Remote reboot sent to {host_name} — waiting to reconnect after boot...")
+                    },
+                    RescueOp::RebootForce => if crate::i18n::is_korean() {
+                        format!("⚡ {host_name} 강제 재부팅 명령 전달됨 — 부팅 후 자동 재연결 대기 중...")
+                    } else {
+                        format!("⚡ Force reboot sent to {host_name} — waiting to reconnect after boot...")
+                    },
                     RescueOp::StatusPing => String::new(),
                 };
                 shared.set_switch_banner(banner, Duration::from_secs(12));
                 PostMessageW(main_hwnd, WM_APP_HUD, 0, 0);
             } else {
-                let body = format!(
-                    "'{}' ({})에서 {} 요청이 거부되었습니다.\n\n상태: {:?} ({})\n사유: {}",
-                    host_name,
-                    used_ip,
-                    op.label_ko(),
-                    resp.status,
-                    resp.status.label_ko(),
-                    resp.message
-                );
+                let body = if crate::i18n::is_korean() {
+                    format!(
+                        "'{}' ({})에서 {} 요청이 거부되었습니다.\n\n상태: {:?} ({})\n사유: {}",
+                        host_name,
+                        used_ip,
+                        op.label(),
+                        resp.status,
+                        resp.status.label(),
+                        resp.message
+                    )
+                } else {
+                    format!(
+                        "{} request was rejected by '{}' ({}).\n\nStatus: {:?} ({})\nReason: {}",
+                        op.label(),
+                        host_name,
+                        used_ip,
+                        resp.status,
+                        resp.status.label(),
+                        resp.message
+                    )
+                };
                 MessageBoxW(
                     main_hwnd,
                     wide(&body).as_ptr(),
-                    wide("원격 복구 거부됨").as_ptr(),
+                    wide(crate::i18n::tr("Remote Rescue Rejected", "원격 복구 거부됨")).as_ptr(),
                     MB_OK | MB_ICONWARNING,
                 );
             }
         }
         Err(e) => {
-            let body = format!("'{}' ({}) {} 실패:\n\n{e}", host_name, ep.ip, op.label_ko());
+            let body = if crate::i18n::is_korean() {
+                format!("'{}' ({}) {} 실패:\n\n{e}", host_name, ep.ip, op.label())
+            } else {
+                format!("{} failed for '{}' ({}):\n\n{e}", op.label(), host_name, ep.ip)
+            };
             MessageBoxW(
                 main_hwnd,
                 wide(&body).as_ptr(),
-                wide("원격 복구 실패").as_ptr(),
+                wide(crate::i18n::tr("Remote Rescue Failed", "원격 복구 실패")).as_ptr(),
                 MB_OK | MB_ICONERROR,
             );
         }
@@ -3180,7 +3312,10 @@ unsafe fn show_host_switch_popup_menu(
 
     if targets.is_empty() {
         let cur_name = shared.current_host_name();
-        let w = wide(&format!("● {cur_name} (현재 연결)"));
+        let w = wide(&format!(
+            "● {cur_name} ({})",
+            crate::i18n::tr("Current", "현재 연결")
+        ));
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w.as_ptr());
     } else {
         for (i, t) in targets.iter().enumerate().take((CMD_SWITCH_HOST_MAX - CMD_SWITCH_HOST_BASE) as usize) {
@@ -3207,8 +3342,12 @@ unsafe fn show_host_switch_popup_menu(
             )
             .and_then(|i| targets.get(i))
             .map(|t| t.name.as_str())
-            .unwrap_or("직전 호스트");
-            let w = wide(&format!("⇄ {toggle_target_name} 바로 전환\tCtrl+Alt+`"));
+            .unwrap_or(crate::i18n::tr("Previous Host", "직전 호스트"));
+            let w = wide(&if crate::i18n::is_korean() {
+                format!("⇄ {toggle_target_name} 바로 전환\tCtrl+Alt+`")
+            } else {
+                format!("⇄ Switch to {toggle_target_name}\tCtrl+Alt+`")
+            });
             AppendMenuW(menu, MF_STRING, CMD_SWITCH_HOST_TOGGLE as usize, w.as_ptr());
         }
     }
@@ -3216,7 +3355,10 @@ unsafe fn show_host_switch_popup_menu(
     let cur_name_for_rescue = shared.current_host_name();
     append_rescue_submenu(menu, &cur_name_for_rescue);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    let w_launch = wide("호스트 목록 / 런처 열기...");
+    let w_launch = wide(crate::i18n::tr(
+        "Open Host List / Launcher...",
+        "호스트 목록 / 런처 열기...",
+    ));
     AppendMenuW(menu, MF_STRING, CMD_OPEN_LAUNCHER as usize, w_launch.as_ptr());
 
     let mut pt = POINT {
@@ -3279,16 +3421,16 @@ unsafe fn show_size_popup_menu(bar_hwnd: HWND, main_hwnd: HWND, shared: &ViewerS
         return;
     }
     let items: &[(u32, Option<&str>)] = &[
-        (CMD_FIT_SMART, Some("적정 맞춤 (권장)\tF9")),
-        (CMD_FIT_MAX, Some("작업영역 최대 맞춤\tCtrl+Shift+9")),
-        (CMD_FIT_ONE_TO_ONE, Some("1:1 원본 픽셀")),
-        (CMD_FIT_COMPACT, Some("작게 보기 (65%)")),
+        (CMD_FIT_SMART, Some(crate::i18n::tr("Smart Fit (Recommended)\tF9", "적정 맞춤 (권장)\tF9"))),
+        (CMD_FIT_MAX, Some(crate::i18n::tr("Maximize to Work Area\tCtrl+Shift+9", "작업영역 최대 맞춤\tCtrl+Shift+9"))),
+        (CMD_FIT_ONE_TO_ONE, Some(crate::i18n::tr("1:1 Native Pixels", "1:1 원본 픽셀"))),
+        (CMD_FIT_COMPACT, Some(crate::i18n::tr("Compact View (65%)", "작게 보기 (65%)"))),
         (0, None),
-        (CMD_FIT_TRIM, Some("현재 크기 비율 맞춤 (검은 여백 제거)")),
+        (CMD_FIT_TRIM, Some(crate::i18n::tr("Fit Aspect Ratio (Trim Black Bars)", "현재 크기 비율 맞춤 (검은 여백 제거)"))),
         (0, None),
-        (CMD_TOGGLE_BAR, Some("상단 바 숨기기\tF10 / Ctrl+Shift+B")),
-        (CMD_OPEN_FILES, Some("파일 전송 (보내기/받기)...\tCtrl+Shift+T")),
-        (CMD_OPEN_SETTINGS, Some("환경설정...\tCtrl+,")),
+        (CMD_TOGGLE_BAR, Some(crate::i18n::tr("Hide Top Toolbar\tF10 / Ctrl+Shift+B", "상단 바 숨기기\tF10 / Ctrl+Shift+B"))),
+        (CMD_OPEN_FILES, Some(crate::i18n::tr("File Transfer (Send/Receive)...\tCtrl+Shift+T", "파일 전송 (보내기/받기)...\tCtrl+Shift+T"))),
+        (CMD_OPEN_SETTINGS, Some(crate::i18n::tr("Preferences...\tCtrl+,", "환경설정...\tCtrl+,"))),
     ];
     for &(id, label) in items {
         if let Some(text) = label {
@@ -3514,7 +3656,11 @@ unsafe fn show_settings_modal(owner: HWND, shared: &ViewerShared) {
     let dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         cls.as_ptr(),
-        wide("Computer Mirror v2 · 환경설정").as_ptr(),
+        wide(crate::i18n::tr(
+            "Computer Mirror v2 · Preferences",
+            "Computer Mirror v2 · 환경설정",
+        ))
+        .as_ptr(),
         style,
         x,
         y,
@@ -3605,42 +3751,71 @@ unsafe fn show_settings_modal(owner: HWND, shared: &ViewerShared) {
         SendMessageW(h, BM_SETCHECK, if checked { 1 } else { 0 }, 0);
     };
 
-    add_label("호스트 보안 및 오디오 (실시간 즉시 적용)", 16, true);
+    add_label(
+        crate::i18n::tr(
+            "Host Security & Audio (Applied Immediately)",
+            "호스트 보안 및 오디오 (실시간 즉시 적용)",
+        ),
+        16,
+        true,
+    );
     add_check(
         DLG_CHK_PRIVACY,
-        "원격 중 호스트 화면 검게 가리기 (긴급 해제: Ctrl+Alt+Shift+P)",
+        crate::i18n::tr(
+            "Black out host screen during remote session (Dismiss: Ctrl+Alt+Shift+P)",
+            "원격 중 호스트 화면 검게 가리기 (긴급 해제: Ctrl+Alt+Shift+P)",
+        ),
         40,
         state.privacy,
     );
     add_check(
         DLG_CHK_LOCK,
-        "원격 종료 시 호스트 PC 자동 잠금 (Win+L / macOS 잠금)",
+        crate::i18n::tr(
+            "Auto-lock host PC on disconnect (Win+L / macOS Lock)",
+            "원격 종료 시 호스트 PC 자동 잠금 (Win+L / macOS 잠금)",
+        ),
         68,
         state.lock,
     );
     add_check(
         DLG_CHK_AUDIO,
-        "원격 오디오 스트리밍 (48kHz 스테레오 · 단축키: Ctrl+Shift+A)",
+        crate::i18n::tr(
+            "Remote audio streaming (48 kHz stereo · Shortcut: Ctrl+Shift+A)",
+            "원격 오디오 스트리밍 (48kHz 스테레오 · 단축키: Ctrl+Shift+A)",
+        ),
         96,
         state.audio,
     );
 
-    add_label("뷰어 표시 및 성능", 136, true);
+    add_label(
+        crate::i18n::tr("Viewer Display & Performance", "뷰어 표시 및 성능"),
+        136,
+        true,
+    );
     add_check(
         DLG_CHK_TOOLBAR,
-        "상단 메뉴 바 표시 (단축키: F10 또는 Ctrl+Shift+B)",
+        crate::i18n::tr(
+            "Show top toolbar (Shortcut: F10 or Ctrl+Shift+B)",
+            "상단 메뉴 바 표시 (단축키: F10 또는 Ctrl+Shift+B)",
+        ),
         160,
         state.toolbar,
     );
     add_check(
         DLG_CHK_HUD,
-        "실시간 성능·지연 HUD 표시 (단축키: Ctrl+Shift+O)",
+        crate::i18n::tr(
+            "Show live performance/latency HUD (Shortcut: Ctrl+Shift+O)",
+            "실시간 성능·지연 HUD 표시 (단축키: Ctrl+Shift+O)",
+        ),
         188,
         state.hud,
     );
     add_check(
         DLG_CHK_TEARING,
-        "즉시 프레젠테이션 허용 (Allow Tearing · 재연결 시 적용)",
+        crate::i18n::tr(
+            "Allow immediate presentation (Allow Tearing · applies on reconnect)",
+            "즉시 프레젠테이션 허용 (Allow Tearing · 재연결 시 적용)",
+        ),
         216,
         state.tearing,
     );
@@ -3648,7 +3823,7 @@ unsafe fn show_settings_modal(owner: HWND, shared: &ViewerShared) {
     let save_btn = CreateWindowExW(
         0,
         wide("BUTTON").as_ptr(),
-        wide("적용 및 저장").as_ptr(),
+        wide(crate::i18n::tr("Apply & Save", "적용 및 저장")).as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
         s(214),
         s(264),
@@ -3664,7 +3839,7 @@ unsafe fn show_settings_modal(owner: HWND, shared: &ViewerShared) {
     let cancel_btn = CreateWindowExW(
         0,
         wide("BUTTON").as_ptr(),
-        wide("취소").as_ptr(),
+        wide(crate::i18n::tr("Cancel", "취소")).as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
         s(328),
         s(264),
@@ -3807,15 +3982,27 @@ fn create_viewer_windows(
         let sy = GetSystemMetrics(SM_CYSCREEN);
         let x = ((sx - w) / 2).max(0);
         let y = ((sy - h) / 2).max(0);
-        let title = wide(&format!(
-            "Computer Mirror v2 · {}   |   조작 중   ·   {}F9 적정맞춤 · F10 상단바 · F11 전체화면",
-            shared.current_host_name(),
-            if shared.has_multiple_targets() {
-                "Ctrl+Alt+` 호스트전환 · "
-            } else {
-                ""
-            }
-        ));
+        let title = wide(&if crate::i18n::is_korean() {
+            format!(
+                "Computer Mirror v2 · {}   |   조작 중   ·   {}F9 적정맞춤 · F10 상단바 · F11 전체화면",
+                shared.current_host_name(),
+                if shared.has_multiple_targets() {
+                    "Ctrl+Alt+` 호스트전환 · "
+                } else {
+                    ""
+                }
+            )
+        } else {
+            format!(
+                "Computer Mirror v2 · {}   |   Control   ·   {}F9 Smart Fit · F10 Toolbar · F11 Fullscreen",
+                shared.current_host_name(),
+                if shared.has_multiple_targets() {
+                    "Ctrl+Alt+` Switch Host · "
+                } else {
+                    ""
+                }
+            )
+        });
         let hwnd = CreateWindowExW(
             0,
             main_class.as_ptr(),
@@ -4538,20 +4725,33 @@ unsafe extern "system" fn viewer_wndproc(
         }
         WM_APP_TITLE => {
             let mode = if shared.control_enabled.load(Ordering::Relaxed) {
-                "조작 중 · 클립보드 공유"
+                crate::i18n::tr("Control · Clipboard Sync", "조작 중 · 클립보드 공유")
             } else {
-                "보기 전용"
+                crate::i18n::tr("View-Only", "보기 전용")
             };
-            let title = wide(&format!(
-                "Computer Mirror v2 · {}   |   {}   ·   {}F9 적정맞춤 · F10 상단바 · F11 전체화면",
-                shared.current_host_name(),
-                mode,
-                if shared.has_multiple_targets() {
-                    "Ctrl+Alt+` 호스트전환 · "
-                } else {
-                    ""
-                }
-            ));
+            let title = wide(&if crate::i18n::is_korean() {
+                format!(
+                    "Computer Mirror v2 · {}   |   {}   ·   {}F9 적정맞춤 · F10 상단바 · F11 전체화면",
+                    shared.current_host_name(),
+                    mode,
+                    if shared.has_multiple_targets() {
+                        "Ctrl+Alt+` 호스트전환 · "
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                format!(
+                    "Computer Mirror v2 · {}   |   {}   ·   {}F9 Smart Fit · F10 Toolbar · F11 Fullscreen",
+                    shared.current_host_name(),
+                    mode,
+                    if shared.has_multiple_targets() {
+                        "Ctrl+Alt+` Switch Host · "
+                    } else {
+                        ""
+                    }
+                )
+            });
             SetWindowTextW(hwnd, title.as_ptr());
             refresh_bar(shared);
             0
@@ -6202,17 +6402,22 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
             Err(_) => {
                 self.shared.ai_snapshot_pending.store(false, Ordering::Release);
                 let _ = self.shared.ai_snapshot_req.lock().unwrap().take();
-                Err("뷰어 프레임 스냅샷 대기 시간 초과 (원격 연결 확인)".into())
+                Err(crate::i18n::tr(
+                    "Timed out waiting for viewer frame snapshot (check remote connection)",
+                    "뷰어 프레임 스냅샷 대기 시간 초과 (원격 연결 확인)",
+                )
+                .into())
             }
         }
     }
 
     fn execute_action(&self, act: &ParsedAiAction) -> Result<String, String> {
         if !self.shared.control_enabled.load(Ordering::Relaxed) {
-            return Err(
-                "Computer Mirror 뷰어가 '보기 전용' 모드입니다. F8을 눌러 '조작 중'으로 전환해 주세요."
-                    .into(),
-            );
+            return Err(crate::i18n::tr(
+                "Computer Mirror viewer is in View-Only mode. Press F8 to switch to Control mode.",
+                "Computer Mirror 뷰어가 '보기 전용' 모드입니다. F8을 눌러 '조작 중'으로 전환해 주세요.",
+            )
+            .into());
         }
         let x_u16 = norm_f64_to_u16(act.x);
         let y_u16 = norm_f64_to_u16(act.y);
@@ -6233,7 +6438,7 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
         match act.action.as_str() {
             "move" => {
                 send_m(0, 0, false);
-                Ok(format!("이동 ({:.2}, {:.2})", act.x, act.y))
+                Ok(format!("{} ({:.2}, {:.2})", crate::i18n::tr("Move", "이동"), act.x, act.y))
             }
             "click" => {
                 send_m(0, 0, false);
@@ -6241,7 +6446,7 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
                 send_m(1, 0, true);
                 std::thread::sleep(Duration::from_millis(25));
                 send_m(0, 0, true);
-                Ok(format!("클릭 ({:.2}, {:.2})", act.x, act.y))
+                Ok(format!("{} ({:.2}, {:.2})", crate::i18n::tr("Click", "클릭"), act.x, act.y))
             }
             "double_click" => {
                 send_m(0, 0, false);
@@ -6251,7 +6456,7 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
                     std::thread::sleep(Duration::from_millis(20));
                     send_m(0, 0, true);
                 }
-                Ok(format!("더블클릭 ({:.2}, {:.2})", act.x, act.y))
+                Ok(format!("{} ({:.2}, {:.2})", crate::i18n::tr("Double-click", "더블클릭"), act.x, act.y))
             }
             "right_click" => {
                 send_m(0, 0, false);
@@ -6259,19 +6464,19 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
                 send_m(2, 0, true);
                 std::thread::sleep(Duration::from_millis(25));
                 send_m(0, 0, true);
-                Ok(format!("우클릭 ({:.2}, {:.2})", act.x, act.y))
+                Ok(format!("{} ({:.2}, {:.2})", crate::i18n::tr("Right-click", "우클릭"), act.x, act.y))
             }
             "scroll" => {
                 let d = if act.delta == 0 { -240 } else { act.delta };
                 send_m(0, d, true);
-                Ok(format!("스크롤 ({d})"))
+                Ok(format!("{} ({d})", crate::i18n::tr("Scroll", "스크롤")))
             }
             "type" => {
                 for ev in unicode_text_to_events(&act.text) {
                     self.shared.send_key(ev);
                     std::thread::sleep(Duration::from_millis(6));
                 }
-                Ok(format!("입력: {}", act.text.replace('\n', "↵")))
+                Ok(format!("{}: {}", crate::i18n::tr("Type", "입력"), act.text.replace('\n', "↵")))
             }
             "key" | "hotkey" | "press" => {
                 if let Some(evs) = key_name_to_events(&act.key) {
@@ -6280,7 +6485,7 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
                         std::thread::sleep(Duration::from_millis(12));
                     }
                 }
-                Ok(format!("단축키: {}", act.key))
+                Ok(format!("{}: {}", crate::i18n::tr("Hotkey", "단축키"), act.key))
             }
             "key_sequence" => {
                 for k in &act.keys {
@@ -6292,7 +6497,7 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
                     }
                     std::thread::sleep(Duration::from_millis(55));
                 }
-                Ok(format!("연속 키: {}", act.keys.join(" → ")))
+                Ok(format!("{}: {}", crate::i18n::tr("Key sequence", "연속 키"), act.keys.join(" → ")))
             }
             "drag" => {
                 let x2_u16 = norm_f64_to_u16(act.x2);
@@ -6329,7 +6534,8 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
                 }
                 send_abs(x2_u16, y2_u16, 0, true);
                 Ok(format!(
-                    "드래그 ({:.2}, {:.2}) → ({:.2}, {:.2})",
+                    "{} ({:.2}, {:.2}) → ({:.2}, {:.2})",
+                    crate::i18n::tr("Drag", "드래그"),
                     act.x, act.y, act.x2, act.y2
                 ))
             }
@@ -6346,7 +6552,7 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
                         self.shared.send_key(ev);
                     }
                 }
-                Ok(format!("키 홀드: {} ({hold_ms}ms)", act.key))
+                Ok(format!("{}: {} ({hold_ms}ms)", crate::i18n::tr("Key hold", "키 홀드"), act.key))
             }
             "mouse_hold" => {
                 let btn_mask = if act.button.eq_ignore_ascii_case("right") {
@@ -6359,13 +6565,14 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
                 std::thread::sleep(Duration::from_millis(hold_ms));
                 send_m(0, 0, true);
                 Ok(format!(
-                    "마우스 홀드 ({:.2}, {:.2}, {hold_ms}ms)",
+                    "{} ({:.2}, {:.2}, {hold_ms}ms)",
+                    crate::i18n::tr("Mouse hold", "마우스 홀드"),
                     act.x, act.y
                 ))
             }
             "wait" => {
                 std::thread::sleep(Duration::from_millis(500));
-                Ok("대기".into())
+                Ok(crate::i18n::tr("Wait", "대기").into())
             }
             _ => Ok(act.message.clone()),
         }

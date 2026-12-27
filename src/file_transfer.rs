@@ -240,26 +240,32 @@ pub fn validate_host_abs_path(raw: &str) -> io::Result<PathBuf> {
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "유효하지 않은 경로입니다",
+            crate::i18n::tr("Invalid path", "유효하지 않은 경로입니다"),
         ));
     }
     if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "네트워크 UNC 및 장치 경로는 허용되지 않습니다",
+            crate::i18n::tr(
+                "Network UNC and device paths are not allowed",
+                "네트워크 UNC 및 장치 경로는 허용되지 않습니다",
+            ),
         ));
     }
     let p = PathBuf::from(trimmed);
     if !p.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "절대 경로만 허용됩니다",
+            crate::i18n::tr("Only absolute paths are allowed", "절대 경로만 허용됩니다"),
         ));
     }
     if p.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "상위 경로(..) 이동은 허용되지 않습니다",
+            crate::i18n::tr(
+                "Parent directory (..) traversal is not allowed",
+                "상위 경로(..) 이동은 허용되지 않습니다",
+            ),
         ));
     }
     Ok(p)
@@ -272,14 +278,14 @@ pub fn sanitize_rel_path(raw: &str) -> io::Result<PathBuf> {
     if raw.is_empty() || raw.contains('\0') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "빈 파일 경로입니다",
+            crate::i18n::tr("Empty file path", "빈 파일 경로입니다"),
         ));
     }
     let normalized = raw.replace('\\', "/");
     if normalized.starts_with('/') || normalized.starts_with("//") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "절대 경로는 허용되지 않습니다",
+            crate::i18n::tr("Absolute paths are not allowed", "절대 경로는 허용되지 않습니다"),
         ));
     }
     let mut out = PathBuf::new();
@@ -291,14 +297,21 @@ pub fn sanitize_rel_path(raw: &str) -> io::Result<PathBuf> {
         if seg == ".." {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "상위 경로(..) 이동은 허용되지 않습니다",
+                crate::i18n::tr(
+                    "Parent directory (..) traversal is not allowed",
+                    "상위 경로(..) 이동은 허용되지 않습니다",
+                ),
             ));
         }
         depth += 1;
         if depth > MAX_WALK_DEPTH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("폴더 중첩 깊이 한도({MAX_WALK_DEPTH})를 초과했습니다"),
+                if crate::i18n::is_korean() {
+                    format!("폴더 중첩 깊이 한도({MAX_WALK_DEPTH})를 초과했습니다")
+                } else {
+                    format!("Directory nesting depth limit ({MAX_WALK_DEPTH}) exceeded")
+                },
             ));
         }
         if seg.contains(':')
@@ -308,14 +321,22 @@ pub fn sanitize_rel_path(raw: &str) -> io::Result<PathBuf> {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("허용되지 않는 문자가 포함된 파일 이름: {seg}"),
+                if crate::i18n::is_korean() {
+                    format!("허용되지 않는 문자가 포함된 파일 이름: {seg}")
+                } else {
+                    format!("Filename contains disallowed characters: {seg}")
+                },
             ));
         }
         let cleaned = seg.trim_end_matches([' ', '.']);
         if cleaned.is_empty() || is_windows_reserved_name(cleaned) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("사용할 수 없는 파일 이름: {seg}"),
+                if crate::i18n::is_korean() {
+                    format!("사용할 수 없는 파일 이름: {seg}")
+                } else {
+                    format!("Reserved or invalid filename: {seg}")
+                },
             ));
         }
         out.push(cleaned);
@@ -323,7 +344,7 @@ pub fn sanitize_rel_path(raw: &str) -> io::Result<PathBuf> {
     if out.as_os_str().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "유효한 파일 이름이 없습니다",
+            crate::i18n::tr("No valid filename provided", "유효한 파일 이름이 없습니다"),
         ));
     }
     Ok(out)
@@ -335,7 +356,10 @@ pub fn sanitize_single_name(name: &str) -> io::Result<String> {
     if trimmed.contains('/') || trimmed.contains('\\') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "폴더 이름에 경로 구분자를 넣을 수 없습니다",
+            crate::i18n::tr(
+                "Folder name cannot contain path separators",
+                "폴더 이름에 경로 구분자를 넣을 수 없습니다",
+            ),
         ));
     }
     let p = sanitize_rel_path(trimmed)?;
@@ -349,7 +373,10 @@ fn verify_contained_dir(base_dir: &Path, child_dir: &Path) -> io::Result<()> {
     if !canon_child.starts_with(&canon_base) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "대상 폴더 밖을 가리키는 심볼릭 링크/정션은 허용되지 않습니다",
+            crate::i18n::tr(
+                "Symlinks or junctions pointing outside the target directory are not allowed",
+                "대상 폴더 밖을 가리키는 심볼릭 링크/정션은 허용되지 않습니다",
+            ),
         ));
     }
     Ok(())
@@ -468,7 +495,10 @@ fn commit_part_non_destructive(part_path: &Path, desired_target: &Path) -> io::R
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "동일한 이름의 파일이 너무 많습니다",
+        crate::i18n::tr(
+            "Too many files with the same name",
+            "동일한 이름의 파일이 너무 많습니다",
+        ),
     ))
 }
 
@@ -606,7 +636,10 @@ mod win_user {
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "호스트가 잠금 상태이므로 잠금 해제 후 파일 전송이 가능합니다",
+                    crate::i18n::tr(
+                        "Host is locked. Unlock the host to transfer files",
+                        "호스트가 잠금 상태이므로 잠금 해제 후 파일 전송이 가능합니다",
+                    ),
                 ));
             }
 
@@ -615,7 +648,10 @@ mod win_user {
                 if sid == 0 || sid == u32::MAX {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "호스트에 로그인된 사용자가 없어 파일 전송이 거부되었습니다",
+                        crate::i18n::tr(
+                            "File transfer denied because no user is signed in on the host",
+                            "호스트에 로그인된 사용자가 없어 파일 전송이 거부되었습니다",
+                        ),
                     ));
                 }
                 let mut token: HANDLE = null_mut();
@@ -634,7 +670,10 @@ mod win_user {
             }
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "로그인 사용자 권한으로 전환할 수 없어 파일 전송이 거부되었습니다",
+                crate::i18n::tr(
+                    "File transfer denied because user impersonation failed",
+                    "로그인 사용자 권한으로 전환할 수 없어 파일 전송이 거부되었습니다",
+                ),
             ))
         }
 
@@ -726,7 +765,10 @@ fn write_frame(stream: &mut TcpStream, op: u8, payload: &[u8]) -> io::Result<()>
     if payload.len() > MAX_FRAME_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "프레임 크기가 허용 한도를 초과했습니다",
+            crate::i18n::tr(
+                "Frame size exceeded maximum limit",
+                "프레임 크기가 허용 한도를 초과했습니다",
+            ),
         ));
     }
     let mut hdr = [0u8; 5];
@@ -751,7 +793,11 @@ fn read_frame_limited(stream: &mut TcpStream, max_len: usize) -> io::Result<(u8,
     if len > max_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("비정상적인 프레임 길이: {len} (한도 {max_len})"),
+            if crate::i18n::is_korean() {
+                format!("비정상적인 프레임 길이: {len} (한도 {max_len})")
+            } else {
+                format!("Invalid frame length: {len} (limit {max_len})")
+            },
         ));
     }
     let mut buf = vec![0u8; len];
@@ -850,14 +896,20 @@ fn collect_walk_items(paths: &[PathBuf]) -> io::Result<(Vec<WalkItem>, usize, u6
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "루트 경로는 직접 전송할 수 없습니다",
+                    crate::i18n::tr(
+                        "Cannot transfer a root directory directly",
+                        "루트 경로는 직접 전송할 수 없습니다",
+                    ),
                 )
             })?;
         if meta.file_type().is_symlink() {
             if paths.len() == 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "심볼릭 링크는 보안상 전송할 수 없습니다",
+                    crate::i18n::tr(
+                        "Symlinks cannot be transferred for security reasons",
+                        "심볼릭 링크는 보안상 전송할 수 없습니다",
+                    ),
                 ));
             }
             continue;
@@ -882,9 +934,11 @@ fn collect_walk_items(paths: &[PathBuf]) -> io::Result<(Vec<WalkItem>, usize, u6
             )?;
         }
         if file_count > MAX_BATCH_FILES {
-            return Err(io::Error::other(format!(
-                "한 번에 전송 가능한 최대 파일 수({MAX_BATCH_FILES})를 초과했습니다"
-            )));
+            return Err(io::Error::other(if crate::i18n::is_korean() {
+                format!("한 번에 전송 가능한 최대 파일 수({MAX_BATCH_FILES})를 초과했습니다")
+            } else {
+                format!("Maximum files per batch ({MAX_BATCH_FILES}) exceeded")
+            }));
         }
     }
     Ok((items, file_count, total_bytes))
@@ -927,9 +981,11 @@ fn walk_dir_recursive(
         if ft.is_file() {
             *file_count += 1;
             if *file_count > MAX_BATCH_FILES {
-                return Err(io::Error::other(format!(
-                    "한 번에 전송 가능한 최대 파일 수({MAX_BATCH_FILES})를 초과했습니다"
-                )));
+                return Err(io::Error::other(if crate::i18n::is_korean() {
+                    format!("한 번에 전송 가능한 최대 파일 수({MAX_BATCH_FILES})를 초과했습니다")
+                } else {
+                    format!("Maximum files per batch ({MAX_BATCH_FILES}) exceeded")
+                }));
             }
             *total_bytes = total_bytes.saturating_add(meta.len());
             items.push(WalkItem {
@@ -1066,11 +1122,17 @@ fn handle_file_connection(
     let (op, payload) = read_frame_limited(&mut stream, MAX_PREAUTH_FRAME_LEN)?;
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     if op != OP_AUTH_REQ || payload.len() < 29 {
-        send_auth_err(&mut stream, "잘못된 인증 요청입니다")?;
+        send_auth_err(&mut stream, crate::i18n::tr("Invalid auth request", "잘못된 인증 요청입니다"))?;
         return Ok(());
     }
     if payload[0..4] != FILE_MAGIC || payload[4] != FILE_PROTOCOL_VERSION {
-        send_auth_err(&mut stream, "파일 전송 프로토콜 버전이 일치하지 않습니다")?;
+        send_auth_err(
+            &mut stream,
+            crate::i18n::tr(
+                "File transfer protocol version mismatch",
+                "파일 전송 프로토콜 버전이 일치하지 않습니다",
+            ),
+        )?;
         return Ok(());
     }
     let req_sid = u64::from_be_bytes(payload[5..13].try_into().unwrap());
@@ -1088,7 +1150,10 @@ fn handle_file_connection(
         log(&format!(
             "[file-server] Auth failed from {peer_ip} (session={req_sid:016x})"
         ));
-        send_auth_err(&mut stream, "원격 세션 인증에 실패했습니다")?;
+        send_auth_err(
+            &mut stream,
+            crate::i18n::tr("Remote session authentication failed", "원격 세션 인증에 실패했습니다"),
+        )?;
         return Ok(());
     }
 
@@ -1143,7 +1208,11 @@ fn handle_file_connection(
         if len > MAX_FRAME_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("비정상적인 프레임 길이: {len}"),
+                if crate::i18n::is_korean() {
+                    format!("비정상적인 프레임 길이: {len}")
+                } else {
+                    format!("Invalid frame length: {len}")
+                },
             ));
         }
         let mut payload = vec![0u8; len];
@@ -1154,7 +1223,7 @@ fn handle_file_connection(
         if !is_session_still_valid(auth, req_sid, &req_nonce) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "원격 세션이 종료되었습니다",
+                crate::i18n::tr("Remote session ended", "원격 세션이 종료되었습니다"),
             ));
         }
 
@@ -1170,7 +1239,14 @@ fn handle_file_connection(
             OP_CANCEL => {}
             _ => {
                 let mut err = vec![0u8];
-                put_str(&mut err, &format!("지원하지 않는 파일 명령: 0x{op:02x}"));
+                put_str(
+                    &mut err,
+                    &if crate::i18n::is_korean() {
+                        format!("지원하지 않는 파일 명령: 0x{op:02x}")
+                    } else {
+                        format!("Unsupported file command: 0x{op:02x}")
+                    },
+                );
                 write_frame(&mut stream, OP_STATUS_RESP, &err)?;
             }
         }
@@ -1243,11 +1319,14 @@ fn build_root_listing() -> io::Result<DirListing> {
     let dirs = ctx.host_dirs();
     let mut entries = Vec::new();
     let quick = [
-        ("📥 받은 파일 (ComputerMirror)", &dirs.default_recv_dir),
-        ("⬇ 다운로드", &dirs.downloads_dir),
-        ("🖥 바탕 화면", &dirs.desktop_dir),
-        ("📄 문서", &dirs.documents_dir),
-        ("🏠 사용자 홈", &dirs.home_dir),
+        (
+            crate::i18n::tr("📥 Received Files (ComputerMirror)", "📥 받은 파일 (ComputerMirror)"),
+            &dirs.default_recv_dir,
+        ),
+        (crate::i18n::tr("⬇ Downloads", "⬇ 다운로드"), &dirs.downloads_dir),
+        (crate::i18n::tr("🖥 Desktop", "🖥 바탕 화면"), &dirs.desktop_dir),
+        (crate::i18n::tr("📄 Documents", "📄 문서"), &dirs.documents_dir),
+        (crate::i18n::tr("🏠 User Home", "🏠 사용자 홈"), &dirs.home_dir),
     ];
     for (label, p) in quick {
         let pb = PathBuf::from(p);
@@ -1270,7 +1349,7 @@ fn build_root_listing() -> io::Result<DirListing> {
         for drv in win_user::list_drives() {
             let s = drv.to_string_lossy().into_owned();
             entries.push(RemoteDirEntry {
-                name: format!("💾 드라이브 ({s})"),
+                name: format!("{} ({s})", crate::i18n::tr("💾 Drive", "💾 드라이브")),
                 full_path: s,
                 is_dir: true,
                 size: 0,
@@ -1281,7 +1360,7 @@ fn build_root_listing() -> io::Result<DirListing> {
     #[cfg(not(windows))]
     {
         entries.push(RemoteDirEntry {
-            name: "💾 루트 (/)".to_owned(),
+            name: crate::i18n::tr("💾 Root (/)", "💾 루트 (/)").to_owned(),
             full_path: "/".to_owned(),
             is_dir: true,
             size: 0,
@@ -1429,7 +1508,10 @@ fn handle_upload(
     };
 
     if let Err(e) = fs::create_dir_all(&base_dir) {
-        send_upload_ready_err(stream, &format!("대상 폴더 생성 실패: {e}"))?;
+        send_upload_ready_err(
+            stream,
+            &format!("{}: {e}", crate::i18n::tr("Failed to create target folder", "대상 폴더 생성 실패")),
+        )?;
         return Ok(());
     }
 
@@ -1455,7 +1537,10 @@ fn handle_upload(
     if let Err(e) = fs::create_dir_all(parent_dir)
         .and_then(|_| verify_contained_dir(&base_dir, parent_dir))
     {
-        send_upload_ready_err(stream, &format!("하위 폴더 검증/생성 실패: {e}"))?;
+        send_upload_ready_err(
+            stream,
+            &format!("{}: {e}", crate::i18n::tr("Failed to validate/create subfolder", "하위 폴더 검증/생성 실패")),
+        )?;
         return Ok(());
     }
 
@@ -1470,7 +1555,10 @@ fn handle_upload(
     let mut file = match File::create(&part_path) {
         Ok(f) => f,
         Err(e) => {
-            send_upload_ready_err(stream, &format!("파일 생성 실패: {e}"))?;
+            send_upload_ready_err(
+                stream,
+                &format!("{}: {e}", crate::i18n::tr("Failed to create file", "파일 생성 실패")),
+            )?;
             return Ok(());
         }
     };
@@ -1486,13 +1574,19 @@ fn handle_upload(
 
     loop {
         if stop.load(Ordering::Acquire) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "호스트 종료"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                crate::i18n::tr("Host shutting down", "호스트 종료"),
+            ));
         }
         chunk_counter = chunk_counter.wrapping_add(1);
         if (chunk_counter & 0x0F) == 0 && !is_session_still_valid(auth, req_sid, req_nonce) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "전송 중 원격 세션이 종료되었습니다",
+                crate::i18n::tr(
+                    "Remote session ended during transfer",
+                    "전송 중 원격 세션이 종료되었습니다",
+                ),
             ));
         }
         let (op, chunk) = read_frame(stream)?;
@@ -1506,9 +1600,11 @@ fn handle_upload(
                     send_upload_ack_err(
                         stream,
                         written,
-                        &format!(
-                            "전송 크기가 선언된 파일 크기({expected_size} B)를 초과했습니다"
-                        ),
+                        &if crate::i18n::is_korean() {
+                            format!("전송 크기가 선언된 파일 크기({expected_size} B)를 초과했습니다")
+                        } else {
+                            format!("Transferred size exceeded declared file size ({expected_size} B)")
+                        },
                     )?;
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1519,7 +1615,11 @@ fn handle_upload(
                     drop(file);
                     drop(part_guard);
                     drop(ctx);
-                    send_upload_ack_err(stream, written, &format!("디스크 쓰기 오류: {e}"))?;
+                    send_upload_ack_err(
+                        stream,
+                        written,
+                        &format!("{}: {e}", crate::i18n::tr("Disk write error", "디스크 쓰기 오류")),
+                    )?;
                     return Err(e);
                 }
                 hasher.update(&chunk);
@@ -1533,22 +1633,30 @@ fn handle_upload(
                 drop(file);
 
                 let final_res: Result<String, String> = if let Err(e) = flush_res {
-                    Err(format!("디스크 플러시 실패: {e}"))
+                    Err(format!("{}: {e}", crate::i18n::tr("Disk flush failed", "디스크 플러시 실패")))
                 } else if written != expected_size || written != client_size {
-                    Err(format!(
-                        "파일 크기 불일치 (수신={written}, 예상={expected_size})"
-                    ))
+                    Err(if crate::i18n::is_korean() {
+                        format!("파일 크기 불일치 (수신={written}, 예상={expected_size})")
+                    } else {
+                        format!("File size mismatch (received={written}, expected={expected_size})")
+                    })
                 } else if hasher.finish() != client_hash {
-                    Err("파일 무결성 해시 불일치".into())
+                    Err(crate::i18n::tr("File integrity hash mismatch", "파일 무결성 해시 불일치").into())
                 } else if let Err(e) = verify_contained_dir(&base_dir, parent_dir) {
-                    Err(format!("저장 경로 보안 검증 실패: {e}"))
+                    Err(format!(
+                        "{}: {e}",
+                        crate::i18n::tr("Target path security verification failed", "저장 경로 보안 검증 실패")
+                    ))
                 } else {
                     match commit_part_non_destructive(&part_path, &raw_target) {
                         Ok(saved) => {
                             part_guard.disarm();
                             Ok(saved.to_string_lossy().into_owned())
                         }
-                        Err(e) => Err(format!("파일 저장 마무리 실패: {e}")),
+                        Err(e) => Err(format!(
+                            "{}: {e}",
+                            crate::i18n::tr("Failed to finalize saved file", "파일 저장 마무리 실패")
+                        )),
                     }
                 };
 
@@ -1579,13 +1687,20 @@ fn handle_upload(
                 drop(file);
                 drop(part_guard);
                 drop(ctx);
-                send_upload_ack_err(stream, written, "사용자가 전송을 취소했습니다")?;
+                send_upload_ack_err(
+                    stream,
+                    written,
+                    crate::i18n::tr("Transfer cancelled by user", "사용자가 전송을 취소했습니다"),
+                )?;
                 return Ok(());
             }
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("업로드 중 예기치 않은 프레임: 0x{op:02x}"),
+                    format!(
+                        "{}: 0x{op:02x}",
+                        crate::i18n::tr("Unexpected frame during upload", "업로드 중 예기치 않은 프레임")
+                    ),
                 ));
             }
         }
@@ -1663,12 +1778,18 @@ fn handle_download(
 
     for item in items {
         if stop.load(Ordering::Acquire) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "호스트 종료"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                crate::i18n::tr("Host shutting down", "호스트 종료"),
+            ));
         }
         if !is_session_still_valid(auth, req_sid, req_nonce) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "전송 중 원격 세션이 종료되었습니다",
+                crate::i18n::tr(
+                    "Remote session ended during transfer",
+                    "전송 중 원격 세션이 종료되었습니다",
+                ),
             ));
         }
 
@@ -1687,7 +1808,14 @@ fn handle_download(
                 let mut done = vec![0u8];
                 done.extend_from_slice(&sent_files.to_be_bytes());
                 done.extend_from_slice(&sent_bytes_total.to_be_bytes());
-                put_str(&mut done, &format!("파일 열기 실패 ({}): {e}", item.rel_path));
+                put_str(
+                    &mut done,
+                    &format!(
+                        "{} ({}): {e}",
+                        crate::i18n::tr("Failed to open file", "파일 열기 실패"),
+                        item.rel_path
+                    ),
+                );
                 write_frame(stream, OP_DOWNLOAD_COMPLETE, &done)?;
                 return Ok(());
             }
@@ -1705,7 +1833,10 @@ fn handle_download(
             if (chunk_counter & 0x0F) == 0 && !is_session_still_valid(auth, req_sid, req_nonce) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "전송 중 원격 세션이 종료되었습니다",
+                    crate::i18n::tr(
+                        "Remote session ended during transfer",
+                        "전송 중 원격 세션이 종료되었습니다",
+                    ),
                 ));
             }
             let n = f.read(&mut chunk_buf)?;
@@ -1778,7 +1909,10 @@ impl FileTransferClient {
 
         let (op, resp) = read_frame(&mut stream)?;
         if op != OP_AUTH_ACK {
-            return Err(io::Error::other("호스트 파일 서버 응답이 올바르지 않습니다"));
+            return Err(io::Error::other(crate::i18n::tr(
+                "Invalid response from host file server",
+                "호스트 파일 서버 응답이 올바르지 않습니다",
+            )));
         }
         let mut rd = Reader::new(&resp);
         let ok = rd.u8()? != 0;
@@ -1793,7 +1927,7 @@ impl FileTransferClient {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 if err_msg.is_empty() {
-                    "파일 전송 인증 실패".into()
+                    crate::i18n::tr("File transfer authentication failed", "파일 전송 인증 실패").into()
                 } else {
                     err_msg
                 },
@@ -1820,7 +1954,10 @@ impl FileTransferClient {
 
         let (op, resp) = read_frame(&mut self.stream)?;
         if op != OP_LIST_DIR_RESP {
-            return Err(io::Error::other("폴더 목록 응답 오류"));
+            return Err(io::Error::other(crate::i18n::tr(
+                "Invalid directory listing response",
+                "폴더 목록 응답 오류",
+            )));
         }
         let mut rd = Reader::new(&resp);
         let ok = rd.u8()? != 0;
@@ -1830,7 +1967,7 @@ impl FileTransferClient {
         let count = rd.u32()? as usize;
         if !ok {
             return Err(io::Error::other(if err_msg.is_empty() {
-                "폴더를 열 수 없습니다".into()
+                crate::i18n::tr("Failed to open folder", "폴더를 열 수 없습니다").into()
             } else {
                 err_msg
             }));
@@ -1865,7 +2002,10 @@ impl FileTransferClient {
 
         let (op, resp) = read_frame(&mut self.stream)?;
         if op != OP_STATUS_RESP {
-            return Err(io::Error::other("폴더 생성 응답 오류"));
+            return Err(io::Error::other(crate::i18n::tr(
+                "Invalid folder creation response",
+                "폴더 생성 응답 오류",
+            )));
         }
         let mut rd = Reader::new(&resp);
         let ok = rd.u8()? != 0;
@@ -1890,7 +2030,7 @@ impl FileTransferClient {
         if items.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "전송할 파일이 없습니다",
+                crate::i18n::tr("No files to transfer", "전송할 파일이 없습니다"),
             ));
         }
 
@@ -1906,7 +2046,7 @@ impl FileTransferClient {
                 let _ = write_frame(&mut self.stream, OP_CANCEL, &[]);
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
-                    "전송이 취소되었습니다",
+                    crate::i18n::tr("Transfer cancelled", "전송이 취소되었습니다"),
                 ));
             }
 
@@ -1931,7 +2071,10 @@ impl FileTransferClient {
 
             let (op, ready) = read_frame(&mut self.stream)?;
             if op != OP_UPLOAD_READY {
-                return Err(io::Error::other("호스트 업로드 준비 응답 오류"));
+                return Err(io::Error::other(crate::i18n::tr(
+                    "Invalid host upload-ready response",
+                    "호스트 업로드 준비 응답 오류",
+                )));
             }
             let mut rd = Reader::new(&ready);
             let ok = rd.u8()? != 0;
@@ -1939,7 +2082,11 @@ impl FileTransferClient {
             let err_msg = rd.string()?;
             if !ok {
                 return Err(io::Error::other(if err_msg.is_empty() {
-                    "호스트에서 파일 생성을 거부했습니다".into()
+                    crate::i18n::tr(
+                        "Host rejected file creation",
+                        "호스트에서 파일 생성을 거부했습니다",
+                    )
+                    .into()
                 } else {
                     err_msg
                 }));
@@ -1960,7 +2107,7 @@ impl FileTransferClient {
                     let _ = read_frame(&mut self.stream);
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
-                        "전송이 취소되었습니다",
+                        crate::i18n::tr("Transfer cancelled", "전송이 취소되었습니다"),
                     ));
                 }
                 let n = f.read(&mut buf)?;
@@ -1994,7 +2141,10 @@ impl FileTransferClient {
 
             let (op, ack) = read_frame(&mut self.stream)?;
             if op != OP_UPLOAD_ACK {
-                return Err(io::Error::other("호스트 업로드 완료 응답 오류"));
+                return Err(io::Error::other(crate::i18n::tr(
+                    "Invalid host upload-finish response",
+                    "호스트 업로드 완료 응답 오류",
+                )));
             }
             let mut ar = Reader::new(&ack);
             let ok = ar.u8()? != 0;
@@ -2003,7 +2153,11 @@ impl FileTransferClient {
             let err_msg = ar.string()?;
             if !ok {
                 return Err(io::Error::other(if err_msg.is_empty() {
-                    "호스트 저장 검증 실패".into()
+                    crate::i18n::tr(
+                        "Host storage verification failed",
+                        "호스트 저장 검증 실패",
+                    )
+                    .into()
                 } else {
                     err_msg
                 }));
@@ -2044,7 +2198,7 @@ impl FileTransferClient {
         if remote_paths.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "다운로드할 항목을 선택하세요",
+                crate::i18n::tr("Select an item to download", "다운로드할 항목을 선택하세요"),
             ));
         }
         fs::create_dir_all(local_dest_dir)?;
@@ -2059,7 +2213,7 @@ impl FileTransferClient {
             if cancel.load(Ordering::Acquire) {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
-                    "다운로드가 취소되었습니다",
+                    crate::i18n::tr("Download cancelled", "다운로드가 취소되었습니다"),
                 ));
             }
 
@@ -2069,7 +2223,10 @@ impl FileTransferClient {
 
             let (op, start_p) = read_frame(&mut self.stream)?;
             if op != OP_DOWNLOAD_START {
-                return Err(io::Error::other("다운로드 시작 응답 오류"));
+                return Err(io::Error::other(crate::i18n::tr(
+                    "Invalid download-start response",
+                    "다운로드 시작 응답 오류",
+                )));
             }
             let mut sr = Reader::new(&start_p);
             let ok = sr.u8()? != 0;
@@ -2079,7 +2236,11 @@ impl FileTransferClient {
             let err_msg = sr.string()?;
             if !ok {
                 return Err(io::Error::other(if err_msg.is_empty() {
-                    "원격 파일에 접근할 수 없습니다".into()
+                    crate::i18n::tr(
+                        "Cannot access remote file",
+                        "원격 파일에 접근할 수 없습니다",
+                    )
+                    .into()
                 } else {
                     err_msg
                 }));
@@ -2093,7 +2254,7 @@ impl FileTransferClient {
                     let _ = self.stream.shutdown(std::net::Shutdown::Both);
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
-                        "다운로드가 취소되었습니다",
+                        crate::i18n::tr("Download cancelled", "다운로드가 취소되었습니다"),
                     ));
                 }
                 let (op, frame) = read_frame(&mut self.stream)?;
@@ -2134,7 +2295,7 @@ impl FileTransferClient {
                                 let _ = self.stream.shutdown(std::net::Shutdown::Both);
                                 return Err(io::Error::new(
                                     io::ErrorKind::Interrupted,
-                                    "다운로드가 취소되었습니다",
+                                    crate::i18n::tr("Download cancelled", "다운로드가 취소되었습니다"),
                                 ));
                             }
                             let (cop, cdata) = read_frame(&mut self.stream)?;
@@ -2173,7 +2334,10 @@ impl FileTransferClient {
                                     if recv_this != host_sent || hasher.finish() != host_hash {
                                         return Err(io::Error::new(
                                             io::ErrorKind::InvalidData,
-                                            format!("다운로드 파일 무결성 오류: {rel_raw}"),
+                                            format!(
+                                                "{}: {rel_raw}",
+                                                crate::i18n::tr("Downloaded file integrity error", "다운로드 파일 무결성 오류")
+                                            ),
                                         ));
                                     }
                                     verify_contained_dir(local_dest_dir, parent_dir)?;
@@ -2200,7 +2364,10 @@ impl FileTransferClient {
                                 _ => {
                                     return Err(io::Error::new(
                                         io::ErrorKind::InvalidData,
-                                        format!("다운로드 중 예기치 않은 프레임: 0x{cop:02x}"),
+                                        format!(
+                                            "{}: 0x{cop:02x}",
+                                            crate::i18n::tr("Unexpected frame during download", "다운로드 중 예기치 않은 프레임")
+                                        ),
                                     ));
                                 }
                             }
@@ -2220,7 +2387,10 @@ impl FileTransferClient {
                     _ => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("다운로드 프로토콜 오류: 0x{op:02x}"),
+                            format!(
+                                "{}: 0x{op:02x}",
+                                crate::i18n::tr("Download protocol error", "다운로드 프로토콜 오류")
+                            ),
                         ));
                     }
                 }

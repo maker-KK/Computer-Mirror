@@ -378,7 +378,10 @@ mod win_host {
                 if !lock_still_enabled {
                     pending_lock_deadline = None;
                     if let Some(ref u) = ui {
-                        u.set_grace_hold(false, format!("대기 중 ({bind_ip})"));
+                        u.set_grace_hold(
+                            false,
+                            format!("{} ({bind_ip})", computer_mirror::i18n::tr("Idle", "대기 중")),
+                        );
                     }
                     host_log("[security] Cancelled pending grace lock (lock_on_disconnect disabled)");
                 } else if Instant::now() >= deadline {
@@ -391,7 +394,10 @@ mod win_host {
                     }
                     std::thread::sleep(Duration::from_millis(200));
                     if let Some(ref u) = ui {
-                        u.set_grace_hold(false, format!("대기 중 ({bind_ip})"));
+                        u.set_grace_hold(
+                            false,
+                            format!("{} ({bind_ip})", computer_mirror::i18n::tr("Idle", "대기 중")),
+                        );
                     }
                 }
             }
@@ -483,8 +489,9 @@ mod win_host {
                                 host_log("[security] Authenticated viewer completed session — cleared previous grace lock");
                             }
                             if let Some(ref u) = ui {
-                                u.set_grace_hold(false, format!("대기 중 ({bind_ip})"));
-                                u.set_session_state(false, format!("대기 중 ({bind_ip})"));
+                                let idle = format!("{} ({bind_ip})", computer_mirror::i18n::tr("Idle", "대기 중"));
+                                u.set_grace_hold(false, idle.clone());
+                                u.set_session_state(false, idle);
                             }
                         }
                         Ok(SessionOutcome::Unauthenticated) => {
@@ -492,7 +499,10 @@ mod win_host {
                             if let Some(dl) = saved_deadline {
                                 pending_lock_deadline = Some(dl);
                             } else if let Some(ref u) = ui {
-                                u.set_session_state(false, format!("대기 중 ({bind_ip})"));
+                                u.set_session_state(
+                                    false,
+                                    format!("{} ({bind_ip})", computer_mirror::i18n::tr("Idle", "대기 중")),
+                                );
                             }
                         }
                         Err(e) => {
@@ -500,7 +510,10 @@ mod win_host {
                             if let Some(dl) = saved_deadline {
                                 pending_lock_deadline = Some(dl);
                             } else if let Some(ref u) = ui {
-                                u.set_session_state(false, format!("대기 중 ({bind_ip})"));
+                                u.set_session_state(
+                                    false,
+                                    format!("{} ({bind_ip})", computer_mirror::i18n::tr("Idle", "대기 중")),
+                                );
                             }
                         }
                     }
@@ -513,7 +526,10 @@ mod win_host {
             fs.stop();
         }
         if let Some(ref u) = ui {
-            u.set_grace_hold(false, format!("종료 중 ({bind_ip})"));
+            u.set_grace_hold(
+                false,
+                format!("{} ({bind_ip})", computer_mirror::i18n::tr("Shutting down", "종료 중")),
+            );
             u.request_quit();
         }
         Ok(())
@@ -635,7 +651,14 @@ mod win_host {
         if let Some(u) = ui {
             u.set_session_state(
                 true,
-                format!("원격 연결 중 ({} {}x{}@{}fps)", init_codec.name(), enc_w, enc_h, fps),
+                format!(
+                    "{} ({} {}x{}@{}fps)",
+                    computer_mirror::i18n::tr("Connected", "원격 연결 중"),
+                    init_codec.name(),
+                    enc_w,
+                    enc_h,
+                    fps
+                ),
             );
         }
 
@@ -1459,10 +1482,18 @@ mod win_host {
             if let Some(u) = ui {
                 if in_grace_window {
                     // Preserve grace curtain without flashing off!
-                    u.set_grace_hold(true, "재연결 대기 중 (자동 잠금 유예)".into());
-                    u.set_session_state(false, "재연결 대기 중 (자동 잠금 유예)".into());
+                    let grace_msg = computer_mirror::i18n::tr(
+                        "Waiting to reconnect (auto-lock grace)",
+                        "재연결 대기 중 (자동 잠금 유예)",
+                    )
+                    .to_owned();
+                    u.set_grace_hold(true, grace_msg.clone());
+                    u.set_session_state(false, grace_msg);
                 } else {
-                    u.set_session_state(false, format!("대기 중 ({})", cfg.bind_ip));
+                    u.set_session_state(
+                        false,
+                        format!("{} ({})", computer_mirror::i18n::tr("Idle", "대기 중"), cfg.bind_ip),
+                    );
                 }
             }
             return Ok(SessionOutcome::Unauthenticated);
@@ -1486,10 +1517,12 @@ mod win_host {
                     handover_grace.as_secs()
                 ));
                 if let Some(u) = ui {
-                    let msg = format!(
-                        "새 뷰어 전환 대기 중 ({}초 후 자동 잠금)",
-                        handover_grace.as_secs()
-                    );
+                    let secs = handover_grace.as_secs();
+                    let msg = if computer_mirror::i18n::is_korean() {
+                        format!("새 뷰어 전환 대기 중 ({secs}초 후 자동 잠금)")
+                    } else {
+                        format!("Waiting for viewer handover (auto-lock in {secs}s)")
+                    };
                     u.set_grace_hold(true, msg.clone());
                     u.set_session_state(false, msg);
                 }
@@ -1509,10 +1542,12 @@ mod win_host {
                     cfg.disconnect_lock_grace_secs
                 ));
                 if let Some(u) = ui {
-                    let msg = format!(
-                        "재연결 대기 중 ({}초 후 자동 잠금)",
-                        cfg.disconnect_lock_grace_secs
-                    );
+                    let secs = cfg.disconnect_lock_grace_secs;
+                    let msg = if computer_mirror::i18n::is_korean() {
+                        format!("재연결 대기 중 ({secs}초 후 자동 잠금)")
+                    } else {
+                        format!("Waiting to reconnect (auto-lock in {secs}s)")
+                    };
                     // Enable grace_hold BEFORE clearing session_active so the curtain never flashes off!
                     u.set_grace_hold(true, msg.clone());
                     u.set_session_state(false, msg);
@@ -1521,7 +1556,10 @@ mod win_host {
             }
         }
         if let Some(u) = ui {
-            u.set_session_state(false, format!("대기 중 ({})", cfg.bind_ip));
+            u.set_session_state(
+                false,
+                format!("{} ({})", computer_mirror::i18n::tr("Idle", "대기 중"), cfg.bind_ip),
+            );
         }
 
         Ok(SessionOutcome::AuthenticatedDone)

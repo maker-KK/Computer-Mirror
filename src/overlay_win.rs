@@ -828,16 +828,16 @@ mod windows_impl {
     const OPT_BTN_CLOSE: i32 = 531;
     const OPT_BTN_QUIT: i32 = 532;
 
-    const BUDGET_CHOICES: &[(u32, u32, &str)] = &[
-        (0, 48, "초고속 · 즉답 (0 / 48 tok)"),
-        (28, 72, "균형 추천 (28 / 72 tok)"),
-        (64, 128, "고정밀 (64 / 128 tok)"),
-        (140, 220, "심층 (140 / 220 tok)"),
+    const BUDGET_CHOICES: &[(u32, u32, &str, &str)] = &[
+        (0, 48, "Ultra-fast · Instant (0 / 48 tok)", "초고속 · 즉답 (0 / 48 tok)"),
+        (28, 72, "Balanced · Recommended (28 / 72 tok)", "균형 추천 (28 / 72 tok)"),
+        (64, 128, "High Precision (64 / 128 tok)", "고정밀 (64 / 128 tok)"),
+        (140, 220, "Deep Reasoning (140 / 220 tok)", "심층 (140 / 220 tok)"),
     ];
-    const RES_CHOICES: &[(u32, &str)] = &[
-        (960, "960px (초고속)"),
-        (1280, "1280px (균형)"),
-        (1440, "1440px (고화질)"),
+    const RES_CHOICES: &[(u32, &str, &str)] = &[
+        (960, "960px (Fast)", "960px (초고속)"),
+        (1280, "1280px (Balanced)", "1280px (균형)"),
+        (1440, "1440px (High Detail)", "1440px (고화질)"),
     ];
 
     const MENU_TOGGLE_MIC: usize = 301;
@@ -1294,9 +1294,15 @@ mod windows_impl {
                 let cue = if !status_hint.trim().is_empty() {
                     status_hint.trim()
                 } else if mic_armed {
-                    "명령을 입력하고 Enter… (마이크 ON · Esc 닫기)"
+                    crate::i18n::tr(
+                        "Type a command and press Enter… (Mic ON · Esc to close)",
+                        "명령을 입력하고 Enter… (마이크 ON · Esc 닫기)",
+                    )
                 } else {
-                    "명령을 입력하고 Enter… (F9 음성 · Alt+D 펜 · Esc 닫기)"
+                    crate::i18n::tr(
+                        "Type a command and press Enter… (F9 Voice · Alt+D Pen · Esc to close)",
+                        "명령을 입력하고 Enter… (F9 음성 · Alt+D 펜 · Esc 닫기)",
+                    )
                 };
                 let cue_w = to_wide(cue);
                 SendMessageW(cmd_edit, EM_SETCUEBANNER, 1, cue_w.as_ptr() as LPARAM);
@@ -1378,17 +1384,17 @@ mod windows_impl {
             let mic_flag = MF_STRING | if mic_armed { MF_CHECKED } else { MF_UNCHECKED };
             let hud_flag = MF_STRING | if hud_visible { MF_CHECKED } else { MF_UNCHECKED };
             let tts_flag = MF_STRING | if tts_enabled { MF_CHECKED } else { MF_UNCHECKED };
-            AppendMenuW(menu, mic_flag, MENU_TOGGLE_MIC, to_wide("음성 듣기 토글 (F9)").as_ptr());
-            AppendMenuW(menu, MF_STRING, MENU_SHOW_CMD, to_wide("명령창 열기 (Ctrl+Shift+Space)").as_ptr());
-            AppendMenuW(menu, MF_STRING, MENU_DRAW_PEN, to_wide("빨간 펜 표시 (Alt+D)").as_ptr());
-            AppendMenuW(menu, MF_STRING, MENU_STOP, to_wide("즉시 정지 (Ctrl+Shift+X)").as_ptr());
+            AppendMenuW(menu, mic_flag, MENU_TOGGLE_MIC, to_wide(crate::i18n::tr("Toggle Voice Listening (F9)", "음성 듣기 토글 (F9)")).as_ptr());
+            AppendMenuW(menu, MF_STRING, MENU_SHOW_CMD, to_wide(crate::i18n::tr("Open Command Bar (Ctrl+Shift+Space)", "명령창 열기 (Ctrl+Shift+Space)")).as_ptr());
+            AppendMenuW(menu, MF_STRING, MENU_DRAW_PEN, to_wide(crate::i18n::tr("Red Pen Annotate (Alt+D)", "빨간 펜 표시 (Alt+D)")).as_ptr());
+            AppendMenuW(menu, MF_STRING, MENU_STOP, to_wide(crate::i18n::tr("Emergency Stop (Ctrl+Shift+X)", "즉시 정지 (Ctrl+Shift+X)")).as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, MENU_OPEN_OPTIONS, to_wide("상세 설정 (우클릭)…").as_ptr());
-            AppendMenuW(menu, hud_flag, MENU_TOGGLE_HUD, to_wide("상단 중앙 HUD 표시").as_ptr());
-            AppendMenuW(menu, tts_flag, MENU_TOGGLE_TTS, to_wide("자연음성 보고 (기본 꺼짐)").as_ptr());
-            AppendMenuW(menu, MF_STRING, MENU_OPEN_WEB, to_wide("웹 대시보드 열기").as_ptr());
+            AppendMenuW(menu, MF_STRING, MENU_OPEN_OPTIONS, to_wide(crate::i18n::tr("Settings (Right-click)…", "상세 설정 (우클릭)…")).as_ptr());
+            AppendMenuW(menu, hud_flag, MENU_TOGGLE_HUD, to_wide(crate::i18n::tr("Show Top-Center HUD", "상단 중앙 HUD 표시")).as_ptr());
+            AppendMenuW(menu, tts_flag, MENU_TOGGLE_TTS, to_wide(crate::i18n::tr("Spoken Voice Reply (Off by default)", "자연음성 보고 (기본 꺼짐)")).as_ptr());
+            AppendMenuW(menu, MF_STRING, MENU_OPEN_WEB, to_wide(crate::i18n::tr("Open Web Dashboard", "웹 대시보드 열기")).as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, MENU_QUIT, to_wide("종료").as_ptr());
+            AppendMenuW(menu, MF_STRING, MENU_QUIT, to_wide(crate::i18n::tr("Quit", "종료")).as_ptr());
 
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
@@ -2315,7 +2321,12 @@ mod windows_impl {
                         matched_idx = idx as isize;
                     }
                 }
-                SendMessageW(h_preset, CB_ADDSTRING, 0, to_wide("직접 입력 (Custom)").as_ptr() as LPARAM);
+                SendMessageW(
+                    h_preset,
+                    CB_ADDSTRING,
+                    0,
+                    to_wide(crate::i18n::tr("Custom", "직접 입력 (Custom)")).as_ptr() as LPARAM,
+                );
                 let sel = if matched_idx >= 0 { matched_idx } else { snap.presets.len() as isize };
                 SendMessageW(h_preset, CB_SETCURSEL, sel as WPARAM, 0);
             }
@@ -2327,7 +2338,7 @@ mod windows_impl {
                 let idx = BUDGET_CHOICES
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, &(fb, _, _))| (fb as i32 - snap.fast_budget as i32).abs())
+                    .min_by_key(|(_, &(fb, _, _, _))| (fb as i32 - snap.fast_budget as i32).abs())
                     .map(|(i, _)| i)
                     .unwrap_or(1);
                 SendMessageW(h_bud, CB_SETCURSEL, idx, 0);
@@ -2337,7 +2348,7 @@ mod windows_impl {
                 let idx = RES_CHOICES
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, &(rw, _))| (rw as i32 - snap.vision_max_width as i32).abs())
+                    .min_by_key(|(_, &(rw, _, _))| (rw as i32 - snap.vision_max_width as i32).abs())
                     .map(|(i, _)| i)
                     .unwrap_or(0);
                 SendMessageW(h_res, CB_SETCURSEL, idx, 0);
@@ -2461,12 +2472,12 @@ mod windows_impl {
                         let url = get_ctrl_text(hwnd, OPT_URL);
                         let model = get_ctrl_text(hwnd, OPT_MODEL);
                         let bud_idx = SendMessageW(GetDlgItem(hwnd, OPT_BUDGET), CB_GETCURSEL, 0, 0).max(0) as usize;
-                        let (fast_budget, complex_budget, _) = BUDGET_CHOICES
+                        let (fast_budget, complex_budget, _, _) = BUDGET_CHOICES
                             .get(bud_idx)
                             .copied()
                             .unwrap_or(BUDGET_CHOICES[1]);
                         let res_idx = SendMessageW(GetDlgItem(hwnd, OPT_RES), CB_GETCURSEL, 0, 0).max(0) as usize;
-                        let (vision_max_width, _) = RES_CHOICES
+                        let (vision_max_width, _, _) = RES_CHOICES
                             .get(res_idx)
                             .copied()
                             .unwrap_or(RES_CHOICES[0]);
@@ -3041,7 +3052,10 @@ mod windows_impl {
                             SetBkMode(hdc, TRANSPARENT as i32);
                             SetTextColor(hdc, 0x00F5_F5F5 as COLORREF);
                             let of = SelectObject(hdc, hf);
-                            let hint = "빨간 펜으로 궁금한 영역을 그려주세요 · 마우스 떼면 완료 · Esc 취소";
+                            let hint = crate::i18n::tr(
+                                "Draw around the area you want to ask about · Release mouse when done · Esc to cancel",
+                                "빨간 펜으로 궁금한 영역을 그려주세요 · 마우스 떼면 완료 · Esc 취소",
+                            );
                             let hw: Vec<u16> = hint.encode_utf16().collect();
                             let mut hrc = RECT { left: bx + 16, top: 28, right: bx + bw - 16, bottom: 54 };
                             DrawTextW(hdc, hw.as_ptr(), hw.len() as i32, &mut hrc, DT_LEFT);
@@ -3162,7 +3176,10 @@ mod windows_impl {
                         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                         nid.uCallbackMessage = WM_TRAY;
                         nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
-                        let tip = "Computer Mirror AI (F9 음성 / Ctrl+Shift+Space 명령창)";
+                        let tip = crate::i18n::tr(
+                            "Computer Mirror AI (F9 Voice / Ctrl+Shift+Space Command Bar)",
+                            "Computer Mirror AI (F9 음성 / Ctrl+Shift+Space 명령창)",
+                        );
                         for (i, ch) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
                             nid.szTip[i] = ch;
                         }
@@ -3256,7 +3273,10 @@ mod windows_impl {
                     );
                     if !cmd_edit.is_null() {
                         SendMessageW(cmd_edit, WM_SETFONT, cmd_font as WPARAM, 1);
-                        let cue = to_wide("명령을 입력하고 Enter… (F9 음성 · Alt+D 펜 · Esc 닫기)");
+                        let cue = to_wide(crate::i18n::tr(
+                            "Type a command and press Enter… (F9 Voice · Alt+D Pen · Esc to close)",
+                            "명령을 입력하고 Enter… (F9 음성 · Alt+D 펜 · Esc 닫기)",
+                        ));
                         SendMessageW(cmd_edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
                         let orig = SetWindowLongPtrW(
                             cmd_edit,
@@ -3283,7 +3303,7 @@ mod windows_impl {
                 let opt_hwnd = CreateWindowExW(
                     WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                     opt_cls.as_ptr(),
-                    to_wide("Computer Mirror Dive 설정").as_ptr(),
+                    to_wide(crate::i18n::tr("Computer Mirror Dive Settings", "Computer Mirror Dive 설정")).as_ptr(),
                     WS_POPUP | WS_CAPTION | WS_SYSMENU,
                     px(100), px(100), px(446), px(432),
                     null_mut(), null_mut(), hinst, null(),
@@ -3347,43 +3367,43 @@ mod windows_impl {
                         SendMessageW(c, WM_SETFONT, opt_font as WPARAM, 1);
                     };
 
-                    mk_lbl("AI 엔진 프리셋", 16, 16, 110, 22, false);
+                    mk_lbl(crate::i18n::tr("AI Engine Preset", "AI 엔진 프리셋"), 16, 16, 110, 22, false);
                     mk_combo(OPT_PRESET, 132, 12, 286, 140);
 
                     mk_lbl("LLM API URL", 16, 48, 110, 22, false);
                     mk_edit(OPT_URL, 132, 44, 286, 24, 0);
 
-                    mk_lbl("모델 이름", 16, 80, 110, 22, false);
+                    mk_lbl(crate::i18n::tr("Model Name", "모델 이름"), 16, 80, 110, 22, false);
                     mk_edit(OPT_MODEL, 132, 76, 286, 24, 0);
 
-                    mk_lbl("사고 예산", 16, 112, 110, 22, false);
+                    mk_lbl(crate::i18n::tr("Thinking Budget", "사고 예산"), 16, 112, 110, 22, false);
                     let h_bud = mk_combo(OPT_BUDGET, 132, 108, 286, 140);
-                    for &(_, _, label) in BUDGET_CHOICES {
-                        SendMessageW(h_bud, CB_ADDSTRING, 0, to_wide(label).as_ptr() as LPARAM);
+                    for &(_, _, label_en, label_ko) in BUDGET_CHOICES {
+                        SendMessageW(h_bud, CB_ADDSTRING, 0, to_wide(crate::i18n::tr(label_en, label_ko)).as_ptr() as LPARAM);
                     }
 
-                    mk_lbl("화면 해상도", 16, 144, 110, 22, false);
+                    mk_lbl(crate::i18n::tr("Capture Width", "화면 해상도"), 16, 144, 110, 22, false);
                     let h_res = mk_combo(OPT_RES, 132, 140, 160, 120);
-                    for &(_, label) in RES_CHOICES {
-                        SendMessageW(h_res, CB_ADDSTRING, 0, to_wide(label).as_ptr() as LPARAM);
+                    for &(_, label_en, label_ko) in RES_CHOICES {
+                        SendMessageW(h_res, CB_ADDSTRING, 0, to_wide(crate::i18n::tr(label_en, label_ko)).as_ptr() as LPARAM);
                     }
                     mk_lbl("VAD(ms)", 300, 144, 56, 22, false);
                     mk_edit(OPT_VAD_MS, 358, 140, 60, 24, ES_NUMBER as u32);
 
-                    mk_chk(OPT_ALWAYS_VISION, "항상 화면 보고 판단 (Always-Vision)", 16, 178, 380);
-                    mk_chk(OPT_SOM, "UI 번호표 오버레이 (Set-of-Mark)", 16, 204, 380);
-                    mk_chk(OPT_OWNER_ONLY, "내 목소리 화자 잠금 (CAM++)", 16, 230, 380);
-                    mk_chk(OPT_TTS, "자연음성 응답 (TTS · 기본 꺼짐)", 16, 256, 380);
+                    mk_chk(OPT_ALWAYS_VISION, crate::i18n::tr("Always capture screen (Always-Vision)", "항상 화면 보고 판단 (Always-Vision)"), 16, 178, 380);
+                    mk_chk(OPT_SOM, crate::i18n::tr("UI number tags overlay (Set-of-Mark)", "UI 번호표 오버레이 (Set-of-Mark)"), 16, 204, 380);
+                    mk_chk(OPT_OWNER_ONLY, crate::i18n::tr("Owner voiceprint lock (CAM++)", "내 목소리 화자 잠금 (CAM++)"), 16, 230, 380);
+                    mk_chk(OPT_TTS, crate::i18n::tr("Spoken voice reply (TTS · Off by default)", "자연음성 응답 (TTS · 기본 꺼짐)"), 16, 256, 380);
 
-                    mk_lbl("빠른 작업", 16, 288, 120, 18, true);
-                    mk_btn(OPT_BTN_CMD, "명령 입력", 16, 310, 96, 28);
-                    mk_btn(OPT_BTN_PEN, "빨간 펜", 118, 310, 96, 28);
-                    mk_btn(OPT_BTN_LAUNCHER, "컴퓨터 선택", 220, 310, 96, 28);
-                    mk_btn(OPT_BTN_CENTER, "중앙 복귀", 322, 310, 96, 28);
+                    mk_lbl(crate::i18n::tr("Quick Actions", "빠른 작업"), 16, 288, 120, 18, true);
+                    mk_btn(OPT_BTN_CMD, crate::i18n::tr("Command", "명령 입력"), 16, 310, 96, 28);
+                    mk_btn(OPT_BTN_PEN, crate::i18n::tr("Red Pen", "빨간 펜"), 118, 310, 96, 28);
+                    mk_btn(OPT_BTN_LAUNCHER, crate::i18n::tr("Computers", "컴퓨터 선택"), 220, 310, 96, 28);
+                    mk_btn(OPT_BTN_CENTER, crate::i18n::tr("Center HUD", "중앙 복귀"), 322, 310, 96, 28);
 
-                    mk_btn(OPT_BTN_SAVE, "적용 및 저장", 16, 352, 196, 32);
-                    mk_btn(OPT_BTN_CLOSE, "닫기", 220, 352, 96, 32);
-                    mk_btn(OPT_BTN_QUIT, "완전 종료", 322, 352, 96, 32);
+                    mk_btn(OPT_BTN_SAVE, crate::i18n::tr("Apply & Save", "적용 및 저장"), 16, 352, 196, 32);
+                    mk_btn(OPT_BTN_CLOSE, crate::i18n::tr("Close", "닫기"), 220, 352, 96, 32);
+                    mk_btn(OPT_BTN_QUIT, crate::i18n::tr("Quit", "완전 종료"), 322, 352, 96, 32);
 
                     ShowWindow(opt_hwnd, SW_HIDE);
                 }
@@ -3413,7 +3433,7 @@ mod windows_impl {
                     draw_state: None,
                     hud_state: "idle".into(),
                     hud_label: "Mirror Dive".into(),
-                    hud_detail: "클릭해서 시작".into(),
+                    hud_detail: crate::i18n::tr("Click to start", "클릭해서 시작").into(),
                     hud_level: 0.0,
                     hud_custom_pos: None,
                     hud_last_rect: (0, 0, 240, 44),

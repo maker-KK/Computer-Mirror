@@ -12,7 +12,8 @@ final class SpeechRecognizer {
     /// Smoothed normalized microphone level (0.0 ... 1.0) for authentic voice feedback.
     var audioLevel: Float = 0
 
-    @ObservationIgnored private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ko-KR"))
+    @ObservationIgnored private var recognizer: SFSpeechRecognizer?
+    @ObservationIgnored private var recognizerLocaleId = ""
     @ObservationIgnored private let audioEngine = AVAudioEngine()
     @ObservationIgnored private var request: SFSpeechAudioBufferRecognitionRequest?
     @ObservationIgnored private var task: SFSpeechRecognitionTask?
@@ -34,10 +35,11 @@ final class SpeechRecognizer {
             .trimmingCharacters(in: CharacterSet.punctuationCharacters)
             .lowercased()
         let compact = trimmed.replacingOccurrences(of: " ", with: "")
-        guard !compact.isEmpty, compact.count <= 10 else { return false }
+        guard !compact.isEmpty, compact.count <= 16 else { return false }
         let stopWords: Set<String> = [
             "마이크꺼", "마이크꺼줘", "음성꺼", "음성꺼줘", "음성종료",
-            "대기해", "대기모드", "그만", "그만해", "멈춰", "스톱", "정지", "stop",
+            "대기해", "대기모드", "그만", "그만해", "멈춰", "스톱", "정지",
+            "stop", "halt", "cancel", "mutemic", "micoff", "turnoffmic", "stoplistening",
         ]
         return stopWords.contains(compact)
     }
@@ -63,14 +65,20 @@ final class SpeechRecognizer {
             DispatchQueue.main.async {
                 guard let self else { return }
                 guard authStatus == .authorized else {
-                    self.errorMessage = "아이폰 설정에서 음성 인식 권한을 허용해 주세요."
+                    self.errorMessage = L10n.tr(
+                        "Please allow Speech Recognition permission in iPhone Settings.",
+                        "아이폰 설정에서 음성 인식 권한을 허용해 주세요."
+                    )
                     self.continuousActive = false
                     return
                 }
                 AVAudioApplication.requestRecordPermission { granted in
                     DispatchQueue.main.async {
                         guard granted else {
-                            self.errorMessage = "아이폰 설정에서 마이크 권한을 허용해 주세요."
+                            self.errorMessage = L10n.tr(
+                                "Please allow Microphone permission in iPhone Settings.",
+                                "아이폰 설정에서 마이크 권한을 허용해 주세요."
+                            )
                             self.continuousActive = false
                             return
                         }
@@ -109,8 +117,16 @@ final class SpeechRecognizer {
         onPartial: @escaping (String) -> Void
     ) {
         cleanupEngineOnly()
+        let targetLocale = L10n.speechLocaleId
+        if recognizer == nil || recognizerLocaleId != targetLocale {
+            recognizer = SFSpeechRecognizer(locale: Locale(identifier: targetLocale))
+            recognizerLocaleId = targetLocale
+        }
         guard let recognizer, recognizer.isAvailable else {
-            errorMessage = "한국어 음성 인식을 사용할 수 없습니다."
+            errorMessage = L10n.tr(
+                "Speech recognition is currently unavailable.",
+                "음성 인식을 사용할 수 없습니다."
+            )
             continuousActive = false
             return
         }
@@ -206,7 +222,10 @@ final class SpeechRecognizer {
                 }
             }
         } catch {
-            errorMessage = "음성 녹음 시작 실패: \(error.localizedDescription)"
+            errorMessage = L10n.tr(
+                "Failed to start voice recording: \(error.localizedDescription)",
+                "음성 녹음 시작 실패: \(error.localizedDescription)"
+            )
             cancel()
         }
     }
