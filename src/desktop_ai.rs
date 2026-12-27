@@ -4466,6 +4466,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
 
 /// Returns true when a Win32 extended window style marks an overlay/tool/non-activating window
 /// (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`).
+#[cfg(any(windows, test))]
 pub(crate) fn is_ignored_ex_style(ex_style: u32) -> bool {
     const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
