@@ -24,6 +24,21 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $repoRoot
 
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    $cargoBins = @()
+    if ($env:CARGO_HOME) { $cargoBins += (Join-Path $env:CARGO_HOME 'bin') }
+    if ($env:USERPROFILE) { $cargoBins += (Join-Path $env:USERPROFILE '.cargo\bin') }
+    foreach ($dir in $cargoBins) {
+        if (Test-Path (Join-Path $dir 'cargo.exe')) {
+            $env:PATH = "$dir;$env:PATH"
+            break
+        }
+    }
+}
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    throw "cargo.exe was not found in PATH or $env:USERPROFILE\.cargo\bin. Please install Rust (rustup) or add .cargo\bin to PATH."
+}
+
 if (-not $Version) {
     $cargoToml = Get-Content (Join-Path $repoRoot 'Cargo.toml') -Raw
     if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
@@ -46,8 +61,6 @@ $archLabel = if ($Arch -eq 'native') {
 }
 
 $dest = Join-Path $repoRoot "dist\Computer-Mirror-Windows-$archLabel"
-if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
-New-Item -ItemType Directory -Force $dest | Out-Null
 
 $cargoArgs = @('build', '--release', '--locked')
 if ($targetTriple) {
@@ -63,6 +76,9 @@ if ($Component -eq 'all' -or $Component -eq 'viewer') {
 Write-Host "Building Computer Mirror $Version ($archLabel, component=$Component)..."
 & cargo @cargoArgs
 if ($LASTEXITCODE -ne 0) { throw "Cargo build failed (exit code $LASTEXITCODE)" }
+
+if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+New-Item -ItemType Directory -Force $dest | Out-Null
 
 $binDir = if ($targetTriple) {
     Join-Path $repoRoot "target\$targetTriple\release"
