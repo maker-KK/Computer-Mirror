@@ -825,6 +825,28 @@ fn wait_for_pid_exit_if_requested(args: &[String]) {
     std::thread::sleep(Duration::from_millis(120));
 }
 
+fn is_mac_worker_cmdline(cmdline: &str) -> bool {
+    let trimmed = cmdline.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("--rescue-daemon")
+        || trimmed.contains("--probe-hw")
+    {
+        return false;
+    }
+    // Extract the executable path before the first CLI flag (` --...` or ` -...`),
+    // preserving spaces inside macOS `.app` bundle paths like
+    // `/Users/alice/Applications/Computer Mirror.app/Contents/MacOS/ComputerMirrorHost`.
+    let exe_part = trimmed
+        .find(" -")
+        .map(|idx| trimmed[..idx].trim())
+        .unwrap_or(trimmed);
+    let base = Path::new(exe_part)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    base == "ComputerMirrorHost" || base == "mirror-host"
+}
+
 /// Finds running macOS `ComputerMirrorHost` / `mirror-host` streaming worker PIDs,
 /// strictly excluding our own PID and any `--rescue-daemon` process.
 fn find_mac_worker_pids() -> Vec<i32> {
@@ -849,16 +871,7 @@ fn find_mac_worker_pids() -> Vec<i32> {
         if pid <= 1 || pid == self_pid {
             continue;
         }
-        let cmdline = rest.trim();
-        let first_tok = cmdline.split_whitespace().next().unwrap_or("");
-        let base = Path::new(first_tok)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if (base == "ComputerMirrorHost" || base == "mirror-host")
-            && !cmdline.contains("--rescue-daemon")
-            && !cmdline.contains("--probe-hw")
-        {
+        if is_mac_worker_cmdline(rest) {
             pids.push(pid);
         }
     }
@@ -877,6 +890,40 @@ fn mac_console_user() -> Option<String> {
     } else {
         Some(user)
     }
+}
+
+fn mac_user_uid(user: &str) -> Option<String> {
+    let out = Command::new("/usr/bin/id")
+        .args(["-u", user])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let uid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !uid.is_empty() && uid.chars().all(|c| c.is_ascii_digit()) {
+        Some(uid)
+    } else {
+        None
+    }
+}
+
+fn resolve_mac_host_bundle(exe: &Path, user: Option<&str>) -> Option<PathBuf> {
+    if let Some(bundle) = find_mac_app_bundle(exe) {
+        return Some(bundle);
+    }
+    if let Some(u) = user {
+        let user_app = PathBuf::from(format!("/Users/{u}/Applications/Computer Mirror.app"));
+        if user_app.is_dir() {
+            return Some(user_app);
+        }
+    }
+    let sys_app = PathBuf::from("/Applications/Computer Mirror.app");
+    if sys_app.is_dir() {
+        return Some(sys_app);
+    }
+    None
 }
 
 fn mac_cmd_ok(prog: &str, args: &[&str]) -> bool {
@@ -934,7 +981,7 @@ impl RescueBackend for MacRescueBackend {
         true
     }
 
-    fn restart_host(&self, _cfg: &AppConfig) -> Result<String, String> {
+    fn restart_host(&self, cfg: &AppConfig) -> Result<String, String> {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
         if self.is_supervisor {
             for pid in find_mac_worker_pids() {
@@ -948,13 +995,25 @@ impl RescueBackend for MacRescueBackend {
                     let _ = kill(pid, 9);
                 }
             }
-            if let Some(bundle) = find_mac_app_bundle(&exe) {
+            let target_user = if !cfg.rescue_host_user.trim().is_empty() {
+                Some(cfg.rescue_host_user.trim().to_owned())
+            } else {
+                mac_console_user()
+            };
+            if let Some(bundle) = resolve_mac_host_bundle(&exe, target_user.as_deref()) {
                 let mut cmd = if mac_is_root() {
-                    if let Some(user) = mac_console_user() {
-                        let mut c = Command::new("/usr/bin/sudo");
-                        c.args(["-u", &user, "/usr/bin/open"]);
-                        c.arg(&bundle);
-                        c
+                    if let Some(ref user) = target_user {
+                        if let Some(uid) = mac_user_uid(user) {
+                            let mut c = Command::new("/bin/launchctl");
+                            c.args(["asuser", &uid, "/usr/bin/sudo", "-u", user, "/usr/bin/open"]);
+                            c.arg(&bundle);
+                            c
+                        } else {
+                            let mut c = Command::new("/usr/bin/sudo");
+                            c.args(["-u", user, "/usr/bin/open"]);
+                            c.arg(&bundle);
+                            c
+                        }
                     } else {
                         let mut c = Command::new("/usr/bin/open");
                         c.arg(&bundle);
@@ -972,7 +1031,7 @@ impl RescueBackend for MacRescueBackend {
                     .map_err(|e| format!("Failed to relaunch {}: {e}", bundle.display()))?;
                 return Ok(format!("Relaunched {}", bundle.display()));
             }
-            return Err("Stopped worker; relaunch Computer Mirror.app via LaunchAgent".into());
+            return Err("Stopped worker; Computer Mirror.app not found to relaunch".into());
         }
 
         let orig_args: Vec<String> = std::env::args().skip(1).collect();
@@ -1914,5 +1973,25 @@ mod tests {
         assert_eq!(codec_choice_to_id(CodecChoice::H264), VideoCodec::H264 as u8);
         assert_eq!(codec_choice_to_id(CodecChoice::Hevc), VideoCodec::Hevc as u8);
         assert_eq!(codec_choice_to_id(CodecChoice::Auto), VideoCodec::Hevc as u8);
+    }
+
+    #[test]
+    fn detects_mac_worker_cmdline_with_spaces_in_app_bundle_path() {
+        assert!(is_mac_worker_cmdline(
+            "/Users/alice/Applications/Computer Mirror.app/Contents/MacOS/ComputerMirrorHost"
+        ));
+        assert!(is_mac_worker_cmdline(
+            "/Applications/Computer Mirror.app/Contents/MacOS/ComputerMirrorHost --fps 60"
+        ));
+        assert!(is_mac_worker_cmdline("/usr/local/bin/mirror-host --bind 0.0.0.0"));
+        assert!(!is_mac_worker_cmdline(
+            "/usr/local/bin/ComputerMirrorHost --rescue-daemon --config /etc/computer-mirror/computer-mirror.toml"
+        ));
+        assert!(!is_mac_worker_cmdline(
+            "/Users/alice/Applications/Computer Mirror.app/Contents/MacOS/ComputerMirrorHost --probe-hw"
+        ));
+        assert!(!is_mac_worker_cmdline(
+            "/Users/alice/Applications/Computer Mirror Viewer.app/Contents/MacOS/ComputerMirror"
+        ));
     }
 }
