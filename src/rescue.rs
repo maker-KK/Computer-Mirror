@@ -777,6 +777,53 @@ pub fn spawn_rescue_server<B: RescueBackend>(
     })
 }
 
+/// Spawns the Rescue UDP server in a background thread, retrying `UdpSocket::bind` until the
+/// interface/port becomes available or `stop` is signaled. Use this for boot-time system services
+/// (such as Windows `ComputerMirrorService`) so transient boot/restart bind races never leave
+/// Out-of-Band Rescue permanently disabled.
+pub fn spawn_rescue_server_with_retry<B: RescueBackend>(
+    initial_cfg: AppConfig,
+    overrides: RescueConfigOverrides,
+    backend: Arc<B>,
+    external_stop: Option<Arc<AtomicBool>>,
+) -> io::Result<RescueServerHandle> {
+    let mut effective_cfg = initial_cfg.clone();
+    overrides.apply(&mut effective_cfg);
+    let bind_addr = (effective_cfg.bind_ip, effective_cfg.rescue_port);
+    let stop = external_stop.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let thread_stop = stop.clone();
+
+    let join = std::thread::Builder::new()
+        .name("cm-rescue-srv".into())
+        .spawn(move || {
+            let sock =
+                match bind_udp_with_retry_simple(bind_addr, &thread_stop, backend.as_ref()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if !thread_stop.load(Ordering::Acquire) {
+                            backend.log(&format!(
+                                "[rescue] Rescue UDP server exiting before bind: {e}"
+                            ));
+                        }
+                        return;
+                    }
+                };
+            if let Err(e) = sock.set_read_timeout(Some(Duration::from_millis(200))) {
+                backend.log(&format!(
+                    "[rescue] Failed to set read timeout on UDP socket: {e}"
+                ));
+                return;
+            }
+            run_rescue_loop(sock, initial_cfg, overrides, backend, thread_stop);
+        })?;
+
+    Ok(RescueServerHandle {
+        stop,
+        local_addr: SocketAddr::from(bind_addr),
+        join: Some(join),
+    })
+}
+
 /// Runs the Rescue UDP server loop synchronously on the current thread until `stop` is signaled.
 pub fn run_rescue_server_blocking<B: RescueBackend>(
     initial_cfg: AppConfig,
@@ -816,7 +863,15 @@ fn bind_udp_with_retry_simple(
                         addr.0, addr.1
                     ));
                 }
-                std::thread::sleep(Duration::from_secs(1));
+                for _ in 0..5 {
+                    if stop.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Rescue server stop requested while binding UDP socket",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
             }
         }
     }
@@ -1096,6 +1151,7 @@ pub fn send_rescue_request(
     let slice = (timeout / attempts).clamp(Duration::from_millis(100), Duration::from_millis(900));
     let mut buf = [0u8; 512];
     let started = Instant::now();
+    let mut saw_port_unreachable = false;
 
     for attempt in 0..attempts {
         if attempt > 0 && Instant::now() >= total_deadline {
@@ -1121,9 +1177,22 @@ pub fn send_rescue_request(
                 Err(e)
                     if matches!(
                         e.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::ConnectionReset
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    saw_port_unreachable = true;
+                    // Brief pause before retrying in case the host Rescue daemon is mid-restart.
+                    let pause = Duration::from_millis(80)
+                        .min(total_deadline.saturating_duration_since(Instant::now()));
+                    if !pause.is_zero() {
+                        std::thread::sleep(pause);
+                    }
+                    break;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
                     break;
@@ -1133,13 +1202,26 @@ pub fn send_rescue_request(
         }
     }
 
+    if saw_port_unreachable {
+        let refused_msg = if is_korean() {
+            format!(
+                "호스트에 네트워크는 연결되어 있으나 Rescue 데몬이 실행 중이 아닙니다 ({host_ip}:{rescue_port} UDP).\n호스트를 최신 버전으로 업데이트하거나 Rescue 서비스(UDP {rescue_port})를 실행해 주세요."
+            )
+        } else {
+            format!(
+                "Host is reachable on the network, but no Rescue daemon is listening ({host_ip}:{rescue_port} UDP).\nPlease update the host to the latest version or ensure the Rescue service is running on UDP {rescue_port}."
+            )
+        };
+        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, refused_msg));
+    }
+
     let timeout_msg = if is_korean() {
         format!(
-            "Rescue 데몬 응답 없음 ({host_ip}:{rescue_port} UDP)\n호스트에 Rescue 서비스가 실행 중인지 또는 방화벽(UDP {rescue_port})을 확인해 주세요."
+            "Rescue 데몬 응답 없음 ({host_ip}:{rescue_port} UDP)\n대상 PC가 전원 꺼짐·절전·Tailscale/네트워크 오프라인 상태이거나, 방화벽(UDP {rescue_port}) 차단 또는 Rescue 서비스 미실행 상태입니다.\n(OS/네트워크가 꺼져 있거나 완전히 멈춘 경우 소프트웨어 원격 복구 패킷이 도달할 수 없습니다.)"
         )
     } else {
         format!(
-            "No response from Rescue daemon ({host_ip}:{rescue_port} UDP)\nPlease check that the Rescue service is running on the host and UDP {rescue_port} is allowed by the firewall."
+            "No response from Rescue daemon ({host_ip}:{rescue_port} UDP)\nThe target PC may be powered off, asleep, or offline on Tailscale/LAN, or UDP {rescue_port} may be blocked by a firewall.\n(Software remote rescue cannot reach a host whose OS or network stack is offline.)"
         )
     };
     Err(io::Error::new(io::ErrorKind::TimedOut, timeout_msg))
@@ -1546,5 +1628,77 @@ mod tests {
         assert!(backend.last_force.load(Ordering::SeqCst));
 
         handle.stop();
+    }
+
+    #[test]
+    fn spawn_rescue_server_with_retry_recovers_after_port_release() {
+        let blocker = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind blocker");
+        let port = blocker.local_addr().unwrap().port();
+
+        let backend = Arc::new(MockBackend::new(true, true));
+        let mut cfg = AppConfig::default();
+        cfg.bind_ip = Ipv4Addr::LOCALHOST;
+        cfg.rescue_port = port;
+        cfg.auth_psk = "retry-secret".into();
+        cfg.allow_remote_rescue = true;
+
+        let overrides = RescueConfigOverrides {
+            bind_ip: Some(Ipv4Addr::LOCALHOST),
+            rescue_port: Some(port),
+            loopback_only: true,
+            ..Default::default()
+        };
+
+        let mut handle =
+            spawn_rescue_server_with_retry(cfg, overrides, backend, None).expect("spawn retry");
+
+        // Keep port occupied briefly so the first bind attempt fails, then release it.
+        std::thread::sleep(Duration::from_millis(180));
+        drop(blocker);
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut ok_resp = None;
+        while Instant::now() < deadline {
+            if let Ok((resp, _)) = send_rescue_request(
+                Ipv4Addr::LOCALHOST,
+                port,
+                RescueOp::StatusPing,
+                "retry-secret",
+                Duration::from_millis(300),
+            ) {
+                ok_resp = Some(resp);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+
+        let resp = ok_resp.expect("retry rescue server should bind after port release");
+        assert_eq!(resp.status, RescueStatus::Ok);
+        handle.stop();
+    }
+
+    #[test]
+    fn send_rescue_request_reports_clear_error_on_closed_port() {
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("ephemeral port");
+        let closed_port = sock.local_addr().unwrap().port();
+        drop(sock);
+
+        let err = send_rescue_request(
+            Ipv4Addr::LOCALHOST,
+            closed_port,
+            RescueOp::StatusPing,
+            "",
+            Duration::from_millis(300),
+        )
+        .expect_err("closed port must error");
+        assert!(matches!(
+            err.kind(),
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+        ));
+        let text = err.to_string();
+        assert!(
+            text.contains(&closed_port.to_string()),
+            "error message should include port {closed_port}: {text}"
+        );
     }
 }

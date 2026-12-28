@@ -38,6 +38,8 @@ if ($LASTEXITCODE -ne 0) {
     throw "sc.exe delete failed (code=$LASTEXITCODE)"
 }
 Remove-NetFirewallRule -DisplayName 'Computer Mirror v2 Host UDP' -ErrorAction SilentlyContinue
+Remove-NetFirewallRule -DisplayName 'Computer Mirror v2 Host UDP (Tailscale)' -ErrorAction SilentlyContinue
 Remove-NetFirewallRule -DisplayName 'Computer Mirror v2 Host TCP File' -ErrorAction SilentlyContinue
+Remove-NetFirewallRule -DisplayName 'Computer Mirror v2 Host TCP File (Tailscale)' -ErrorAction SilentlyContinue
 
 Write-Host "ComputerMirrorService removed. (Logs and config remain in C:\ProgramData\ComputerMirror.)" -ForegroundColor Green

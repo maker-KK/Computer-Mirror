@@ -86,6 +86,7 @@ enum PendingUiAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostBadge {
+    Checking,
     Offline,
     Online(u32),
     RescueOnly(u32),
@@ -461,14 +462,25 @@ unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT, state: &LauncherState) {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
-        HostBadge::Offline => {
+        HostBadge::Checking => {
             c.panel((256, 12, 80, 22), 0xf1f3f5, 0xd8dee4, 11);
             c.label_aligned(
-                tr("Offline", "대기 중"),
+                tr("Checking", "확인 중"),
                 (256, 12, 80, 22),
                 11,
                 400,
                 0x6c7a89,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        HostBadge::Offline => {
+            c.panel((256, 12, 80, 22), 0xf5f5f5, 0xd8dee4, 11);
+            c.label_aligned(
+                tr("Offline", "오프라인"),
+                (256, 12, 80, 22),
+                11,
+                600,
+                0x868e96,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
@@ -1493,7 +1505,7 @@ fn run_launcher_once(cfg: &mut AppConfig, cfg_path: Option<&Path>) -> LauncherEx
         let state = Arc::new(LauncherState {
             targets: visible_targets.clone(),
             total_target_count: remote_indices.len(),
-            pings: Mutex::new(vec![HostBadge::Offline; visible_count]),
+            pings: Mutex::new(vec![HostBadge::Checking; visible_count]),
             choice: AtomicI32::new(-1),
             pending_action: Mutex::new(None),
             closed: AtomicBool::new(false),

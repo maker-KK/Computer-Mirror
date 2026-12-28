@@ -16,8 +16,8 @@
 use crate::auth::unix_timestamp_secs;
 use crate::config::AppConfig;
 use crate::rescue::{
-    run_rescue_server_blocking, spawn_rescue_server, RescueBackend, RescueConfigOverrides,
-    RescueOsKind, RescueServerHandle, WorkerHealthSnapshot,
+    run_rescue_server_blocking, spawn_rescue_server, spawn_rescue_server_with_retry,
+    RescueBackend, RescueConfigOverrides, RescueOsKind, RescueServerHandle, WorkerHealthSnapshot,
 };
 use crate::win_host_ui::host_log;
 use std::ffi::c_void;
@@ -716,7 +716,15 @@ fn resolve_service_config_path(args: &[String]) -> Option<PathBuf> {
     if pd.exists() {
         return Some(pd);
     }
-    None
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("computer-mirror.toml");
+            if beside.exists() {
+                return Some(beside);
+            }
+        }
+    }
+    Some(pd)
 }
 
 /// Optional in-process Rescue fallback when `ComputerMirrorHost.exe` runs in user-tray mode
@@ -991,7 +999,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         ..Default::default()
     };
     let rescue_stop = Arc::new(AtomicBool::new(false));
-    let mut rescue_server = match spawn_rescue_server(
+    let mut rescue_server = match spawn_rescue_server_with_retry(
         svc_cfg,
         rescue_overrides,
         rescue_backend,

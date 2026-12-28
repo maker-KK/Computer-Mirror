@@ -151,7 +151,7 @@ if ($null -eq $curSas) {
     Write-Host "  Kept existing SoftwareSASGeneration = $curSas"
 }
 
-Write-Host "[4/6] Configuring Windows Firewall rules (UDP 48760/48761/48763 + TCP 48762, Profile=$FirewallProfile)..."
+Write-Host "[4/6] Configuring Windows Firewall rules (UDP 48760/48761/48763 + TCP 48762, Profile=$FirewallProfile + Tailscale CGNAT)..."
 $fwProfiles = $FirewallProfile -split ','
 $fwName = 'Computer Mirror v2 Host UDP'
 if (Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue) {
@@ -159,12 +159,24 @@ if (Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue) {
 }
 New-NetFirewallRule -DisplayName $fwName -Direction Inbound -Protocol UDP -LocalPort 48760,48761,48763 -Program $InstalledExe -Action Allow -Profile $fwProfiles | Out-Null
 
+$fwTsUdpName = 'Computer Mirror v2 Host UDP (Tailscale)'
+if (Get-NetFirewallRule -DisplayName $fwTsUdpName -ErrorAction SilentlyContinue) {
+    Remove-NetFirewallRule -DisplayName $fwTsUdpName -ErrorAction SilentlyContinue
+}
+New-NetFirewallRule -DisplayName $fwTsUdpName -Direction Inbound -Protocol UDP -LocalPort 48760,48761,48763 -RemoteAddress 100.64.0.0/10 -Program $InstalledExe -Action Allow -Profile Any | Out-Null
+
 $fwTcpName = 'Computer Mirror v2 Host TCP File'
 if (Get-NetFirewallRule -DisplayName $fwTcpName -ErrorAction SilentlyContinue) {
     Remove-NetFirewallRule -DisplayName $fwTcpName -ErrorAction SilentlyContinue
 }
 New-NetFirewallRule -DisplayName $fwTcpName -Direction Inbound -Protocol TCP -LocalPort 48762 -Program $InstalledExe -Action Allow -Profile $fwProfiles | Out-Null
-Write-Host "  Registered inbound firewall rules (UDP 48760/48761/48763, TCP 48762 -> $InstalledExe, Profile=$FirewallProfile)"
+
+$fwTsTcpName = 'Computer Mirror v2 Host TCP File (Tailscale)'
+if (Get-NetFirewallRule -DisplayName $fwTsTcpName -ErrorAction SilentlyContinue) {
+    Remove-NetFirewallRule -DisplayName $fwTsTcpName -ErrorAction SilentlyContinue
+}
+New-NetFirewallRule -DisplayName $fwTsTcpName -Direction Inbound -Protocol TCP -LocalPort 48762 -RemoteAddress 100.64.0.0/10 -Program $InstalledExe -Action Allow -Profile Any | Out-Null
+Write-Host "  Registered inbound firewall rules (UDP 48760/48761/48763, TCP 48762 -> $InstalledExe, Profile=$FirewallProfile + Tailscale 100.64.0.0/10)"
 
 Write-Host "[5/6] Registering and starting Windows SYSTEM service..."
 $binPath = "`"$InstalledExe`" --service"
