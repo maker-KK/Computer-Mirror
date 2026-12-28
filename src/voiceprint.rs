@@ -6,8 +6,8 @@
 //! - First 2 confirmed real commands auto-learn & L2-normalize the owner's voiceprint (zero setup!).
 //! - 3-zone cosine similarity gate:
 //!   - `score >= 0.48`          -> `"owner"` (pass + gentle EMA adaptation when `>= 0.45`)
-//!   - `0.30 <= score < 0.48`   -> `"uncertain"` (pass with warning note, never rigidly locks out owner)
-//!   - `score < 0.30`           -> `"stranger"` (blocked locally in ~25-50ms before ASR call!)
+//!   - `0.40 <= score < 0.48`   -> `"uncertain"` (pass with warning note, never rigidly locks out owner)
+//!   - `score < 0.40`           -> `"stranger"` (blocked locally in ~25-50ms before ASR call!)
 //! - Uses persistent `scripts/voiceprint_worker.py` + `3dspeaker_campplus.onnx` when available,
 //!   falling back cleanly to a pure-Rust 32-dim spectral/energy/ZCR fingerprint with zero deps.
 
@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 pub const OWNER_THRESHOLD: f32 = 0.48;
-pub const STRANGER_THRESHOLD: f32 = 0.30;
+pub const STRANGER_THRESHOLD: f32 = 0.40;
 pub const EMA_MIN_SCORE: f32 = 0.45;
 pub const SHORT_BYPASS_BYTES: usize = 17_600; // 0.55s at 16 kHz mono PCM16 LE
 
@@ -696,6 +696,26 @@ mod tests {
         let (z_str, sc_str, p_str) = vp.evaluate_and_confirm_vec(stranger, false);
         assert_eq!(z_str, "stranger");
         assert!(!p_str && sc_str.unwrap() < 0.30);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tightened_threshold_blocks_similar_stranger_below_0_40() {
+        let path = temp_profile("tight-stranger");
+        let _ = fs::remove_file(&path);
+        let vp = AdaptiveVoiceprintLock::new(path.clone(), true);
+
+        let owner = vec![1.0, 0.0, 0.0, 0.0];
+        assert_eq!(vp.evaluate_and_confirm_vec(owner.clone(), true).0, "uncalibrated");
+        assert_eq!(vp.evaluate_and_confirm_vec(owner, true).0, "uncalibrated");
+
+        // Similar-tone bystander (~0.35 cosine) must be blocked as stranger under 0.40 threshold
+        let bystander = vec![0.35, 0.9367, 0.0, 0.0];
+        let (z, sc, pass) = vp.evaluate_and_confirm_vec(bystander, false);
+        assert_eq!(z, "stranger");
+        assert!(!pass);
+        assert!(sc.unwrap() > 0.30 && sc.unwrap() < STRANGER_THRESHOLD);
 
         let _ = fs::remove_file(&path);
     }

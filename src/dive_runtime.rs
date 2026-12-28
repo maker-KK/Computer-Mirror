@@ -1051,15 +1051,34 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
             }
             let endpoint = app.vision.cfg.lock().unwrap().asr_endpoint.clone();
             match transcribe_pcm16_via_zgx_asr(&endpoint, &req.body, &lang) {
-                Ok((text, ms)) => write_json_response(
-                    &mut stream,
-                    "200 OK",
-                    &format!(
-                        "{{\"ok\":true,\"text\":\"{}\",\"ms\":{ms},\"engine\":\"qwen3-asr\",{}}}",
-                        json_escape(&text),
-                        vp.to_json_fields()
-                    ),
-                ),
+                Ok((text, ms)) => {
+                    if should_drop_short_bypass_utterance(&vp.zone, &text) {
+                        return write_json_response(
+                            &mut stream,
+                            "200 OK",
+                            &format!(
+                                "{{\"ok\":true,\"text\":\"\",\"blocked_by_voiceprint\":true,\"short_non_stop\":true,\"ms\":{ms},{}}}",
+                                vp.to_json_fields()
+                            ),
+                        );
+                    }
+                    let engine_tag = if endpoint.contains(":17495") {
+                        "tinyasr"
+                    } else if endpoint.starts_with("http://") {
+                        "local-stt"
+                    } else {
+                        "qwen3-asr"
+                    };
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &format!(
+                            "{{\"ok\":true,\"text\":\"{}\",\"ms\":{ms},\"engine\":\"{engine_tag}\",{}}}",
+                            json_escape(&text),
+                            vp.to_json_fields()
+                        ),
+                    )
+                }
                 Err(e) => write_json_response(
                     &mut stream,
                     "503 Service Unavailable",
@@ -2316,6 +2335,34 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
     }
 }
 
+/// Short utterances (`< 0.55s`) bypass speaker verification ONLY so emergency stop commands
+/// ("멈춰!", "스톱", "stop", "cancel") never lag. Any other short filler or bystander syllable
+/// (e.g. "네", "어", "음") must be dropped rather than firing an AI command.
+fn should_drop_short_bypass_utterance(vp_zone: &str, text: &str) -> bool {
+    if vp_zone != "short_bypass" {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    !matches!(classify_duplex_intent(trimmed), DuplexIntent::Stop)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn asr_hud_label(endpoint: &str) -> &'static str {
+    let ep = endpoint.trim().to_ascii_lowercase();
+    if ep.contains(":17495") || ep.contains("tinyasr") {
+        crate::i18n::tr("Local TinyASR", "로컬 TinyASR")
+    } else if ep.contains(":17493") || ep.contains("whisper") {
+        crate::i18n::tr("Local Whisper", "로컬 Whisper")
+    } else if ep.starts_with("http://127.0.0.1") || ep.starts_with("http://localhost") {
+        crate::i18n::tr("Local STT", "로컬 음성인식")
+    } else {
+        crate::i18n::tr("Remote ASR", "원격 음성인식")
+    }
+}
+
 fn submit_native_command(app: &Arc<DesktopAppState>, raw_prompt: String, utt_id: &str) {
     let prompt = raw_prompt.trim().to_owned();
     if prompt.is_empty() {
@@ -3199,10 +3246,11 @@ fn start_dive_runtime_core(
                             return;
                         }
                         if is_speech {
+                            let ep = mic_app.vision.cfg.lock().unwrap().asr_endpoint.clone();
                             mic_app.update_hud(
                                 "speech",
                                 crate::i18n::tr("Hearing speech…", "말씀 듣는 중…"),
-                                crate::i18n::tr("Local Whisper", "로컬 Whisper"),
+                                asr_hud_label(&ep),
                                 level,
                                 true,
                             );
@@ -3222,6 +3270,10 @@ fn start_dive_runtime_core(
                             }
                             a.transcribing.store(true, Ordering::Release);
                             let vp = a.voiceprint.evaluate_pcm16(&pcm16);
+                            let vp_score_str = vp
+                                .score
+                                .map(|s| format!("{s:.3}"))
+                                .unwrap_or_else(|| "none".into());
                             if !a.mic_armed.load(Ordering::Acquire)
                                 || a.cancel_epoch.load(Ordering::Acquire) != my_epoch
                             {
@@ -3230,7 +3282,13 @@ fn start_dive_runtime_core(
                             }
                             if !vp.pass {
                                 a.transcribing.store(false, Ordering::Release);
-                                append_dive_trace("ASR_BLOCK", "voiceprint rejected utterance");
+                                append_dive_trace(
+                                    "ASR_BLOCK",
+                                    &format!(
+                                        "voiceprint rejected zone={} score={} engine={} ms={}",
+                                        vp.zone, vp_score_str, vp.engine, vp.ms
+                                    ),
+                                );
                                 a.update_hud(
                                     "blocked",
                                     crate::i18n::tr("Other voice blocked", "다른 목소리 차단"),
@@ -3246,14 +3304,14 @@ fn start_dive_runtime_core(
                                 }
                                 return;
                             }
+                            let ep = a.vision.cfg.lock().unwrap().asr_endpoint.clone();
                             a.update_hud(
                                 "transcribing",
                                 crate::i18n::tr("Transcribing…", "음성 인식 중…"),
-                                crate::i18n::tr("Local Whisper", "로컬 Whisper"),
+                                asr_hud_label(&ep),
                                 0.25,
                                 true,
                             );
-                            let ep = a.vision.cfg.lock().unwrap().asr_endpoint.clone();
                             let asr_res = transcribe_pcm16_via_zgx_asr(
                                 &ep,
                                 &pcm16,
@@ -3266,11 +3324,27 @@ fn start_dive_runtime_core(
                                 return;
                             }
                             match asr_res {
-                                Ok((text, _ms)) => {
+                                Ok((text, ms)) => {
                                     let trimmed = text.trim().to_owned();
+                                    if should_drop_short_bypass_utterance(&vp.zone, &trimmed) {
+                                        append_dive_trace(
+                                            "ASR_SHORT_IGNORE",
+                                            &format!(
+                                                "dropped short non-stop heard=\"{trimmed}\" asr_ms={ms} engine={}",
+                                                vp.engine
+                                            ),
+                                        );
+                                        if !a.running.load(Ordering::Acquire) {
+                                            a.sync_idle_hud();
+                                        }
+                                        return;
+                                    }
                                     append_dive_trace(
                                         "ASR",
-                                        &format!("heard=\"{trimmed}\" vp_pass={}", vp.pass),
+                                        &format!(
+                                            "heard=\"{trimmed}\" vp_pass={} zone={} score={} engine={} asr_ms={ms}",
+                                            vp.pass, vp.zone, vp_score_str, vp.engine
+                                        ),
                                     );
                                     if trimmed.is_empty() {
                                         if !a.running.load(Ordering::Acquire) {
@@ -3345,9 +3419,9 @@ fn start_dive_runtime_core(
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_rect_to_work_area, compute_edge_dock_dips, extract_named_app_in_task,
-        is_tab_or_dismiss_close_action, is_window_close_action, task_allows_bulk_close,
-        task_wants_new_window,
+        asr_hud_label, clamp_rect_to_work_area, compute_edge_dock_dips, extract_named_app_in_task,
+        is_tab_or_dismiss_close_action, is_window_close_action, should_drop_short_bypass_utterance,
+        task_allows_bulk_close, task_wants_new_window,
     };
     use crate::mobile_ai::ParsedAiAction;
 
@@ -3421,5 +3495,26 @@ mod tests {
         assert!(!task_wants_new_window("메모장 켜서 이어 써줘"));
         assert!(task_allows_bulk_close("열린 창 다 닫아줘"));
         assert!(!task_allows_bulk_close("지금 띄워놓은 창 닫아줘"));
+    }
+
+    #[test]
+    fn short_bypass_only_allows_emergency_stop_words() {
+        assert!(should_drop_short_bypass_utterance("short_bypass", "네"));
+        assert!(should_drop_short_bypass_utterance("short_bypass", "음"));
+        assert!(should_drop_short_bypass_utterance("short_bypass", "어"));
+        assert!(should_drop_short_bypass_utterance("short_bypass", "   "));
+        assert!(!should_drop_short_bypass_utterance("short_bypass", "멈춰!"));
+        assert!(!should_drop_short_bypass_utterance("short_bypass", "스톱"));
+        assert!(!should_drop_short_bypass_utterance("short_bypass", "취소해"));
+        assert!(!should_drop_short_bypass_utterance("short_bypass", "stop"));
+        assert!(!should_drop_short_bypass_utterance("owner", "네"));
+        assert!(!should_drop_short_bypass_utterance("disabled", "음"));
+    }
+
+    #[test]
+    fn asr_hud_label_distinguishes_tinyasr_whisper_and_remote() {
+        assert!(asr_hud_label("http://127.0.0.1:17495/v1/audio/transcriptions").contains("TinyASR"));
+        assert!(asr_hud_label("http://127.0.0.1:17493/v1/audio/transcriptions").contains("Whisper"));
+        assert!(!asr_hud_label("100.90.48.42:8765").contains("Whisper"));
     }
 }

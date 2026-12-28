@@ -1536,7 +1536,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reb.status, RescueStatus::Ok);
-        std::thread::sleep(Duration::from_millis(320));
+        let deadline = std::time::Instant::now() + Duration::from_millis(2000);
+        while backend.reboot_calls.load(Ordering::SeqCst) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert_eq!(backend.reboot_calls.load(Ordering::SeqCst), 1);
         assert!(backend.last_force.load(Ordering::SeqCst));
 
