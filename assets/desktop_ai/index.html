@@ -1486,7 +1486,11 @@
             body: JSON.stringify(payload),
           });
           if (resp && resp.routed === 'steering') {
-            appendLog(tr('Steer', '실시간 수정'), text, tr('Applied on next step', 'Step+1 즉시 반영'));
+            appendLog(tr('Steer', '실시간 수정'), text, tr('Preempted & applied on fresh screen', '즉시 선점 · 최신 화면에 반영'));
+          } else if (resp && resp.routed === 'replace') {
+            appendLog(tr('Pivot', '작업 전환'), resp.task || text, tr('Canceled previous & pivoted', '이전 작업 취소 후 즉시 전환'));
+          } else if (resp && resp.routed === 'backchannel') {
+            setStatus(tr('Backchannel acknowledged · continuing', '추임새 무시 · 작업 계속 진행 중'), true);
           } else if (resp && resp.routed === 'queued') {
             appendLog(tr('Queued', '다음 예약'), text, tr(`Queue #${resp.queue_len || 1}`, `대기열 #${resp.queue_len || 1}`));
           }
@@ -2027,6 +2031,13 @@
             speakText(tr(`An error occurred. ${errMsg.slice(0, 60)}`, `오류가 발생했습니다. ${errMsg.slice(0, 60)}`));
           } else if (msg.type === 'ai_steering') {
             setStatus(tr(`↩ Live steering applied: "${msg.text}"`, `↩ 실시간 방향 수정 반영: "${msg.text}"`), true);
+          } else if (msg.type === 'ai_steer_preempt') {
+            appendLog(tr('Preempt', '선점 취소'), tr('Stale action discarded for voice correction', '이전 계획 폐기 · 최신 화면으로 재계획'), '', 'done');
+          } else if (msg.type === 'ai_replace') {
+            appendLog(tr('Pivot', '작업 전환'), msg.text || '', tr('Canceled previous & pivoted', '이전 작업 취소 후 즉시 전환'));
+            setStatus(tr(`🔀 Pivoting to: "${msg.text}"`, `🔀 새 작업으로 전환: "${msg.text}"`), true);
+          } else if (msg.type === 'ai_backchannel') {
+            // Non-intrusive acknowledgment; keep current execution status intact.
           } else if (msg.type === 'ai_queued') {
             setStatus(tr(`⏭ Queued next task (#${msg.queue_len || 1}): "${msg.text}"`, `⏭ 다음 작업 예약됨 (#${msg.queue_len || 1}): "${msg.text}"`), true);
           } else if (msg.type === 'ai_interrupted') {

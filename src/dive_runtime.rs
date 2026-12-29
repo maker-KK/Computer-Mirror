@@ -23,9 +23,9 @@ use crate::instant_cmd::{
     check_action_safety, try_resolve, InstantContext, InstantResolution,
 };
 use crate::mobile_ai::{
-    classify_duplex_intent, execute_action_via_viewer, is_korean_explain_request,
-    is_korean_planning_task, is_lazy_explain_reply, parse_ai_action, ChatTurn, DuplexIntent,
-    JpegTranscoder, ParsedAiAction,
+    classify_duplex_intent, execute_action_via_viewer, extract_replace_task,
+    is_korean_explain_request, is_korean_planning_task, is_lazy_explain_reply, parse_ai_action,
+    ChatTurn, DuplexIntent, JpegTranscoder, ParsedAiAction, DUPLEX_ABORT_ERR,
 };
 use crate::mobile_ws::{
     is_cross_site_request, json_escape, parse_json, read_http_request, read_ws_frame, write_http_response,
@@ -114,6 +114,69 @@ struct QueuedTask {
     dry_run: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DuplexRouteOutcome {
+    Backchannel,
+    Stop,
+    Replace(String),
+    LiveSteer,
+    QueueNext(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BargeInWaitOutcome {
+    Proceed,
+    Stopped,
+    Preempted,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+struct AsrInFlightGuard {
+    app: Arc<DesktopAppState>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl AsrInFlightGuard {
+    fn enter(app: Arc<DesktopAppState>) -> Self {
+        app.in_flight_asr.fetch_add(1, Ordering::AcqRel);
+        app.transcribing.store(true, Ordering::Release);
+        Self { app }
+    }
+}
+
+impl Drop for AsrInFlightGuard {
+    fn drop(&mut self) {
+        let prev = self.app.in_flight_asr.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            self.app.transcribing.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn is_mutating_action(act: &ParsedAiAction) -> bool {
+    !matches!(
+        act.action.as_str(),
+        "see_screen" | "inspect_ui" | "callout" | "annotate" | "done" | "finish"
+    )
+}
+
+fn format_steering_directive_block(active_steering: &[String]) -> String {
+    if active_steering.is_empty() {
+        return String::new();
+    }
+    let header = if crate::i18n::is_korean() {
+        "\n[최우선 실시간 사용자 수정 지시 — 이전 계획보다 우선 반영]"
+    } else {
+        "\n[Highest-Priority Live User Steering — Supersedes Earlier Plan]"
+    };
+    let mut out = String::from(header);
+    for s in active_steering {
+        out.push_str("\n- ");
+        out.push_str(s);
+    }
+    out
+}
+
 struct DesktopAppState {
     #[cfg_attr(not(windows), allow(dead_code))] // only used to open the optional web dashboard
     port: u16,
@@ -129,13 +192,18 @@ struct DesktopAppState {
     language: Mutex<String>,     // "auto" | "en" | "ko"
     conversation: Mutex<Vec<ChatTurn>>,
     live_steering: Mutex<Vec<String>>,
+    pending_replace: Mutex<Option<QueuedTask>>,
     turn_queue: Mutex<VecDeque<QueuedTask>>,
     pending_annotated: Mutex<Option<AnnotatedCapture>>,
     last_scroll_delta: Mutex<Option<i16>>,
     running: AtomicBool,
     stop_flag: AtomicBool,
+    step_abort_flag: AtomicBool,
     transcribing: AtomicBool,
+    voice_barge_in_speech: AtomicBool,
+    in_flight_asr: AtomicU32,
     cancel_epoch: AtomicU64,
+    steer_epoch: AtomicU64,
     mic_armed: AtomicBool,
     tts_enabled: AtomicBool,
     tts_speaking: AtomicBool,
@@ -576,28 +644,41 @@ impl DesktopAppState {
         Err(crate::i18n::tr("Invalid target mode", "대상 모드 오류").into())
     }
 
+    fn release_all_inputs(&self) {
+        #[cfg(windows)]
+        {
+            crate::desktop_ai::local_win::release_local_all();
+        }
+        if let Some(bridge) = ViewerBridgeClient::discover() {
+            bridge.release_all();
+        }
+        if let Some(ref rem) = *self.remote.lock().unwrap() {
+            rem.state.release_all();
+        }
+    }
+
     fn stop_immediately(&self) {
         self.cancel_epoch.fetch_add(1, Ordering::AcqRel);
+        self.steer_epoch.fetch_add(1, Ordering::AcqRel);
         self.stop_flag.store(true, Ordering::Release);
+        self.step_abort_flag.store(true, Ordering::Release);
         self.running.store(false, Ordering::Release);
         self.transcribing.store(false, Ordering::Release);
+        self.voice_barge_in_speech.store(false, Ordering::Release);
         self.tts_speaking.store(false, Ordering::Release);
         self.turn_queue.lock().unwrap().clear();
         self.live_steering.lock().unwrap().clear();
+        *self.pending_replace.lock().unwrap() = None;
         self.overlay.clear_hud_marquee();
         self.overlay.clear();
         self.update_hud("idle", crate::i18n::tr("Stopped", "중단됨"), "", 0.0, true);
         #[cfg(windows)]
         {
             crate::desktop_ai::local_win::stop_local_tts();
-            crate::desktop_ai::local_win::release_local_all();
         }
+        self.release_all_inputs();
         if let Some(bridge) = ViewerBridgeClient::discover() {
-            bridge.release_all();
             bridge.set_overlay("");
-        }
-        if let Some(ref rem) = *self.remote.lock().unwrap() {
-            rem.state.release_all();
         }
         let stop_msg = crate::i18n::tr(
             "Emergency stop complete (all inputs released)",
@@ -607,6 +688,211 @@ impl DesktopAppState {
             "{{\"type\":\"ai_stopped\",\"message\":\"{}\"}}",
             json_escape(stop_msg)
         ));
+    }
+
+    /// Unified 5-way Korean-first duplex router while an AI task is already running.
+    /// Guarantees that `LiveSteer` and `ReplaceTask` preempt any in-flight LLM call or
+    /// pending GUI actions via `steer_epoch` + `step_abort_flag` + `release_all_inputs()`,
+    /// while `Backchannel` ("응", "오케이", "좋아") never disrupts execution.
+    fn route_duplex_during_run(
+        &self,
+        prompt: String,
+        profile: String,
+        dry_run: bool,
+        utt_id: &str,
+    ) -> DuplexRouteOutcome {
+        match classify_duplex_intent(&prompt) {
+            DuplexIntent::Backchannel => {
+                append_dive_trace("DUPLEX_BACKCHANNEL", &prompt);
+                self.broadcast(&format!(
+                    "{{\"type\":\"ai_backchannel\",\"text\":\"{}\"}}",
+                    json_escape(&prompt)
+                ));
+                if self.running.load(Ordering::Acquire) {
+                    self.update_hud(
+                        "running",
+                        crate::i18n::tr("AI Running", "AI 실행 중"),
+                        crate::i18n::tr("Continuing…", "작업 계속 진행 중"),
+                        0.0,
+                        true,
+                    );
+                }
+                DuplexRouteOutcome::Backchannel
+            }
+            DuplexIntent::Stop => {
+                self.stop_immediately();
+                self.broadcast(&format!(
+                    "{{\"type\":\"ai_interrupted\",\"text\":\"{}\"}}",
+                    json_escape(&prompt)
+                ));
+                DuplexRouteOutcome::Stop
+            }
+            DuplexIntent::ReplaceTask => {
+                if !utt_id.is_empty() {
+                    self.voiceprint.confirm_owner(utt_id);
+                }
+                let new_task = extract_replace_task(&prompt).unwrap_or_else(|| prompt.clone());
+                self.live_steering.lock().unwrap().clear();
+                self.turn_queue.lock().unwrap().clear();
+                *self.pending_replace.lock().unwrap() = Some(QueuedTask {
+                    prompt: new_task.clone(),
+                    profile,
+                    dry_run,
+                });
+                self.step_abort_flag.store(true, Ordering::Release);
+                self.steer_epoch.fetch_add(1, Ordering::AcqRel);
+                self.release_all_inputs();
+                append_dive_trace("DUPLEX_REPLACE", &format!("raw=\"{prompt}\" -> task=\"{new_task}\""));
+                let short_t: String = new_task.chars().take(24).collect();
+                self.update_hud(
+                    "steering",
+                    crate::i18n::tr("Switching Task", "작업 전환"),
+                    &short_t,
+                    0.0,
+                    true,
+                );
+                self.broadcast(&format!(
+                    "{{\"type\":\"ai_replace\",\"text\":\"{}\"}}",
+                    json_escape(&new_task)
+                ));
+                DuplexRouteOutcome::Replace(new_task)
+            }
+            DuplexIntent::QueueNext => {
+                if !utt_id.is_empty() {
+                    self.voiceprint.confirm_owner(utt_id);
+                }
+                let qlen = {
+                    let mut q = self.turn_queue.lock().unwrap();
+                    q.push_back(QueuedTask {
+                        prompt: prompt.clone(),
+                        profile,
+                        dry_run,
+                    });
+                    q.len()
+                };
+                let short_q: String = prompt.chars().take(24).collect();
+                self.update_hud(
+                    "running",
+                    &format!("{} #{qlen}", crate::i18n::tr("Queued", "다음 예약")),
+                    &short_q,
+                    0.0,
+                    true,
+                );
+                self.broadcast(&format!(
+                    "{{\"type\":\"ai_queued\",\"text\":\"{}\",\"queue_len\":{qlen}}}",
+                    json_escape(&prompt)
+                ));
+                DuplexRouteOutcome::QueueNext(qlen)
+            }
+            DuplexIntent::LiveSteer => {
+                if !utt_id.is_empty() {
+                    self.voiceprint.confirm_owner(utt_id);
+                }
+                {
+                    let mut s = self.live_steering.lock().unwrap();
+                    s.push(prompt.clone());
+                    while s.len() > 6 {
+                        s.remove(0);
+                    }
+                }
+                self.step_abort_flag.store(true, Ordering::Release);
+                self.steer_epoch.fetch_add(1, Ordering::AcqRel);
+                self.release_all_inputs();
+                append_dive_trace("DUPLEX_STEER_PREEMPT", &prompt);
+                let short_s: String = prompt.chars().take(24).collect();
+                self.update_hud(
+                    "steering",
+                    crate::i18n::tr("Steering Applied", "방향 수정 반영"),
+                    &short_s,
+                    0.0,
+                    true,
+                );
+                self.broadcast(&format!(
+                    "{{\"type\":\"ai_steering\",\"text\":\"{}\"}}",
+                    json_escape(&prompt)
+                ));
+                DuplexRouteOutcome::LiveSteer
+            }
+        }
+    }
+
+    fn is_voice_barge_in_busy(&self) -> bool {
+        self.voice_barge_in_speech.load(Ordering::Acquire)
+            || self.in_flight_asr.load(Ordering::Acquire) > 0
+            || self.transcribing.load(Ordering::Acquire)
+    }
+
+    /// Proactive speech-onset hold (LLaDA-Live -> Dive Section 6.6):
+    /// Right before firing a mutating GUI action, if the user is mid-sentence or ASR is
+    /// currently classifying their voice interrupt, pause briefly (bounded by `max_wait_ms`)
+    /// so we never click/send a stale action while the user is saying "잠깐 보내지 마!".
+    fn wait_for_voice_barge_in_verdict(
+        &self,
+        step_steer_epoch: u64,
+        max_wait_ms: u64,
+    ) -> BargeInWaitOutcome {
+        if self.stop_flag.load(Ordering::Acquire) {
+            return BargeInWaitOutcome::Stopped;
+        }
+        if self.steer_epoch.load(Ordering::Acquire) != step_steer_epoch {
+            return BargeInWaitOutcome::Preempted;
+        }
+        if !self.is_voice_barge_in_busy() {
+            return BargeInWaitOutcome::Proceed;
+        }
+        append_dive_trace("BARGE_IN_HOLD", "pausing mutating action until voice verdict");
+        let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+        loop {
+            if self.stop_flag.load(Ordering::Acquire) {
+                return BargeInWaitOutcome::Stopped;
+            }
+            if self.steer_epoch.load(Ordering::Acquire) != step_steer_epoch {
+                return BargeInWaitOutcome::Preempted;
+            }
+            if !self.is_voice_barge_in_busy() {
+                // Close any microsecond handoff window between VAD speech-end and ASR worker entry.
+                thread::sleep(Duration::from_millis(35));
+                if self.stop_flag.load(Ordering::Acquire) {
+                    return BargeInWaitOutcome::Stopped;
+                }
+                if self.steer_epoch.load(Ordering::Acquire) != step_steer_epoch {
+                    return BargeInWaitOutcome::Preempted;
+                }
+                if !self.is_voice_barge_in_busy() {
+                    return BargeInWaitOutcome::Proceed;
+                }
+            }
+            if Instant::now() >= deadline {
+                return BargeInWaitOutcome::Proceed;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn sleep_interruptible(&self, step_steer_epoch: u64, total_ms: u64) -> BargeInWaitOutcome {
+        let deadline = Instant::now() + Duration::from_millis(total_ms);
+        loop {
+            if self.stop_flag.load(Ordering::Acquire) {
+                return BargeInWaitOutcome::Stopped;
+            }
+            if self.steer_epoch.load(Ordering::Acquire) != step_steer_epoch {
+                return BargeInWaitOutcome::Preempted;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return BargeInWaitOutcome::Proceed;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            thread::sleep(rem.min(Duration::from_millis(25)));
+        }
+    }
+
+    fn prepare_fresh_task_run(&self) {
+        self.live_steering.lock().unwrap().clear();
+        *self.pending_replace.lock().unwrap() = None;
+        self.stop_flag.store(false, Ordering::Release);
+        self.step_abort_flag.store(false, Ordering::Release);
+        self.steer_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     fn state_json(&self) -> String {
@@ -1233,56 +1519,43 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
                 .and_then(|v| v.get_str("utt_id").map(str::to_owned))
                 .unwrap_or_default();
 
-            // Full-Duplex 3-way routing when a task is ALREADY running:
-            // Stop -> barge-in halt | QueueNext -> chained turn_queue | LiveSteer -> step+1 steering!
+            // Full-Duplex 5-way routing when a task is ALREADY running:
+            // Backchannel -> ignore | Stop -> halt | ReplaceTask -> cancel & pivot |
+            // LiveSteer -> preempt stale action & redirect | QueueNext -> chained turn_queue.
             if app.running.load(Ordering::Acquire) {
-                match classify_duplex_intent(&prompt) {
-                    DuplexIntent::Stop => {
-                        app.stop_immediately();
-                        app.broadcast(&format!(
-                            "{{\"type\":\"ai_interrupted\",\"text\":\"{}\"}}",
-                            json_escape(&prompt)
-                        ));
+                match app.route_duplex_during_run(prompt, profile, dry_run, &utt_id) {
+                    DuplexRouteOutcome::Backchannel => {
+                        return write_json_response(
+                            &mut stream,
+                            "200 OK",
+                            "{\"ok\":true,\"routed\":\"backchannel\"}",
+                        );
+                    }
+                    DuplexRouteOutcome::Stop => {
                         return write_json_response(
                             &mut stream,
                             "200 OK",
                             "{\"ok\":true,\"routed\":\"stop\"}",
                         );
                     }
-                    DuplexIntent::QueueNext => {
-                        app.voiceprint.confirm_owner(&utt_id);
-                        let qlen = {
-                            let mut q = app.turn_queue.lock().unwrap();
-                            q.push_back(QueuedTask {
-                                prompt: prompt.clone(),
-                                profile,
-                                dry_run,
-                            });
-                            q.len()
-                        };
-                        app.broadcast(&format!(
-                            "{{\"type\":\"ai_queued\",\"text\":\"{}\",\"queue_len\":{qlen}}}",
-                            json_escape(&prompt)
-                        ));
+                    DuplexRouteOutcome::Replace(new_task) => {
+                        return write_json_response(
+                            &mut stream,
+                            "200 OK",
+                            &format!(
+                                "{{\"ok\":true,\"routed\":\"replace\",\"task\":\"{}\"}}",
+                                json_escape(&new_task)
+                            ),
+                        );
+                    }
+                    DuplexRouteOutcome::QueueNext(qlen) => {
                         return write_json_response(
                             &mut stream,
                             "200 OK",
                             &format!("{{\"ok\":true,\"routed\":\"queued\",\"queue_len\":{qlen}}}"),
                         );
                     }
-                    DuplexIntent::LiveSteer => {
-                        app.voiceprint.confirm_owner(&utt_id);
-                        {
-                            let mut s = app.live_steering.lock().unwrap();
-                            s.push(prompt.clone());
-                            while s.len() > 4 {
-                                s.remove(0);
-                            }
-                        }
-                        app.broadcast(&format!(
-                            "{{\"type\":\"ai_steering\",\"text\":\"{}\"}}",
-                            json_escape(&prompt)
-                        ));
+                    DuplexRouteOutcome::LiveSteer => {
                         return write_json_response(
                             &mut stream,
                             "200 OK",
@@ -1308,8 +1581,10 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
                     "{\"ok\":true,\"routed\":\"queued\"}",
                 );
             }
-            app.voiceprint.confirm_owner(&utt_id);
-            app.stop_flag.store(false, Ordering::Release);
+            if !utt_id.is_empty() {
+                app.voiceprint.confirm_owner(&utt_id);
+            }
+            app.prepare_fresh_task_run();
 
             let app_bg = app.clone();
             thread::spawn(move || {
@@ -1370,9 +1645,19 @@ fn run_ai_loop_chain(app: Arc<DesktopAppState>, first_task: String, first_profil
         if app.stop_flag.load(Ordering::Acquire) {
             break;
         }
+        // Priority 1: Mid-task ReplaceTask pivot ("아냐 그만하고 ~") runs immediately ahead of turn_queue.
+        if let Some(repl) = app.pending_replace.lock().unwrap().take() {
+            app.running.store(true, Ordering::Release);
+            app.step_abort_flag.store(false, Ordering::Release);
+            app.broadcast("{\"type\":\"state_changed\"}");
+            cur = Some(repl);
+            continue;
+        }
+        // Priority 2: Deferred QueueNext follow-up ("끝나면 ~").
         cur = app.turn_queue.lock().unwrap().pop_front();
         if cur.is_some() {
             app.running.store(true, Ordering::Release);
+            app.step_abort_flag.store(false, Ordering::Release);
             app.broadcast("{\"type\":\"state_changed\"}");
         }
     }
@@ -1468,8 +1753,10 @@ fn is_tab_or_dismiss_close_action(act: &ParsedAiAction, uia_pairs: &[(u32, Strin
 
 fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run: bool) {
     let max_steps = if dry_run { 1 } else { MAX_LIVE_STEPS };
+    const MAX_PREEMPTS: usize = 16;
     let mut step_history = String::new();
     let mut memory_notes: Vec<String> = Vec::new();
+    let mut active_steering: Vec<String> = Vec::new();
     let mut final_msg = String::new();
     let mut prev_img_hash: Option<u64> = None;
     let mut prev_action_sig = String::new();
@@ -1493,17 +1780,28 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
         &format!("mode={start_mode} dry_run={dry_run} task=\"{task}\""),
     );
 
-    for step in 1..=max_steps {
+    let mut step: usize = 0;
+    let mut preempts: usize = 0;
+    while step < max_steps {
         if app.stop_flag.load(Ordering::Acquire) {
             app.running.store(false, Ordering::Release);
             return;
         }
+        if app.pending_replace.lock().unwrap().is_some() {
+            append_dive_trace("REPLACE_PREEMPT", "exiting active task early for voice replacement");
+            return;
+        }
 
-        // Full-Duplex live steering injection: drain any mid-flight user corrections before step+1!
+        // Full-Duplex live steering injection: drain mid-flight user corrections before this step,
+        // clear stale plan/stuck state, and force a fresh live screenshot!
         let steer_notes: Vec<String> = app.live_steering.lock().unwrap().drain(..).collect();
         if !steer_notes.is_empty() {
             for sn in &steer_notes {
                 append_dive_trace("STEER", sn);
+                active_steering.push(sn.clone());
+                while active_steering.len() > 6 {
+                    active_steering.remove(0);
+                }
                 full_task_context.push(' ');
                 full_task_context.push_str(sn);
                 step_history.push_str(&if crate::i18n::is_korean() {
@@ -1512,8 +1810,20 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                     format!("- [Live User Steering — Highest Priority]: {sn}\n")
                 });
             }
+            ledger_plan.clear();
+            ledger_next_step.clear();
+            same_action_streak = 0;
+            consecutive_stuck = 0;
             force_vision = true;
         }
+
+        let step_steer_epoch = app.steer_epoch.load(Ordering::Acquire);
+        if !app.stop_flag.load(Ordering::Acquire)
+            && app.steer_epoch.load(Ordering::Acquire) == step_steer_epoch
+        {
+            app.step_abort_flag.store(false, Ordering::Release);
+        }
+        step += 1;
 
         let mode = app.mode.lock().unwrap().clone();
         let is_local_win = cfg!(windows) && mode == "local";
@@ -1614,10 +1924,28 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                 }
                 InstantResolution::Actions(acts) => {
                     let mut last_inst_msg = String::new();
+                    let mut instant_preempted = false;
                     for (idx, act) in acts.iter().enumerate() {
                         if app.stop_flag.load(Ordering::Acquire) {
                             app.running.store(false, Ordering::Release);
                             return;
+                        }
+                        if app.steer_epoch.load(Ordering::Acquire) != step_steer_epoch {
+                            instant_preempted = true;
+                            break;
+                        }
+                        if !dry_run && is_mutating_action(act) {
+                            match app.wait_for_voice_barge_in_verdict(step_steer_epoch, 4500) {
+                                BargeInWaitOutcome::Stopped => {
+                                    app.running.store(false, Ordering::Release);
+                                    return;
+                                }
+                                BargeInWaitOutcome::Preempted => {
+                                    instant_preempted = true;
+                                    break;
+                                }
+                                BargeInWaitOutcome::Proceed => {}
+                            }
                         }
                         if act.action == "scroll" && act.delta != 0 {
                             *app.last_scroll_delta.lock().unwrap() = Some(act.delta);
@@ -1675,10 +2003,38 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                             break;
                         }
                         if idx + 1 < acts.len() {
-                            thread::sleep(Duration::from_millis(120));
+                            match app.sleep_interruptible(step_steer_epoch, 120) {
+                                BargeInWaitOutcome::Stopped => {
+                                    app.running.store(false, Ordering::Release);
+                                    return;
+                                }
+                                BargeInWaitOutcome::Preempted => {
+                                    instant_preempted = true;
+                                    break;
+                                }
+                                BargeInWaitOutcome::Proceed => {}
+                            }
                         }
                     }
+                    if instant_preempted {
+                        append_dive_trace("STEER_PREEMPT", "instant action sequence preempted");
+                        app.broadcast("{\"type\":\"ai_steer_preempt\"}");
+                        force_vision = true;
+                        if preempts < MAX_PREEMPTS {
+                            preempts += 1;
+                            step = step.saturating_sub(1);
+                        }
+                        continue;
+                    }
                     final_msg = last_inst_msg;
+                    if !dry_run
+                        && (app.steer_epoch.load(Ordering::Acquire) != step_steer_epoch
+                            || !app.live_steering.lock().unwrap().is_empty()
+                            || app.pending_replace.lock().unwrap().is_some())
+                    {
+                        force_vision = true;
+                        continue;
+                    }
                     break;
                 }
                 InstantResolution::NeedsModel => {}
@@ -1808,32 +2164,53 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
         } else {
             ""
         };
+        let steer_block = format_steering_directive_block(&active_steering);
         let user_prompt = if step_history.is_empty() {
             if crate::i18n::is_korean() {
-                format!("{dyn_ctx}\n사용자 요청: {task}{annotated_hint}{ledger_line}\n가장 빠르고 정확한 1단계 행동(또는 callout/done)을 JSON으로 반환하세요.")
+                format!("{dyn_ctx}\n사용자 요청: {task}{steer_block}{annotated_hint}{ledger_line}\n가장 빠르고 정확한 1단계 행동(또는 callout/done)을 JSON으로 반환하세요.")
             } else {
-                format!("{dyn_ctx}\nUser request: {task}{annotated_hint}{ledger_line}\nReturn the fastest, most accurate next single action (or callout/done) as JSON.")
+                format!("{dyn_ctx}\nUser request: {task}{steer_block}{annotated_hint}{ledger_line}\nReturn the fastest, most accurate next single action (or callout/done) as JSON.")
             }
         } else if crate::i18n::is_korean() {
             format!(
-                "{dyn_ctx}\n사용자 요청: {task}{annotated_hint}{ledger_line}{stuck_line}\n[이번 작업 진행 기록]\n{step_history}\n위 도구 결과를 반영해 다음 1단계 행동(또는 모든 단계 완료 시 done)을 JSON으로 반환하세요."
+                "{dyn_ctx}\n사용자 요청: {task}{steer_block}{annotated_hint}{ledger_line}{stuck_line}\n[이번 작업 진행 기록]\n{step_history}\n위 도구 결과와 실시간 수정 지시를 반영해 다음 1단계 행동(또는 모든 단계 완료 시 done)을 JSON으로 반환하세요."
             )
         } else {
             format!(
-                "{dyn_ctx}\nUser request: {task}{annotated_hint}{ledger_line}{stuck_line}\n[Task Progress Log]\n{step_history}\nBased on the tool results above, return the next single action (or done when finished) as JSON."
+                "{dyn_ctx}\nUser request: {task}{steer_block}{annotated_hint}{ledger_line}{stuck_line}\n[Task Progress Log]\n{step_history}\nBased on the tool results and any live user steering above, return the next single action (or done when finished) as JSON."
             )
         };
 
-        let complex_plan = is_korean_planning_task(&task, step) || !steer_notes.is_empty() || consecutive_stuck > 0;
-        let (raw_content, used_model, llm_ms) = match app.vision.plan_step_structured(
+        let complex_plan = is_korean_planning_task(&task, step)
+            || !active_steering.is_empty()
+            || consecutive_stuck > 0;
+        let (raw_content, used_model, llm_ms) = match app.vision.plan_step_structured_abortable(
             &sys_prompt,
             &conv_snapshot,
             &user_prompt,
             jpg_opt.as_deref(),
             &profile,
             complex_plan,
+            || {
+                app.stop_flag.load(Ordering::Acquire)
+                    || app.steer_epoch.load(Ordering::Acquire) != step_steer_epoch
+            },
         ) {
             Ok(v) => v,
+            Err(e) if e == DUPLEX_ABORT_ERR => {
+                if app.stop_flag.load(Ordering::Acquire) {
+                    app.running.store(false, Ordering::Release);
+                    return;
+                }
+                append_dive_trace("STEER_PREEMPT", "aborted in-flight LLM call for voice steering/replace");
+                app.broadcast("{\"type\":\"ai_steer_preempt\"}");
+                force_vision = true;
+                if preempts < MAX_PREEMPTS {
+                    preempts += 1;
+                    step = step.saturating_sub(1);
+                }
+                continue;
+            }
             Err(e) => {
                 app.report_error(&e);
                 app.running.store(false, Ordering::Release);
@@ -1845,9 +2222,41 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             app.running.store(false, Ordering::Release);
             return;
         }
+        // Stale-action firewall: NEVER execute an LLM decision calculated before a voice steering/replace!
+        if app.steer_epoch.load(Ordering::Acquire) != step_steer_epoch {
+            append_dive_trace("STEER_PREEMPT", "discarded stale LLM action after voice correction");
+            app.broadcast("{\"type\":\"ai_steer_preempt\"}");
+            force_vision = true;
+            if preempts < MAX_PREEMPTS {
+                preempts += 1;
+                step = step.saturating_sub(1);
+            }
+            continue;
+        }
 
         let act = parse_ai_action(&raw_content)
             .unwrap_or_else(|| ParsedAiAction::done(raw_content.clone()));
+
+        // Proactive speech-onset hold before mutating GUI input so we don't click while user is interrupting.
+        if !dry_run && is_mutating_action(&act) {
+            match app.wait_for_voice_barge_in_verdict(step_steer_epoch, 4500) {
+                BargeInWaitOutcome::Stopped => {
+                    app.running.store(false, Ordering::Release);
+                    return;
+                }
+                BargeInWaitOutcome::Preempted => {
+                    append_dive_trace("STEER_PREEMPT", "discarded action during speech barge-in hold");
+                    app.broadcast("{\"type\":\"ai_steer_preempt\"}");
+                    force_vision = true;
+                    if preempts < MAX_PREEMPTS {
+                        preempts += 1;
+                        step = step.saturating_sub(1);
+                    }
+                    continue;
+                }
+                BargeInWaitOutcome::Proceed => {}
+            }
+        }
 
         if !act.plan.is_empty() {
             ledger_plan = act.plan.clone();
@@ -2085,8 +2494,21 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             if is_local_win && has_gesture {
                 #[cfg(windows)]
                 {
-                    match crate::desktop_ai::local_win::execute_local_gesture_batch(&act.batch, &app.stop_flag) {
+                    match crate::desktop_ai::local_win::execute_local_gesture_batch(&act.batch, &app.step_abort_flag) {
                         Ok(s) => s,
+                        Err(_)
+                            if !app.stop_flag.load(Ordering::Acquire)
+                                && app.steer_epoch.load(Ordering::Acquire) != step_steer_epoch =>
+                        {
+                            append_dive_trace("STEER_PREEMPT", "aborted active gesture batch for voice steering");
+                            app.broadcast("{\"type\":\"ai_steer_preempt\"}");
+                            force_vision = true;
+                            if preempts < MAX_PREEMPTS {
+                                preempts += 1;
+                                step = step.saturating_sub(1);
+                            }
+                            continue;
+                        }
                         Err(e) => {
                             app.report_error(&e);
                             app.running.store(false, Ordering::Release);
@@ -2100,10 +2522,28 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                 }
             } else {
                 let mut logs = Vec::new();
+                let mut batch_preempted = false;
                 for b in &act.batch {
                     if app.stop_flag.load(Ordering::Acquire) {
                         app.running.store(false, Ordering::Release);
                         return;
+                    }
+                    if app.steer_epoch.load(Ordering::Acquire) != step_steer_epoch {
+                        batch_preempted = true;
+                        break;
+                    }
+                    if is_mutating_action(b) {
+                        match app.wait_for_voice_barge_in_verdict(step_steer_epoch, 4500) {
+                            BargeInWaitOutcome::Stopped => {
+                                app.running.store(false, Ordering::Release);
+                                return;
+                            }
+                            BargeInWaitOutcome::Preempted => {
+                                batch_preempted = true;
+                                break;
+                            }
+                            BargeInWaitOutcome::Proceed => {}
+                        }
                     }
                     match app.execute_action_on_target_ex(b, prefer_existing_app) {
                         Ok((s, xy)) => {
@@ -2118,6 +2558,16 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                             return;
                         }
                     }
+                }
+                if batch_preempted {
+                    append_dive_trace("STEER_PREEMPT", "preempted remaining batch actions for voice steering");
+                    app.broadcast("{\"type\":\"ai_steer_preempt\"}");
+                    force_vision = true;
+                    if preempts < MAX_PREEMPTS {
+                        preempts += 1;
+                        step = step.saturating_sub(1);
+                    }
+                    continue;
                 }
                 logs.join(" → ")
             }
@@ -2135,11 +2585,24 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                 {
                     match crate::desktop_ai::local_win::execute_local_gesture_batch(
                         std::slice::from_ref(&act),
-                        &app.stop_flag,
+                        &app.step_abort_flag,
                     ) {
                         Ok(s) => {
                             resolved_xy = Some((act.x, act.y));
                             s
+                        }
+                        Err(_)
+                            if !app.stop_flag.load(Ordering::Acquire)
+                                && app.steer_epoch.load(Ordering::Acquire) != step_steer_epoch =>
+                        {
+                            append_dive_trace("STEER_PREEMPT", "aborted active gesture for voice steering");
+                            app.broadcast("{\"type\":\"ai_steer_preempt\"}");
+                            force_vision = true;
+                            if preempts < MAX_PREEMPTS {
+                                preempts += 1;
+                                step = step.saturating_sub(1);
+                            }
+                            continue;
                         }
                         Err(e) => {
                             app.report_error(&e);
@@ -2208,6 +2671,16 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
 
         final_msg = summary.clone();
         if dry_run || act.action == "done" || act.action == "finish" || act.action == "callout" {
+            // If a voice steering or replacement arrived right as the final step finished,
+            // do NOT drop it — continue immediately so the user's update is executed!
+            if !dry_run
+                && (app.steer_epoch.load(Ordering::Acquire) != step_steer_epoch
+                    || !app.live_steering.lock().unwrap().is_empty()
+                    || app.pending_replace.lock().unwrap().is_some())
+            {
+                force_vision = true;
+                continue;
+            }
             break;
         }
         if matches!(
@@ -2218,7 +2691,7 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             memory_notes.push(format!("[{}] {}", act.action, short_note));
         }
         step_history.push_str(&format!("- Step {step} ({}): {summary}\n", act.action));
-        // Instant continuation for pure read/query tools; tighter settle delay for fast voice UX
+        // Instant continuation for pure read/query tools; interruptible settle delay for fast voice UX
         let pause_ms = if matches!(
             act.action.as_str(),
             "search_files" | "clipboard_read" | "clipboard_write" | "inspect_ui"
@@ -2229,7 +2702,27 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
         } else {
             300
         };
-        thread::sleep(Duration::from_millis(pause_ms));
+        match app.sleep_interruptible(step_steer_epoch, pause_ms) {
+            BargeInWaitOutcome::Stopped => {
+                app.running.store(false, Ordering::Release);
+                return;
+            }
+            BargeInWaitOutcome::Preempted => {
+                force_vision = true;
+                continue;
+            }
+            BargeInWaitOutcome::Proceed => {}
+        }
+    }
+
+    if app.stop_flag.load(Ordering::Acquire) {
+        append_dive_trace("STOP", "stopped by stop_flag");
+        app.running.store(false, Ordering::Release);
+        return;
+    }
+    if app.pending_replace.lock().unwrap().is_some() {
+        append_dive_trace("REPLACE_EXIT", "yielding to replacement task");
+        return;
     }
 
     if !dry_run && !final_msg.trim().is_empty() {
@@ -2246,7 +2739,7 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
         let mut conv = app.conversation.lock().unwrap();
         conv.push(ChatTurn {
             role: "user".into(),
-            content: task,
+            content: full_task_context,
         });
         conv.push(ChatTurn {
             role: "assistant".into(),
@@ -2256,12 +2749,6 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
         while conv.len() > 12 {
             conv.remove(0);
         }
-    }
-
-    if app.stop_flag.load(Ordering::Acquire) {
-        append_dive_trace("STOP", "stopped by stop_flag");
-        app.running.store(false, Ordering::Release);
-        return;
     }
 
     append_dive_trace("DONE", &format!("message=\"{final_msg}\""));
@@ -2368,54 +2855,9 @@ fn submit_native_command(app: &Arc<DesktopAppState>, raw_prompt: String, utt_id:
     if prompt.is_empty() {
         return;
     }
+    let profile = app.profile.lock().unwrap().clone();
     if app.running.load(Ordering::Acquire) {
-        match classify_duplex_intent(&prompt) {
-            DuplexIntent::Stop => {
-                app.stop_immediately();
-                app.broadcast(&format!(
-                    "{{\"type\":\"ai_interrupted\",\"text\":\"{}\"}}",
-                    json_escape(&prompt)
-                ));
-            }
-            DuplexIntent::QueueNext => {
-                app.voiceprint.confirm_owner(utt_id);
-                let qlen = {
-                    let mut q = app.turn_queue.lock().unwrap();
-                    q.push_back(QueuedTask {
-                        prompt: prompt.clone(),
-                        profile: app.profile.lock().unwrap().clone(),
-                        dry_run: false,
-                    });
-                    q.len()
-                };
-                app.update_hud(
-                    "running",
-                    &format!("{} #{qlen}", crate::i18n::tr("Queued", "다음 예약")),
-                    &prompt,
-                    0.0,
-                    true,
-                );
-                app.broadcast(&format!(
-                    "{{\"type\":\"ai_queued\",\"text\":\"{}\",\"queue_len\":{qlen}}}",
-                    json_escape(&prompt)
-                ));
-            }
-            DuplexIntent::LiveSteer => {
-                app.voiceprint.confirm_owner(utt_id);
-                app.live_steering.lock().unwrap().push(prompt.clone());
-                app.update_hud(
-                    "running",
-                    crate::i18n::tr("Steering Applied", "방향 수정 반영"),
-                    &prompt,
-                    0.0,
-                    true,
-                );
-                app.broadcast(&format!(
-                    "{{\"type\":\"ai_steering\",\"text\":\"{}\"}}",
-                    json_escape(&prompt)
-                ));
-            }
-        }
+        let _ = app.route_duplex_during_run(prompt, profile, false, utt_id);
         return;
     }
     if !utt_id.is_empty() {
@@ -2426,10 +2868,10 @@ fn submit_native_command(app: &Arc<DesktopAppState>, raw_prompt: String, utt_id:
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
+        let _ = app.route_duplex_during_run(prompt, profile, false, utt_id);
         return;
     }
-    app.stop_flag.store(false, Ordering::Release);
-    let profile = app.profile.lock().unwrap().clone();
+    app.prepare_fresh_task_run();
     let app_bg = app.clone();
     thread::spawn(move || {
         run_ai_loop_chain(app_bg, prompt, profile, false);
@@ -3162,13 +3604,18 @@ fn start_dive_runtime_core(
         language: Mutex::new(initial_lang),
         conversation: Mutex::new(Vec::new()),
         live_steering: Mutex::new(Vec::new()),
+        pending_replace: Mutex::new(None),
         turn_queue: Mutex::new(VecDeque::new()),
         pending_annotated: Mutex::new(None),
         last_scroll_delta: Mutex::new(None),
         running: AtomicBool::new(false),
         stop_flag: AtomicBool::new(false),
+        step_abort_flag: AtomicBool::new(false),
         transcribing: AtomicBool::new(false),
+        voice_barge_in_speech: AtomicBool::new(false),
+        in_flight_asr: AtomicU32::new(0),
         cancel_epoch: AtomicU64::new(0),
+        steer_epoch: AtomicU64::new(0),
         mic_armed: AtomicBool::new(false),
         tts_enabled: AtomicBool::new(extras.tts_enabled),
         tts_speaking: AtomicBool::new(false),
@@ -3241,10 +3688,33 @@ fn start_dive_runtime_core(
                     move |level, is_speech| {
                         if !mic_app.mic_armed.load(Ordering::Acquire)
                             || mic_app.tts_speaking.load(Ordering::Acquire)
-                            || mic_app.running.load(Ordering::Acquire)
                         {
+                            mic_app.voice_barge_in_speech.store(false, Ordering::Release);
                             return;
                         }
+                        if mic_app.running.load(Ordering::Acquire) {
+                            mic_app.voice_barge_in_speech.store(is_speech, Ordering::Release);
+                            if is_speech {
+                                let ep = mic_app.vision.cfg.lock().unwrap().asr_endpoint.clone();
+                                mic_app.update_hud(
+                                    "speech",
+                                    crate::i18n::tr("Hearing interrupt…", "끼어들기 듣는 중…"),
+                                    asr_hud_label(&ep),
+                                    level,
+                                    true,
+                                );
+                            } else if !mic_app.transcribing.load(Ordering::Acquire) {
+                                mic_app.update_hud(
+                                    "running",
+                                    crate::i18n::tr("AI Running", "AI 실행 중"),
+                                    crate::i18n::tr("Speak to steer or stop", "말씀하시면 수정·중단"),
+                                    0.0,
+                                    true,
+                                );
+                            }
+                            return;
+                        }
+                        mic_app.voice_barge_in_speech.store(false, Ordering::Release);
                         if is_speech {
                             let ep = mic_app.vision.cfg.lock().unwrap().asr_endpoint.clone();
                             mic_app.update_hud(
@@ -3262,13 +3732,21 @@ fn start_dive_runtime_core(
                     move |pcm16| {
                         let a = mic_app_utt.clone();
                         let my_epoch = a.cancel_epoch.load(Ordering::Acquire);
+                        if !a.mic_armed.load(Ordering::Acquire) {
+                            a.voice_barge_in_speech.store(false, Ordering::Release);
+                            return;
+                        }
+                        // Enter ASR guard synchronously BEFORE spawning so barge-in action hold sees
+                        // `in_flight_asr > 0` with zero race window as `voice_barge_in_speech` drops.
+                        let asr_guard = AsrInFlightGuard::enter(a.clone());
+                        a.voice_barge_in_speech.store(false, Ordering::Release);
                         thread::spawn(move || {
+                            let _asr_guard = asr_guard;
                             if !a.mic_armed.load(Ordering::Acquire)
                                 || a.cancel_epoch.load(Ordering::Acquire) != my_epoch
                             {
                                 return;
                             }
-                            a.transcribing.store(true, Ordering::Release);
                             let vp = a.voiceprint.evaluate_pcm16(&pcm16);
                             let vp_score_str = vp
                                 .score
@@ -3277,11 +3755,9 @@ fn start_dive_runtime_core(
                             if !a.mic_armed.load(Ordering::Acquire)
                                 || a.cancel_epoch.load(Ordering::Acquire) != my_epoch
                             {
-                                a.transcribing.store(false, Ordering::Release);
                                 return;
                             }
                             if !vp.pass {
-                                a.transcribing.store(false, Ordering::Release);
                                 append_dive_trace(
                                     "ASR_BLOCK",
                                     &format!(
@@ -3296,11 +3772,21 @@ fn start_dive_runtime_core(
                                     0.0,
                                     true,
                                 );
+                                // Release barge-in hold immediately before HUD sleep!
+                                drop(_asr_guard);
                                 thread::sleep(Duration::from_millis(1200));
-                                if !a.running.load(Ordering::Acquire)
-                                    && a.cancel_epoch.load(Ordering::Acquire) == my_epoch
-                                {
-                                    a.sync_idle_hud();
+                                if a.cancel_epoch.load(Ordering::Acquire) == my_epoch {
+                                    if a.running.load(Ordering::Acquire) {
+                                        a.update_hud(
+                                            "running",
+                                            crate::i18n::tr("AI Running", "AI 실행 중"),
+                                            "",
+                                            0.0,
+                                            true,
+                                        );
+                                    } else {
+                                        a.sync_idle_hud();
+                                    }
                                 }
                                 return;
                             }
@@ -3317,7 +3803,6 @@ fn start_dive_runtime_core(
                                 &pcm16,
                                 crate::i18n::current_lang().code(),
                             );
-                            a.transcribing.store(false, Ordering::Release);
                             if !a.mic_armed.load(Ordering::Acquire)
                                 || a.cancel_epoch.load(Ordering::Acquire) != my_epoch
                             {
@@ -3334,7 +3819,15 @@ fn start_dive_runtime_core(
                                                 vp.engine
                                             ),
                                         );
-                                        if !a.running.load(Ordering::Acquire) {
+                                        if a.running.load(Ordering::Acquire) {
+                                            a.update_hud(
+                                                "running",
+                                                crate::i18n::tr("AI Running", "AI 실행 중"),
+                                                "",
+                                                0.0,
+                                                true,
+                                            );
+                                        } else {
                                             a.sync_idle_hud();
                                         }
                                         return;
@@ -3347,11 +3840,22 @@ fn start_dive_runtime_core(
                                         ),
                                     );
                                     if trimmed.is_empty() {
-                                        if !a.running.load(Ordering::Acquire) {
+                                        if a.running.load(Ordering::Acquire) {
+                                            a.update_hud(
+                                                "running",
+                                                crate::i18n::tr("AI Running", "AI 실행 중"),
+                                                "",
+                                                0.0,
+                                                true,
+                                            );
+                                        } else {
                                             a.sync_idle_hud();
                                         }
                                         return;
                                     }
+                                    // `_asr_guard` remains active across `submit_native_command` so
+                                    // `stop_flag` / `steer_epoch` updates become visible BEFORE
+                                    // `wait_for_voice_barge_in_verdict` sees `transcribing == false`.
                                     submit_native_command(&a, trimmed, &vp.utt_id);
                                 }
                                 Err(err) => {
@@ -3363,11 +3867,20 @@ fn start_dive_runtime_core(
                                         0.0,
                                         true,
                                     );
+                                    drop(_asr_guard);
                                     thread::sleep(Duration::from_millis(1800));
-                                    if !a.running.load(Ordering::Acquire)
-                                        && a.cancel_epoch.load(Ordering::Acquire) == my_epoch
-                                    {
-                                        a.sync_idle_hud();
+                                    if a.cancel_epoch.load(Ordering::Acquire) == my_epoch {
+                                        if a.running.load(Ordering::Acquire) {
+                                            a.update_hud(
+                                                "running",
+                                                crate::i18n::tr("AI Running", "AI 실행 중"),
+                                                "",
+                                                0.0,
+                                                true,
+                                            );
+                                        } else {
+                                            a.sync_idle_hud();
+                                        }
                                     }
                                 }
                             }
@@ -3420,10 +3933,66 @@ fn start_dive_runtime_core(
 mod tests {
     use super::{
         asr_hud_label, clamp_rect_to_work_area, compute_edge_dock_dips, extract_named_app_in_task,
-        is_tab_or_dismiss_close_action, is_window_close_action, should_drop_short_bypass_utterance,
-        task_allows_bulk_close, task_wants_new_window,
+        format_steering_directive_block, is_mutating_action, is_tab_or_dismiss_close_action,
+        is_window_close_action, should_drop_short_bypass_utterance, task_allows_bulk_close,
+        task_wants_new_window, AsrInFlightGuard, BargeInWaitOutcome, DesktopAppState,
+        DuplexRouteOutcome,
     };
-    use crate::mobile_ai::ParsedAiAction;
+    use crate::config::AppConfig;
+    use crate::desktop_ai::{DesktopVisionClient, DesktopVisionConfig};
+    use crate::mobile_ai::{JpegTranscoder, ParsedAiAction};
+    use crate::overlay_win::OverlayManager;
+    use crate::voiceprint::AdaptiveVoiceprintLock;
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn make_headless_test_app() -> Arc<DesktopAppState> {
+        Arc::new(DesktopAppState {
+            port: 0,
+            headless: true,
+            open_web: false,
+            session_token: "test-token".into(),
+            app_cfg: AppConfig::default(),
+            vision: Arc::new(DesktopVisionClient::new(DesktopVisionConfig::default())),
+            voiceprint: Arc::new(AdaptiveVoiceprintLock::load_default()),
+            overlay: OverlayManager::start_with_events(false, |_| {}),
+            mode: Mutex::new("local".into()),
+            profile: Mutex::new("smart".into()),
+            language: Mutex::new("ko".into()),
+            conversation: Mutex::new(Vec::new()),
+            live_steering: Mutex::new(Vec::new()),
+            pending_replace: Mutex::new(None),
+            turn_queue: Mutex::new(VecDeque::new()),
+            pending_annotated: Mutex::new(None),
+            last_scroll_delta: Mutex::new(None),
+            running: AtomicBool::new(true),
+            stop_flag: AtomicBool::new(false),
+            step_abort_flag: AtomicBool::new(false),
+            transcribing: AtomicBool::new(false),
+            voice_barge_in_speech: AtomicBool::new(false),
+            in_flight_asr: AtomicU32::new(0),
+            cancel_epoch: AtomicU64::new(0),
+            steer_epoch: AtomicU64::new(1),
+            mic_armed: AtomicBool::new(true),
+            tts_enabled: AtomicBool::new(false),
+            tts_speaking: AtomicBool::new(false),
+            hud_visible: AtomicBool::new(false),
+            vad_silence_ms: Arc::new(AtomicU32::new(750)),
+            launcher_hwnd: AtomicUsize::new(0),
+            remote_host_label: Mutex::new(None),
+            viewer_auto_opened: AtomicBool::new(false),
+            remote: Mutex::new(None),
+            transcoder: Arc::new(JpegTranscoder::new(PathBuf::from("ffmpeg"))),
+            clients: Mutex::new(Vec::new()),
+            next_client_id: AtomicU64::new(1),
+            had_ws_client: AtomicBool::new(false),
+            last_ws_disconnect: Mutex::new(None),
+        })
+    }
 
     #[test]
     fn edge_dock_dips_stays_inside_work_area_across_dpi_scales() {
@@ -3516,5 +4085,129 @@ mod tests {
         assert!(asr_hud_label("http://127.0.0.1:17495/v1/audio/transcriptions").contains("TinyASR"));
         assert!(asr_hud_label("http://127.0.0.1:17493/v1/audio/transcriptions").contains("Whisper"));
         assert!(!asr_hud_label("100.90.48.42:8765").contains("Whisper"));
+    }
+
+    #[test]
+    fn route_duplex_during_run_handles_all_five_korean_intents() {
+        let app = make_headless_test_app();
+        let e0 = app.steer_epoch.load(Ordering::Acquire);
+
+        // 1. Backchannel never bumps steer_epoch, never sets stop/abort, never pollutes live_steering.
+        assert_eq!(
+            app.route_duplex_during_run("오케이".into(), "smart".into(), false, ""),
+            DuplexRouteOutcome::Backchannel
+        );
+        assert_eq!(app.steer_epoch.load(Ordering::Acquire), e0);
+        assert!(!app.step_abort_flag.load(Ordering::Acquire));
+        assert!(app.live_steering.lock().unwrap().is_empty());
+
+        // 2. QueueNext queues without preempting active step.
+        assert_eq!(
+            app.route_duplex_during_run("끝나면 메모장 열어줘".into(), "smart".into(), false, ""),
+            DuplexRouteOutcome::QueueNext(1)
+        );
+        assert_eq!(app.steer_epoch.load(Ordering::Acquire), e0);
+        assert_eq!(app.turn_queue.lock().unwrap().len(), 1);
+
+        // 3. LiveSteer immediately bumps steer_epoch + step_abort_flag and pushes correction.
+        assert_eq!(
+            app.route_duplex_during_run("아니 85로 바꿔줘".into(), "smart".into(), false, ""),
+            DuplexRouteOutcome::LiveSteer
+        );
+        let e1 = app.steer_epoch.load(Ordering::Acquire);
+        assert!(e1 > e0);
+        assert!(app.step_abort_flag.load(Ordering::Acquire));
+        assert_eq!(app.live_steering.lock().unwrap().as_slice(), &["아니 85로 바꿔줘"]);
+
+        // 4. ReplaceTask clears stale steering/queue, stores cleaned replacement task, and preempts.
+        app.step_abort_flag.store(false, Ordering::Release);
+        assert_eq!(
+            app.route_duplex_during_run("아냐 그만하고 유튜브 열어줘".into(), "smart".into(), false, ""),
+            DuplexRouteOutcome::Replace("유튜브 열어줘".into())
+        );
+        let e2 = app.steer_epoch.load(Ordering::Acquire);
+        assert!(e2 > e1);
+        assert!(app.step_abort_flag.load(Ordering::Acquire));
+        assert!(app.live_steering.lock().unwrap().is_empty());
+        assert!(app.turn_queue.lock().unwrap().is_empty());
+        assert_eq!(
+            app.pending_replace.lock().unwrap().as_ref().map(|t| t.prompt.as_str()),
+            Some("유튜브 열어줘")
+        );
+
+        // 5. Stop halts everything and clears pending_replace.
+        assert_eq!(
+            app.route_duplex_during_run("멈춰!".into(), "smart".into(), false, ""),
+            DuplexRouteOutcome::Stop
+        );
+        assert!(app.stop_flag.load(Ordering::Acquire));
+        assert!(!app.running.load(Ordering::Acquire));
+        assert!(app.pending_replace.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn barge_in_hold_pauses_mutating_action_until_voice_verdict_preempts_or_proceeds() {
+        // Case A: User starts talking -> ASR produces LiveSteer -> mutating action is PREEMPTED (never fires!).
+        let app = make_headless_test_app();
+        let epoch = app.steer_epoch.load(Ordering::Acquire);
+        app.voice_barge_in_speech.store(true, Ordering::Release);
+
+        let bg = app.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            let _guard = AsrInFlightGuard::enter(bg.clone());
+            bg.voice_barge_in_speech.store(false, Ordering::Release);
+            thread::sleep(Duration::from_millis(50));
+            bg.route_duplex_during_run("보내지 말고 저장만 해".into(), "smart".into(), false, "");
+        });
+        let outcome = app.wait_for_voice_barge_in_verdict(epoch, 2000);
+        handle.join().unwrap();
+        assert_eq!(outcome, BargeInWaitOutcome::Preempted);
+        assert!(!app.transcribing.load(Ordering::Acquire));
+        assert_eq!(app.in_flight_asr.load(Ordering::Acquire), 0);
+
+        // Case B: User says backchannel ("응") -> hold releases cleanly and action PROCEEDS.
+        let app2 = make_headless_test_app();
+        let epoch2 = app2.steer_epoch.load(Ordering::Acquire);
+        app2.voice_barge_in_speech.store(true, Ordering::Release);
+        let bg2 = app2.clone();
+        let h2 = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let _guard = AsrInFlightGuard::enter(bg2.clone());
+            bg2.voice_barge_in_speech.store(false, Ordering::Release);
+            thread::sleep(Duration::from_millis(40));
+            bg2.route_duplex_during_run("응".into(), "smart".into(), false, "");
+        });
+        let outcome2 = app2.wait_for_voice_barge_in_verdict(epoch2, 2000);
+        h2.join().unwrap();
+        assert_eq!(outcome2, BargeInWaitOutcome::Proceed);
+    }
+
+    #[test]
+    fn sleep_interruptible_wakes_immediately_on_live_steer_and_mutating_classifier_works() {
+        let app = make_headless_test_app();
+        let epoch = app.steer_epoch.load(Ordering::Acquire);
+        let bg = app.clone();
+        let h = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            bg.steer_epoch.fetch_add(1, Ordering::AcqRel);
+        });
+        let t0 = Instant::now();
+        let out = app.sleep_interruptible(epoch, 1500);
+        h.join().unwrap();
+        assert_eq!(out, BargeInWaitOutcome::Preempted);
+        assert!(t0.elapsed() < Duration::from_millis(400));
+
+        let mut click_act = ParsedAiAction::done(String::new());
+        click_act.action = "click".into();
+        assert!(is_mutating_action(&click_act));
+        assert!(!is_mutating_action(&ParsedAiAction::done("ok".into())));
+        let mut see_act = ParsedAiAction::done(String::new());
+        see_act.action = "see_screen".into();
+        assert!(!is_mutating_action(&see_act));
+
+        let blk = format_steering_directive_block(&["85로 바꿔줘".into()]);
+        assert!(blk.contains("85로 바꿔줘"));
+        assert!(format_steering_directive_block(&[]).is_empty());
     }
 }

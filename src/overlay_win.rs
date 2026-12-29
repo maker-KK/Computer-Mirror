@@ -160,6 +160,7 @@ fn hud_state_rgb(state: &str) -> (u8, u8, u8, bool) {
         "listening" => (34, 197, 94, true),
         "transcribing" => (56, 189, 248, true),
         "running" => (129, 140, 248, true),
+        "steering" => (251, 146, 60, true),
         "speaking" => (245, 158, 11, true),
         "done" => (45, 212, 191, false),
         "error" | "blocked" => (239, 68, 68, true),

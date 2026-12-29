@@ -14,8 +14,7 @@
 //!   (zero-PIN owner auto-auth + optional 6-digit PIN + `smart`/`fast`/`accurate` profile switching).
 
 use crate::mobile_ai::{
-    build_chat_body_ex, parse_ai_action, post_local_openai_chat, ChatTurn,
-    ParsedAiAction, CM_STEP_JSON_SCHEMA,
+    build_chat_body_ex, parse_ai_action, ChatTurn, ParsedAiAction, CM_STEP_JSON_SCHEMA,
 };
 use crate::mobile_ws::{
     base64_encode, json_escape, parse_json, read_http_request, read_ws_frame, write_http_response,
@@ -97,6 +96,7 @@ Coordinate rule: x, y for click etc. are integer coordinates normalized from top
 Safety rule: if an app is already in [Open Windows], use focus_window instead of open_app. Only close a window (alt+f4/close) at most once when that requested app is actively focused; never close unrelated apps.
 Conversation rule:
 - Follow references to previous turns (\"open that\", \"the first file\", \"the one next to it\").
+- If [Live User Steering] appears, it immediately supersedes any earlier plan or pending step — obey the latest user correction on the current screen.
 - Reply in English (or match the user's language if they write in Korean). When finished or answering a question, immediately return \"done\" with a non-empty \"message\"."
         );
     }
@@ -159,6 +159,7 @@ Conversation rule:
 안전 규칙: 이미 [열려 있는 창 목록]에 있는 앱은 open_app 대신 focus_window로 전환하세요. alt+f4·창 닫기는 요청한 앱 창이 실제 활성 상태일 때만 최대 1회 수행하고 다른 앱은 절대 닫지 마세요.
 대화 규칙:
 - 이전 대화 맥락(\"그거 열어줘\", \"첫 번째 파일 이름\", \"옆에 거\")을 이어서 이해하세요.
+- [실시간 사용자 방향 수정]이 있으면 이전 계획·남은 단계보다 최우선으로 즉시 반영해 현재 화면 기준으로 수정 수행하세요.
 - 목표가 끝났거나 단순 질문·설명이라면 즉시 \"done\"으로 답하고 \"message\"를 비워 두지 마세요."
     )
 }
@@ -969,6 +970,37 @@ impl DesktopVisionClient {
         profile: &str,
         complex_plan: bool,
     ) -> Result<(String, String, u128), String> {
+        self.plan_step_structured_abortable(
+            sys_prompt,
+            history,
+            user_prompt,
+            jpeg_bytes,
+            profile,
+            complex_plan,
+            || false,
+        )
+    }
+
+    /// Abortable variant of `plan_step_structured` that cancels in-flight local LLM HTTP
+    /// inference within ~100 ms when `should_abort()` triggers (voice `Stop`, `LiveSteer`,
+    /// or `ReplaceTask` preemption). Never falls through to backup models once aborted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_step_structured_abortable<F>(
+        &self,
+        sys_prompt: &str,
+        history: &[ChatTurn],
+        user_prompt: &str,
+        jpeg_bytes: Option<&[u8]>,
+        profile: &str,
+        complex_plan: bool,
+        mut should_abort: F,
+    ) -> Result<(String, String, u128), String>
+    where
+        F: FnMut() -> bool,
+    {
+        if should_abort() {
+            return Err(crate::mobile_ai::DUPLEX_ABORT_ERR.to_owned());
+        }
         let cfg = self.cfg.lock().unwrap().clone();
         let b64_owned = jpeg_bytes
             .filter(|b| !b.is_empty())
@@ -995,7 +1027,9 @@ impl DesktopVisionClient {
 
             let route_params = |model: &str, is_fast_slot: bool, is_acc_slot: bool| -> (&str, Option<u32>, u32) {
                 let low = model.to_ascii_lowercase();
-                let force_low_think = low.contains("glimmer") || low.contains("mistral");
+                // Agent-Venus defaults to xhigh reasoning; cap to "low" for fast GUI step latency.
+                let force_low_think =
+                    low.contains("glimmer") || low.contains("mistral") || low.contains("venus");
                 let want_complex = complex_plan || is_acc_slot;
                 if force_low_think {
                     if want_complex && !is_fast_slot {
@@ -1042,6 +1076,9 @@ impl DesktopVisionClient {
             let mut tried_urls: Vec<String> = Vec::new();
             let mut last_local_err: Option<String> = None;
             for (url, model, effort, budget, max_tok) in order {
+                if should_abort() {
+                    return Err(crate::mobile_ai::DUPLEX_ABORT_ERR.to_owned());
+                }
                 if tried_urls.iter().any(|u| u == url) {
                     continue;
                 }
@@ -1072,27 +1109,16 @@ impl DesktopVisionClient {
                     budget,
                     schema_opt,
                 );
-                let retry_without_schema = || {
-                    let mut unsupported = self.schema_unsupported_urls.lock().unwrap();
-                    if !unsupported.iter().any(|u| u == url) {
-                        unsupported.push(url.clone());
-                    }
-                    drop(unsupported);
-                    let fallback_body = build_chat_body_ex(
-                        model,
-                        sys_prompt,
-                        history,
-                        user_prompt,
-                        b64_opt,
-                        max_tok,
-                        effort,
-                        budget,
-                        None,
-                    );
-                    post_local_openai_chat(url, &api_key, &fallback_body)
-                };
-                let resp = match post_local_openai_chat(url, &api_key, &body) {
+                let resp = match crate::mobile_ai::post_local_openai_chat_abortable(
+                    url,
+                    &api_key,
+                    &body,
+                    &mut should_abort,
+                ) {
                     Ok(raw) => Ok(raw),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        return Err(crate::mobile_ai::DUPLEX_ABORT_ERR.to_owned());
+                    }
                     Err(e)
                         if use_schema
                             && (e.to_string().contains(" 400")
@@ -1100,20 +1126,78 @@ impl DesktopVisionClient {
                                 || e.to_string().contains("json_schema")
                                 || e.to_string().contains("response_format")) =>
                     {
-                        retry_without_schema()
+                        {
+                            let mut unsupported = self.schema_unsupported_urls.lock().unwrap();
+                            if !unsupported.iter().any(|u| u == url) {
+                                unsupported.push(url.clone());
+                            }
+                        }
+                        let fallback_body = build_chat_body_ex(
+                            model,
+                            sys_prompt,
+                            history,
+                            user_prompt,
+                            b64_opt,
+                            max_tok,
+                            effort,
+                            budget,
+                            None,
+                        );
+                        match crate::mobile_ai::post_local_openai_chat_abortable(
+                            url,
+                            &api_key,
+                            &fallback_body,
+                            &mut should_abort,
+                        ) {
+                            Err(ie) if ie.kind() == io::ErrorKind::Interrupted => {
+                                return Err(crate::mobile_ai::DUPLEX_ABORT_ERR.to_owned());
+                            }
+                            other => other,
+                        }
                     }
                     Err(e) => Err(e),
                 };
                 match resp {
                     Ok(raw) => {
+                        if should_abort() {
+                            return Err(crate::mobile_ai::DUPLEX_ABORT_ERR.to_owned());
+                        }
                         if let Some(content) = extract_content(&raw) {
                             let trimmed = content.trim();
                             if use_schema && parse_json(trimmed).is_none() {
-                                if let Ok(retry_raw) = retry_without_schema() {
-                                    if let Some(retry_content) = extract_content(&retry_raw) {
-                                        let llm_ms = t0.elapsed().as_millis();
-                                        return Ok((retry_content.trim().to_owned(), model.clone(), llm_ms));
+                                {
+                                    let mut unsupported = self.schema_unsupported_urls.lock().unwrap();
+                                    if !unsupported.iter().any(|u| u == url) {
+                                        unsupported.push(url.clone());
                                     }
+                                }
+                                let fallback_body = build_chat_body_ex(
+                                    model,
+                                    sys_prompt,
+                                    history,
+                                    user_prompt,
+                                    b64_opt,
+                                    max_tok,
+                                    effort,
+                                    budget,
+                                    None,
+                                );
+                                match crate::mobile_ai::post_local_openai_chat_abortable(
+                                    url,
+                                    &api_key,
+                                    &fallback_body,
+                                    &mut should_abort,
+                                ) {
+                                    Ok(retry_raw) => {
+                                        if let Some(retry_content) = extract_content(&retry_raw) {
+                                            let llm_ms = t0.elapsed().as_millis();
+                                            return Ok((retry_content.trim().to_owned(), model.clone(), llm_ms));
+                                        }
+                                    }
+                                    Err(ie) if ie.kind() == io::ErrorKind::Interrupted => {
+                                        return Err(crate::mobile_ai::DUPLEX_ABORT_ERR.to_owned());
+                                    }
+                                    Err(_) => {}
                                 }
                             }
                             let llm_ms = t0.elapsed().as_millis();
@@ -1138,6 +1222,10 @@ impl DesktopVisionClient {
                     ));
                 }
             }
+        }
+
+        if should_abort() {
+            return Err(crate::mobile_ai::DUPLEX_ABORT_ERR.to_owned());
         }
 
         // 2. Remote HTTPS Gateway fallback (zero-PIN over private VPN; optional PIN fallback if 401).

@@ -156,26 +156,146 @@ impl ParsedAiAction {
 }
 
 /// Korean-first full-duplex classification for speech arriving while an AI task is already running.
+/// Modeled on real-time full-duplex delegation (`Backchannel` stays non-intrusive, `Stop` halts,
+/// `ReplaceTask` cancels & pivots immediately, `LiveSteer` preempts stale actions & updates the
+/// active task, and `QueueNext` appends a follow-up turn).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DuplexIntent {
+    Backchannel,
     Stop,
-    QueueNext,
+    ReplaceTask,
     LiveSteer,
+    QueueNext,
+}
+
+/// Sentinel error message returned when an in-flight local LLM HTTP call is aborted
+/// immediately by a duplex `Stop`, `LiveSteer`, or `ReplaceTask` preemption.
+pub const DUPLEX_ABORT_ERR: &str = "aborted_by_duplex_preempt";
+
+/// Returns the cleaned replacement task if the utterance cancels the current task and pivots
+/// to a new goal in one breath (e.g. "아냐 그만하고 유튜브 열어줘" -> "유튜브 열어줘").
+pub fn extract_replace_task(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    const REPLACE_PREFIXES_KO: &[&str] = &[
+        "아니야 그만하고",
+        "아냐 그만하고",
+        "아니 그만하고",
+        "아니야 취소하고",
+        "아냐 취소하고",
+        "아니 취소하고",
+        "이거 그만하고",
+        "이거 취소하고",
+        "이거 중단하고",
+        "이거 멈추고",
+        "방금 거 취소하고",
+        "방금거 취소하고",
+        "방금 거 말고",
+        "방금거 말고",
+        "다 취소하고",
+        "전부 취소하고",
+        "그만하고",
+        "그만두고",
+        "취소하고",
+        "중단하고",
+        "멈추고",
+        "이거 말고",
+        "이거말고",
+        "저거 말고",
+        "저거말고",
+    ];
+    for p in REPLACE_PREFIXES_KO {
+        if let Some(rest) = trimmed.strip_prefix(p) {
+            let cleaned = rest
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | '~' | '·')
+                })
+                .trim();
+            if cleaned.chars().count() >= 2 {
+                return Some(cleaned.to_owned());
+            }
+        }
+    }
+    const REPLACE_PREFIXES_EN: &[&str] = &[
+        "never mind,",
+        "never mind ",
+        "nevermind,",
+        "nevermind ",
+        "forget that,",
+        "forget that ",
+        "scratch that,",
+        "scratch that ",
+        "cancel that and ",
+        "stop that and ",
+        "instead of that,",
+        "instead of that ",
+    ];
+    for p in REPLACE_PREFIXES_EN {
+        if low.starts_with(p) {
+            let cleaned = trimmed[p.len()..]
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | '-')
+                })
+                .trim();
+            if cleaned.chars().count() >= 2 {
+                return Some(cleaned.to_owned());
+            }
+        }
+    }
+    None
 }
 
 pub fn classify_duplex_intent(text: &str) -> DuplexIntent {
     let clean = text.trim().to_ascii_lowercase();
     let compact: String = clean
         .chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '.' | '!' | '?' | ',' | '。' | '！'))
+        .filter(|c| !c.is_whitespace() && !matches!(c, '.' | '!' | '?' | ',' | '。' | '！' | '~'))
         .collect();
+    if compact.is_empty() {
+        return DuplexIntent::Backchannel;
+    }
+
+    // 1. Cancel-and-pivot ("취소하고 ~", "이거 말고 ~", "never mind, ...") beats plain Stop/LiveSteer.
+    if extract_replace_task(text).is_some() {
+        return DuplexIntent::ReplaceTask;
+    }
+
+    // 2. Pure emergency stop utterances (no trailing replacement goal).
     const STOP_EXACT: &[&str] = &[
-        "멈춰", "멈춰줘", "정지", "스톱", "그만", "그만해", "취소", "취소해", "중단", "중단해",
+        "멈춰", "멈춰줘", "멈춰라", "멈춰요", "정지", "정지해", "정지해줘",
+        "스톱", "스탑", "스톱해", "스탑해", "그만", "그만해", "그만해줘", "그만둬",
+        "취소", "취소해", "취소해줘", "중단", "중단해", "중단해줘",
+        "하지마", "하지마요", "하지말아", "잠깐만멈춰", "잠깐멈춰",
         "stop", "cancel", "abort", "halt",
     ];
-    if STOP_EXACT.iter().any(|w| compact == *w || compact.starts_with(w) && compact.len() <= w.len() + 3) {
+    let compact_chars = compact.chars().count();
+    if STOP_EXACT.iter().any(|w| {
+        let wc = w.chars().count();
+        compact == *w || (compact.starts_with(w) && compact_chars <= wc + 2)
+    }) {
         return DuplexIntent::Stop;
     }
+
+    // 3. Non-intrusive backchannels / brief acknowledgments ("응", "음", "좋아", "오케이", "계속해").
+    //    Only match exact short utterances so real commands like "좋아 대신 크롬 열어" still steer!
+    const BACKCHANNEL_EXACT: &[&str] = &[
+        "응", "응응", "어", "어어", "음", "음음", "흠", "아", "아아", "네", "네네", "예",
+        "오케이", "오키", "옥케이", "알겠어", "알겠어요", "알았어", "알았어요",
+        "그래", "그래요", "좋아", "좋아요", "굿", "잘하네", "잘했어", "잘했어요",
+        "계속", "계속해", "계속해줘", "그대로", "그대로해", "그대로해줘",
+        "맞아", "맞아요", "고마워", "고마워요", "감사", "감사해", "감사합니다",
+        "ok", "okay", "yes", "yeah", "yep", "yup", "uhhuh", "uh-huh",
+        "mmhmm", "mm-hmm", "mhm", "hmm", "nice", "good", "great", "cool",
+        "continue", "keepgoing", "goahead", "thanks", "thankyou",
+    ];
+    if BACKCHANNEL_EXACT.iter().any(|w| compact == *w) {
+        return DuplexIntent::Backchannel;
+    }
+
+    // 4. Deferred follow-up commands ("그리고 ~", "끝나면 ~", "after that ...").
     const QUEUE_PREFIXES: &[&str] = &[
         "그리고", "그다음", "그 다음", "끝나면", "끝나고", "다 되면", "다되면", "이어서",
         "다음에", "다음으로", "순차", "나중에", "다 하고", "하고 나서",
@@ -184,6 +304,8 @@ pub fn classify_duplex_intent(text: &str) -> DuplexIntent {
     if QUEUE_PREFIXES.iter().any(|p| clean.starts_with(p)) {
         return DuplexIntent::QueueNext;
     }
+
+    // 5. Everything else spoken mid-flight is an active task steering correction.
     DuplexIntent::LiveSteer
 }
 
@@ -1422,6 +1544,25 @@ fn extract_json_object_slice(raw: &str) -> Option<&str> {
 // --- Pure-Rust Loopback HTTP POST Client (OpenAI /v1/chat/completions) ---
 
 pub fn post_local_openai_chat(url: &str, api_key: &str, body: &str) -> io::Result<String> {
+    post_local_openai_chat_abortable(url, api_key, body, || false)
+}
+
+/// Loopback-only OpenAI-compatible chat POST that polls `should_abort()` every ~100 ms while
+/// waiting for the model response. When a voice `Stop`, `LiveSteer`, or `ReplaceTask` preempts
+/// the step, dropping the `TcpStream` cancels generation immediately instead of waiting for a
+/// stale multi-second response.
+pub fn post_local_openai_chat_abortable<F>(
+    url: &str,
+    api_key: &str,
+    body: &str,
+    mut should_abort: F,
+) -> io::Result<String>
+where
+    F: FnMut() -> bool,
+{
+    if should_abort() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, DUPLEX_ABORT_ERR));
+    }
     let without_scheme = url
         .strip_prefix("http://")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "only loopback http:// allowed"))?;
@@ -1444,8 +1585,9 @@ pub fn post_local_openai_chat(url: &str, api_key: &str, body: &str) -> io::Resul
         ));
     }
 
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(90)))?;
+    let addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
 
     let auth_line = if !api_key.is_empty() {
@@ -1465,8 +1607,31 @@ pub fn post_local_openai_chat(url: &str, api_key: &str, body: &str) -> io::Resul
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let mut raw = Vec::with_capacity(4096);
+    let mut buf = [0u8; 4096];
+    loop {
+        if should_abort() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, DUPLEX_ABORT_ERR));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "local LLM response timed out after 90s",
+            ));
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -1695,9 +1860,33 @@ mod tests {
 
         assert_eq!(classify_duplex_intent("멈춰!"), DuplexIntent::Stop);
         assert_eq!(classify_duplex_intent("stop"), DuplexIntent::Stop);
+        assert_eq!(classify_duplex_intent("하지 마"), DuplexIntent::Stop);
+        assert_eq!(classify_duplex_intent("응"), DuplexIntent::Backchannel);
+        assert_eq!(classify_duplex_intent("오케이"), DuplexIntent::Backchannel);
+        assert_eq!(classify_duplex_intent("음..."), DuplexIntent::Backchannel);
+        assert_eq!(classify_duplex_intent("계속해줘"), DuplexIntent::Backchannel);
+        assert_eq!(classify_duplex_intent("mm-hmm"), DuplexIntent::Backchannel);
+        assert_eq!(classify_duplex_intent("아냐 그만하고 유튜브 열어줘"), DuplexIntent::ReplaceTask);
+        assert_eq!(
+            extract_replace_task("아냐 그만하고 유튜브 열어줘").as_deref(),
+            Some("유튜브 열어줘")
+        );
+        assert_eq!(classify_duplex_intent("취소하고 메모장 켜줘"), DuplexIntent::ReplaceTask);
+        assert_eq!(
+            extract_replace_task("취소하고 메모장 켜줘").as_deref(),
+            Some("메모장 켜줘")
+        );
+        assert_eq!(classify_duplex_intent("이거 말고 계산기 열어"), DuplexIntent::ReplaceTask);
+        assert_eq!(classify_duplex_intent("never mind, open Chrome"), DuplexIntent::ReplaceTask);
+        assert_eq!(
+            extract_replace_task("never mind, open Chrome").as_deref(),
+            Some("open Chrome")
+        );
         assert_eq!(classify_duplex_intent("그리고 메모장 열어줘"), DuplexIntent::QueueNext);
         assert_eq!(classify_duplex_intent("끝나면 브라우저 닫아"), DuplexIntent::QueueNext);
         assert_eq!(classify_duplex_intent("아니 왼쪽 버튼 눌러"), DuplexIntent::LiveSteer);
+        assert_eq!(classify_duplex_intent("85로 바꿔줘"), DuplexIntent::LiveSteer);
+        assert_eq!(classify_duplex_intent("좋아 대신 크롬 열어줘"), DuplexIntent::LiveSteer);
 
         assert!(is_korean_explain_request("이 버튼 뭐야?"));
         assert!(is_lazy_explain_reply("설명했습니다."));
@@ -1833,5 +2022,52 @@ mod tests {
         assert!(!is_korean_planning_task("크롬 열어줘", 3));
         assert!(is_korean_planning_task("크롬 열어줘", 4));
         assert!(is_korean_planning_task("파일 찾아서 열어줘", 1));
+    }
+
+    #[test]
+    fn post_local_openai_chat_abortable_cancels_hung_server_sub_second() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_done = Arc::new(AtomicBool::new(false));
+        let srv_flag = server_done.clone();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut tmp = [0u8; 512];
+                let _ = s.read(&mut tmp);
+                let until = Instant::now() + Duration::from_secs(3);
+                while !srv_flag.load(Ordering::Acquire) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_bg = abort.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            abort_bg.store(true, Ordering::Release);
+        });
+
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        let t0 = Instant::now();
+        let res = post_local_openai_chat_abortable(&url, "", "{}", || {
+            abort.load(Ordering::Acquire)
+        });
+        let elapsed = t0.elapsed();
+        server_done.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        let err = res.expect_err("expected duplex abort error");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(err.to_string().contains(DUPLEX_ABORT_ERR));
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "abort took too long: {elapsed:?}"
+        );
     }
 }
