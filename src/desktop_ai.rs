@@ -4608,6 +4608,10 @@ pub(crate) fn window_title_matches_query(title: &str, query: &str) -> bool {
         ("word", "워드"),
         ("excel", "엑셀"),
         ("powerpoint", "파워포인트"),
+        ("aside", "어사이드"),
+        ("slack", "슬랙"),
+        ("notion", "노션"),
+        ("discord", "디스코드"),
     ];
     ALIAS_PAIRS.iter().any(|&(a, b)| {
         (q.contains(a) && t.contains(b)) || (q.contains(b) && t.contains(a))

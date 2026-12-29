@@ -774,6 +774,22 @@ fn parse_open_app_name(norm: &str) -> Option<String> {
         }
     }
     for suf in [
+        " 맨 위로 올려줘",
+        " 맨 위로 올려",
+        " 맨위로 올려줘",
+        " 맨위로 올려",
+        " 위로 올려줘",
+        " 위로 올려",
+        " 앞으로 올려줘",
+        " 앞으로 올려",
+        " 앞으로 띄워줘",
+        " 앞으로 띄워",
+        " 앞으로 가져와줘",
+        " 앞으로 가져와",
+        " 창 올려줘",
+        " 창 올려",
+        " 창 띄워줘",
+        " 창 띄워",
         " 열어줘",
         " 열어",
         " 켜줘",
@@ -783,14 +799,29 @@ fn parse_open_app_name(norm: &str) -> Option<String> {
         " 실행",
         " 띄워줘",
         " 띄워",
+        " 올려줘",
+        " 올려",
         " 창으로 가줘",
         " 창으로 가",
         "로 전환해줘",
         "으로 전환해줘",
     ] {
         if let Some(head) = norm.strip_suffix(suf) {
-            let clean = head.trim();
-            if !clean.is_empty() && !clean.contains("파일") && !clean.contains("폴더") {
+            let mut clean = head.trim();
+            for particle in [" 창을", " 창를", " 창", "을", "를"] {
+                if let Some(stripped) = clean.strip_suffix(particle) {
+                    let s = stripped.trim();
+                    if !s.is_empty() {
+                        clean = s;
+                        break;
+                    }
+                }
+            }
+            if !clean.is_empty()
+                && !clean.contains("파일")
+                && !clean.contains("폴더")
+                && !matches!(clean, "화면" | "스크롤" | "볼륨" | "소리" | "음량" | "밝기" | "조금" | "살짝" | "많이" | "더")
+            {
                 return Some(clean.to_owned());
             }
         }
@@ -801,6 +832,7 @@ fn parse_open_app_name(norm: &str) -> Option<String> {
 fn canonical_app_alias(name: &str, mac: bool) -> Option<(&'static str, &'static [&'static str])> {
     let key = name.trim().replace(' ', "");
     match key.as_str() {
+        "aside" | "어사이드" | "어싸이드" => Some(("Aside", &["aside", "어사이드"])),
         "chrome" | "크롬" | "구글크롬" => Some((if mac { "Google Chrome" } else { "chrome" }, &["chrome", "크롬"])),
         "edge" | "엣지" | "msedge" => Some((if mac { "Microsoft Edge" } else { "msedge" }, &["edge", "엣지"])),
         "safari" | "사파리" => Some(("Safari", &["safari", "사파리"])),
@@ -815,6 +847,8 @@ fn canonical_app_alias(name: &str, mac: bool) -> Option<(&'static str, &'static 
         "excel" | "엑셀" => Some((if mac { "Microsoft Excel" } else { "excel" }, &["excel", "엑셀"])),
         "slack" | "슬랙" => Some(("Slack", &["slack", "슬랙"])),
         "discord" | "디스코드" => Some(("Discord", &["discord", "디스코드"])),
+        "notion" | "노션" => Some(("Notion", &["notion", "노션"])),
+        "obsidian" | "옵시디언" => Some(("Obsidian", &["obsidian", "옵시디언"])),
         "settings" | "설정" => Some((if mac { "System Settings" } else { "ms-settings:" }, &["settings", "설정"])),
         _ => None,
     }
@@ -822,7 +856,27 @@ fn canonical_app_alias(name: &str, mac: bool) -> Option<(&'static str, &'static 
 
 fn resolve_app_or_window(name: &str, ctx: &InstantContext<'_>) -> Option<Vec<ParsedAiAction>> {
     let mac = is_mac(ctx);
-    let (canonical, window_needles) = canonical_app_alias(name, mac)?;
+    let Some((canonical, window_needles)) = canonical_app_alias(name, mac) else {
+        // Fallback: if the user named an already-open window directly (e.g. "FocusHub 올려"),
+        // switch straight to it in 0 ms without invoking the LLM!
+        let needle = name.trim().to_lowercase();
+        if ctx.is_local_win && needle.chars().count() >= 2 {
+            for win in ctx.open_windows {
+                if win.to_lowercase().contains(&needle) {
+                    let mut a = ParsedAiAction::done(String::new());
+                    a.action = "focus_window".into();
+                    a.title = win.clone();
+                    a.thought = if crate::i18n::is_korean() {
+                        format!("열린 창 '{win}' 즉시 전환")
+                    } else {
+                        format!("Focus open window '{win}'")
+                    };
+                    return Some(vec![a]);
+                }
+            }
+        }
+        return None;
+    };
 
     if ctx.is_local_win {
         // Prefer focusing an already-open window (instant 0ms switch!)
@@ -1031,6 +1085,25 @@ mod tests {
                 assert_eq!(a[0].title, "Google Chrome - Naver");
             }
             other => panic!("unexpected: {other:?}"),
+        }
+
+        let aside_wins = vec![
+            "Twitter Post Verification".to_owned(),
+            "FocusHub · 프로젝트 - Aside".to_owned(),
+        ];
+        let aside_ctx = win_local_ctx(&aside_wins, &[], None);
+        for cmd in ["어사이드 올려", "어사이드를 맨 위로 올려줘", "FocusHub 올려"] {
+            match try_resolve(cmd, &aside_ctx) {
+                InstantResolution::Actions(a) => {
+                    assert_eq!(a[0].action, "focus_window", "cmd={cmd}");
+                    assert!(a[0].title.contains("Aside"), "cmd={cmd}");
+                }
+                other => panic!("expected instant focus_window for {cmd}, got {other:?}"),
+            }
+        }
+        match try_resolve("화면 위로 올려", &aside_ctx) {
+            InstantResolution::Actions(a) => assert_eq!(a[0].action, "scroll"),
+            other => panic!("expected scroll, got {other:?}"),
         }
     }
 }

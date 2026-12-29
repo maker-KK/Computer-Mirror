@@ -1751,6 +1751,17 @@ fn is_tab_or_dismiss_close_action(act: &ParsedAiAction, uia_pairs: &[(u32, Strin
     false
 }
 
+fn is_two_cycle_oscillation(recent_sigs: &VecDeque<String>, cur_sig: &str) -> bool {
+    if recent_sigs.len() < 3 {
+        return false;
+    }
+    let n = recent_sigs.len();
+    let prev1 = &recent_sigs[n - 1];
+    let prev2 = &recent_sigs[n - 2];
+    let prev3 = &recent_sigs[n - 3];
+    cur_sig == prev2 && prev1 == prev3 && cur_sig != prev1
+}
+
 fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run: bool) {
     let max_steps = if dry_run { 1 } else { MAX_LIVE_STEPS };
     const MAX_PREEMPTS: usize = 16;
@@ -1760,6 +1771,7 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
     let mut final_msg = String::new();
     let mut prev_img_hash: Option<u64> = None;
     let mut prev_action_sig = String::new();
+    let mut recent_action_sigs: VecDeque<String> = VecDeque::with_capacity(6);
     let mut same_action_streak: usize = 0;
     let mut consecutive_stuck: usize = 0;
     let mut closed_count: usize = 0;
@@ -1812,6 +1824,7 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             }
             ledger_plan.clear();
             ledger_next_step.clear();
+            recent_action_sigs.clear();
             same_action_streak = 0;
             consecutive_stuck = 0;
             force_vision = true;
@@ -2343,10 +2356,41 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
                 "- ⚠️ You repeated the exact same action! Use a different tool, coordinates, or window switch — or report why via done.\n",
                 "- ⚠️ 직전과 동일한 행동을 반복했습니다! 다른 도구·좌표·창 전환을 사용하거나 불가능하면 done으로 이유를 보고하세요.\n",
             ));
+        } else if !dry_run
+            && !matches!(
+                act.action.as_str(),
+                "key_sequence" | "scroll" | "key_hold" | "mouse_move_relative"
+            )
+            && is_two_cycle_oscillation(&recent_action_sigs, &cur_sig)
+        {
+            append_dive_trace(
+                "OSCILLATION_ABORT",
+                &format!(
+                    "step={step} action={} title=\"{}\" app=\"{}\" detected A-B-A-B ping-pong",
+                    act.action, act.title, act.app
+                ),
+            );
+            app.report_error(&if crate::i18n::is_korean() {
+                format!(
+                    "두 동작/창 전환({})이 번갈아 반복(핑퐁)되어 자동 중단했습니다.",
+                    act.action
+                )
+            } else {
+                format!(
+                    "Stopped automatically after detecting an alternating A-B-A-B loop ({}).",
+                    act.action
+                )
+            });
+            app.running.store(false, Ordering::Release);
+            return;
         } else if cur_sig != prev_action_sig {
             same_action_streak = 0;
         }
-        prev_action_sig = cur_sig;
+        prev_action_sig = cur_sig.clone();
+        recent_action_sigs.push_back(cur_sig);
+        while recent_action_sigs.len() > 6 {
+            recent_action_sigs.pop_front();
+        }
 
         // Destructive window-close guard: prevent closing unrelated apps after target already closed.
         if !dry_run && act.action != "done" && act.action != "finish" && is_window_close_action(&act, &uia_pairs) {
@@ -3934,9 +3978,9 @@ mod tests {
     use super::{
         asr_hud_label, clamp_rect_to_work_area, compute_edge_dock_dips, extract_named_app_in_task,
         format_steering_directive_block, is_mutating_action, is_tab_or_dismiss_close_action,
-        is_window_close_action, should_drop_short_bypass_utterance, task_allows_bulk_close,
-        task_wants_new_window, AsrInFlightGuard, BargeInWaitOutcome, DesktopAppState,
-        DuplexRouteOutcome,
+        is_two_cycle_oscillation, is_window_close_action, should_drop_short_bypass_utterance,
+        task_allows_bulk_close, task_wants_new_window, AsrInFlightGuard, BargeInWaitOutcome,
+        DesktopAppState, DuplexRouteOutcome,
     };
     use crate::config::AppConfig;
     use crate::desktop_ai::{DesktopVisionClient, DesktopVisionConfig};
@@ -4209,5 +4253,12 @@ mod tests {
         let blk = format_steering_directive_block(&["85로 바꿔줘".into()]);
         assert!(blk.contains("85로 바꿔줘"));
         assert!(format_steering_directive_block(&[]).is_empty());
+
+        let mut hist = VecDeque::new();
+        hist.push_back("focus_window:Aside".into());
+        hist.push_back("focus_window:Twitter".into());
+        hist.push_back("focus_window:Aside".into());
+        assert!(is_two_cycle_oscillation(&hist, "focus_window:Twitter"));
+        assert!(!is_two_cycle_oscillation(&hist, "focus_window:Notepad"));
     }
 }
