@@ -12,6 +12,20 @@
 
 ---
 
+## 최신 Dive 업데이트 (v2.4+ 실시간 음성 인터럽트 · CUA · 로컬 STT 실측)
+
+- **실시간 한국어 음성 끼어들기(Barge-In) & 5-Way 듀플렉스 라우팅:** 에이전트가 화면을 조작하는 도중에도 턴 종료를 기다리지 않고 말로 즉시 개입할 수 있습니다. 발화 의도를 `Backchannel`(계속 진행) · `Stop`(즉시 안전 정지) · `ReplaceTask`(작업 즉시 교체) · `LiveSteer`(실행 중 방향 수정) · `QueueNext`(다음 작업 대기열) 5갈래로 분류하며, 100 ms 이내 진행 중 로컬 LLM HTTP 요청 중단, `steer_epoch` 구(舊) 액션 방화벽, 발화 시작 감지 선제 대기 가드까지 결합했습니다(실측 `LiveSteer 474 ms` / `ReplaceTask 230 ms`, Rust 릴리스 테스트 **122 / 122** 전 OS 통과).
+- **A-B-A-B 창 진동(Oscillation) 탈출 가드 & 0 ms 한국어 창 올리기 규칙:** 두 창을 번갈아 포커스하는 무한 루프(`A → B → A → B`)를 자동 감지해 중단하며, `"어사이드 올려"` · `"맨 위로 올려"` 등 열린 창 직접 매칭 명령은 VLM 왕복 없이 **0 ms**로 즉시 실행합니다.
+- **CUA 특화 로컬 VLM 저추론 예산 라우팅:** `Agent-Venus-35BA3B` (NVFP4) 등 로컬 CUA 모델에 맞춰 경량/복합 추론 예산(`fast_budget=64`, `complex_budget=192`)을 자동 조절합니다(웜 클릭 JSON ~1.28초, 좌표 오차 0.0 px).
+- **추천 로컬 OpenAI HTTP STT — `Cohere Transcribe 2.0 (2B)`:** `desktop-ai.json`의 `asr_endpoint`를 로컬 OpenAI `/v1/audio/transcriptions` 서버에 연결할 수 있으며, 바로 띄워 쓸 수 있는 루프백 전용 보안 서버 스크립트([scripts/cohere_asr_server.py](scripts/cohere_asr_server.py))를 포함했습니다. RTX Spark N1X(BF16 CUDA) 19개 클립(표준 한영 혼용 11개 + 무음 팬 소음 + 원거리·빠른 발화·잔향 소음 하드 6개) 실측에서 `Cohere Transcribe 2.0`이 속도·원거리 정확도·무음 환각 차단 모두 1위를 기록했습니다.
+
+| 로컬 STT 모델 (16 kHz WAV, BF16 CUDA) | VRAM | 표준 평균 지연 (11문장) | 긴급 `"멈춰"` | 원거리 하드 공정 CER (6문장) | 무음/팬 소음 (`12_silence_hum`) |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **`CohereLabs/cohere-transcribe-2.0` (2B, Apache-2.0)** | ~4.0 GiB | **261.8 ms** (1.72× 빠름) | **141.3 ms** | **2.71%** (1위) | ✅ `""` (**환각 0%**) |
+| `openai/whisper-large-v3-turbo` | ~1.6 GiB | 450.8 ms | 390.8 ms | 4.99% | ❌ `"감사합니다."` |
+| `Qwen/Qwen3-ASR-1.7B` | ~3.8 GiB | 530.2 ms | 183.0 ms | 8.83% | ❌ `"그렇죠."` |
+| `CohereLabs/cohere-transcribe-2.0-nano` (450M) | ~0.9 GiB | 168.5 ms | 87.4 ms | 15.93% | ✅ `""` |
+
 ## v2.4 신규 기능 — 제로클라우드 로컬 AI Computer-Use (`mirror-ai` · `mirror-mobile` · iOS/macOS)
 
 - **상주 UIA 고속 경로 + 온디맨드 비전 하이브리드:** 영속 UTF-8 Windows UIA 워커(`UiaWorker`)와 네이티브 OS 도구(`search_files`, `open_path`, `open_app`, `clipboard`)를 우선 실행하고, 화면 해석이 필요할 때만 실시간 프레임 비전을 호출합니다.

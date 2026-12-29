@@ -12,6 +12,20 @@ Built directly on native OS GPU & media pipelines (**DXGI + Direct3D 11 + Media 
 
 ---
 
+## What's New in Dive (v2.4+ Duplex Voice & Local STT Update)
+
+- **Preemptive Real-Time Voice Barge-In & 5-Way Duplex Intent Routing:** Interrupt or steer a running desktop agent mid-flight in Korean or English without waiting for the current VLM step to finish. Spoken utterances are classified into `Backchannel` (keep going), `Stop` (immediate safe halt), `ReplaceTask` (drop current goal & start new task), `LiveSteer` (inject highest-priority mid-flight correction), or `QueueNext` — backed by sub-100 ms abortable local LLM HTTP calls, a `steer_epoch` stale-action firewall, and speech-onset pause guards (`474 ms` LiveSteer / `230 ms` ReplaceTask E2E measured; **122 / 122** Rust release unit tests passing across all 4 OS targets).
+- **A-B-A-B Window Oscillation Guard & 0 ms Instant Window-Raise Rules:** Detects repeating alternating window-focus loops (`A → B → A → B`) and aborts cleanly instead of looping, while direct open-window title matching and Korean raise phrases (`어사이드 올려`, `맨 위로 올려`) bring target windows to the foreground in **0 ms** with zero VLM round-trips.
+- **CUA-Specialized Local VLM & Low-Reasoning Routing:** Supports local OpenAI-compatible CUA models such as `Agent-Venus-35BA3B` (NVFP4) with automatic low-reasoning budget tuning (`fast_budget=64`, `complex_budget=192`; ~1.28 s warm action JSON, 0.0 px coordinate error).
+- **Recommended Local OpenAI HTTP STT — `Cohere Transcribe 2.0 (2B)`:** Point `asr_endpoint` in `desktop-ai.json` to any loopback OpenAI `/v1/audio/transcriptions` server (reference script included at [scripts/cohere_asr_server.py](scripts/cohere_asr_server.py)). In our 19-clip Korean + English code-switching & far-field noisy benchmark on RTX Spark N1X (BF16 CUDA), `CohereLabs/cohere-transcribe-2.0` beat Whisper-v3-Turbo and Qwen3-ASR-1.7B across speed, far-field accuracy, and silence hallucination (**0%**):
+
+| Local STT Model (16 kHz WAV, BF16 CUDA) | VRAM | Avg Latency (11 cmds) | Urgent `"멈춰"` | Hard Far-Field Fair CER (6 noisy clips) | Silence / Fan Hum (`12_silence_hum`) |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **`CohereLabs/cohere-transcribe-2.0` (2B, Apache-2.0)** | ~4.0 GiB | **261.8 ms** (1.72× faster) | **141.3 ms** | **2.71%** (1st) | ✅ `""` (**0% hallucination**) |
+| `openai/whisper-large-v3-turbo` | ~1.6 GiB | 450.8 ms | 390.8 ms | 4.99% | ❌ `"감사합니다."` |
+| `Qwen/Qwen3-ASR-1.7B` | ~3.8 GiB | 530.2 ms | 183.0 ms | 8.83% | ❌ `"그렇죠."` |
+| `CohereLabs/cohere-transcribe-2.0-nano` (450M) | ~0.9 GiB | 168.5 ms | 87.4 ms | 15.93% | ✅ `""` |
+
 ## What's New in v2.4 — Zero-Cloud Local AI Computer-Use (`mirror-ai` & `mirror-mobile` & iOS/macOS)
 
 - **UIA Fast-Path + On-Demand Vision Hybrid Loop:** Persistent UTF-8 Windows UI Automation (`UiaWorker`) + direct OS tools (`search_files`, `open_path`, Start Menu `open_app`, `clipboard_read/write`) run before vision, falling back to live frame VLM only when needed.

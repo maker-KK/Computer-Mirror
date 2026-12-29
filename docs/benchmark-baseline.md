@@ -46,3 +46,22 @@ On macOS Apple Silicon:
 3. **High-speed wheel scrolling**: rapid scroll without input queueing lag.
 4. **Large clipboard transfer (100 KB+ text & PNG screenshots)**: zero mouse/keyboard stall while transferring.
 5. **Simultaneous file transfer (`CMF2` TCP 48762)**: upload/download a 100 MB+ file while video stays smoothly at 60 fps.
+
+---
+
+## 3. Dive Local Voice STT & Preemption Benchmarks (RTX Spark N1X, BF16 CUDA)
+
+Measured across 19 local 16 kHz mono WAV clips (11 Korean + English code-switching commands, 1 two-second fan-hum silence clip, 1 real voice clip, and 6 fast/reverberant far-field noisy clips):
+
+| Local STT Model | VRAM | Std Avg Latency (11 cmds) | `"멈춰"` Latency | Std Fair CER* | Hard Far-Field Avg | Hard Fair CER* | Silence Hallucination |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`CohereLabs/cohere-transcribe-2.0` (2B)** | 4,136 MiB | **261.8 ms** | **141.3 ms** | 0.99% | **259.1 ms** | **2.71%** | ✅ `""` (0%) |
+| `openai/whisper-large-v3-turbo` | ~1.6 GiB | 450.8 ms | 390.8 ms | 0.45% | 450.7 ms | 4.99% | ❌ `"감사합니다."` |
+| `Qwen/Qwen3-ASR-1.7B` | 3,893 MiB | 530.2 ms | 183.0 ms | 1.44% | 642.8 ms | 8.83% | ❌ `"그렇죠."` |
+| `CohereLabs/cohere-transcribe-2.0-nano` (450M) | 896 MiB | 168.5 ms | 87.4 ms | 8.19% | 139.5 ms | 15.93% | ✅ `""` (0%) |
+
+*\*Fair CER normalizes valid English/Hangul loanword spellings (`GitHub↔깃허브`, `VS↔브이에스`, `Agent-Venus↔에이전트 비너스`, `Skydive↔스카이다이브`).*
+
+- **Dive Duplex Preemption E2E (isolated test harness):** `LiveSteer` **474 ms**, `ReplaceTask` **230 ms** (in-flight local LLM HTTP abort <100 ms).
+- **CUA Local VLM (`Agent-Venus-35BA3B` NVFP4, `fast_budget=64` / `complex_budget=192`):** ~1.28 s warm structured action JSON (117.1 tok/s, 0.4 s TTFT, 0.0 px coordinate error).
+- **Release Test Suite:** **122 / 122** `cargo test --release --locked` (`RUSTFLAGS="-D warnings"`).
