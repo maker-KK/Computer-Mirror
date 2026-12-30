@@ -3802,10 +3802,14 @@ fn start_dive_runtime_core(
             })
             .ok();
 
+        let mic_app_diag = app.clone();
+        let mic_silent_warned = Arc::new(AtomicBool::new(false));
+        let mic_silent_warned_lvl = mic_silent_warned.clone();
+        let vp_block_streak = Arc::new(AtomicU32::new(0));
         thread::Builder::new()
             .name("cm-wasapi-mic".into())
             .spawn(move || {
-                crate::win_audio::run_wasapi_mic_vad_with_silence(
+                crate::win_audio::run_wasapi_mic_vad_with_diag(
                     mic_alive,
                     armed_flag,
                     muted_flag,
@@ -3816,6 +3820,9 @@ fn start_dive_runtime_core(
                         {
                             mic_app.voice_barge_in_speech.store(false, Ordering::Release);
                             return;
+                        }
+                        if level > 0.004 {
+                            mic_silent_warned_lvl.store(false, Ordering::Release);
                         }
                         if mic_app.running.load(Ordering::Acquire) {
                             mic_app.voice_barge_in_speech.store(is_speech, Ordering::Release);
@@ -3849,6 +3856,17 @@ fn start_dive_runtime_core(
                                 level,
                                 true,
                             );
+                        } else if mic_silent_warned_lvl.load(Ordering::Acquire) {
+                            mic_app.update_hud(
+                                "listening",
+                                crate::i18n::tr("No mic signal", "마이크 신호 없음"),
+                                crate::i18n::tr(
+                                    "Check default input device / mute",
+                                    "Windows 기본 입력 장치·음소거 확인",
+                                ),
+                                0.0,
+                                true,
+                            );
                         } else {
                             let (lbl, det) = mic_app.idle_hud_texts();
                             mic_app.update_hud("listening", &lbl, &det, level, true);
@@ -3856,6 +3874,7 @@ fn start_dive_runtime_core(
                     },
                     move |pcm16| {
                         let a = mic_app_utt.clone();
+                        let vp_streak = vp_block_streak.clone();
                         let my_epoch = a.cancel_epoch.load(Ordering::Acquire);
                         if !a.mic_armed.load(Ordering::Acquire) {
                             a.voice_barge_in_speech.store(false, Ordering::Release);
@@ -3883,23 +3902,32 @@ fn start_dive_runtime_core(
                                 return;
                             }
                             if !vp.pass {
+                                let streak = vp_streak.fetch_add(1, Ordering::Relaxed) + 1;
                                 append_dive_trace(
                                     "ASR_BLOCK",
                                     &format!(
-                                        "voiceprint rejected zone={} score={} engine={} ms={}",
-                                        vp.zone, vp_score_str, vp.engine, vp.ms
+                                        "voiceprint rejected zone={} score={} engine={} ms={} streak={}",
+                                        vp.zone, vp_score_str, vp.engine, vp.ms, streak
                                     ),
                                 );
+                                let sub = if streak >= 2 {
+                                    crate::i18n::tr(
+                                        "Right-click Settings to disable/retrain lock",
+                                        "우클릭 설정에서 화자 락 해제·재학습",
+                                    )
+                                } else {
+                                    crate::i18n::tr("Voiceprint Lock", "화자 락")
+                                };
                                 a.update_hud(
                                     "blocked",
                                     crate::i18n::tr("Other voice blocked", "다른 목소리 차단"),
-                                    crate::i18n::tr("Voiceprint Lock", "화자 락"),
+                                    sub,
                                     0.0,
                                     true,
                                 );
                                 // Release barge-in hold immediately before HUD sleep!
                                 drop(_asr_guard);
-                                thread::sleep(Duration::from_millis(1200));
+                                thread::sleep(Duration::from_millis(if streak >= 2 { 2400 } else { 1200 }));
                                 if a.cancel_epoch.load(Ordering::Acquire) == my_epoch {
                                     if a.running.load(Ordering::Acquire) {
                                         a.update_hud(
@@ -3915,6 +3943,7 @@ fn start_dive_runtime_core(
                                 }
                                 return;
                             }
+                            vp_streak.store(0, Ordering::Relaxed);
                             let ep = a.vision.cfg.lock().unwrap().asr_endpoint.clone();
                             a.update_hud(
                                 "transcribing",
@@ -3982,6 +4011,7 @@ fn start_dive_runtime_core(
                                     submit_native_command(&a, trimmed, &vp.utt_id);
                                 }
                                 Err(err) => {
+                                    append_dive_trace("ASR_ERR", &err);
                                     let short_err: String = err.chars().take(24).collect();
                                     a.update_hud(
                                         "error",
@@ -4008,6 +4038,43 @@ fn start_dive_runtime_core(
                                 }
                             }
                         });
+                    },
+                    move |tag, msg| {
+                        append_dive_trace(tag, msg);
+                        if tag == "MIC_SILENT" {
+                            mic_silent_warned.store(true, Ordering::Release);
+                            if mic_app_diag.mic_armed.load(Ordering::Acquire)
+                                && !mic_app_diag.running.load(Ordering::Acquire)
+                                && !mic_app_diag.tts_speaking.load(Ordering::Acquire)
+                            {
+                                mic_app_diag.update_hud(
+                                    "listening",
+                                    crate::i18n::tr("No mic signal", "마이크 신호 없음"),
+                                    crate::i18n::tr(
+                                        "Check default input device / mute",
+                                        "Windows 기본 입력 장치·음소거 확인",
+                                    ),
+                                    0.0,
+                                    true,
+                                );
+                            }
+                        } else if tag == "MIC_SIGNAL_OK" || tag == "MIC_OPEN" {
+                            mic_silent_warned.store(false, Ordering::Release);
+                        } else if tag == "MIC_ERR"
+                            && mic_app_diag.mic_armed.load(Ordering::Acquire)
+                            && !mic_app_diag.running.load(Ordering::Acquire)
+                        {
+                            mic_app_diag.update_hud(
+                                "error",
+                                crate::i18n::tr("Mic Error", "마이크 열기 실패"),
+                                crate::i18n::tr(
+                                    "Check Windows mic permissions / device",
+                                    "Windows 마이크 권한·입력 장치 확인",
+                                ),
+                                0.0,
+                                true,
+                            );
+                        }
                     },
                 );
             })

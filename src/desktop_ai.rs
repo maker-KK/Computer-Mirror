@@ -591,16 +591,26 @@ pub fn format_bridge_action_json(act: &ParsedAiAction) -> String {
     }
     keys_json.push(']');
     format!(
-        "{{\"action\":\"{}\",\"x\":{:.5},\"y\":{:.5},\"x2\":{:.5},\"y2\":{:.5},\"duration_ms\":{},\"button\":\"{}\",\"text\":\"{}\",\"key\":\"{}\",\"keys\":{keys_json},\"delta\":{},\"thought\":\"{}\",\"message\":\"{}\"}}",
+        "{{\"action\":\"{}\",\"x\":{:.5},\"y\":{:.5},\"x2\":{:.5},\"y2\":{:.5},\"dx\":{},\"dy\":{},\"duration_ms\":{},\"button\":\"{}\",\"label\":\"{}\",\"double\":{},\"text\":\"{}\",\"key\":\"{}\",\"keys\":{keys_json},\"app\":\"{}\",\"url\":\"{}\",\"title\":\"{}\",\"query\":\"{}\",\"folder\":\"{}\",\"path\":\"{}\",\"delta\":{},\"thought\":\"{}\",\"message\":\"{}\"}}",
         json_escape(&act.action),
         act.x,
         act.y,
         act.x2,
         act.y2,
+        act.dx,
+        act.dy,
         act.duration_ms,
         json_escape(&act.button),
+        json_escape(&act.label),
+        act.double,
         json_escape(&act.text),
         json_escape(&act.key),
+        json_escape(&act.app),
+        json_escape(&act.url),
+        json_escape(&act.title),
+        json_escape(&act.query),
+        json_escape(&act.folder),
+        json_escape(&act.path),
         act.delta,
         json_escape(&act.thought),
         json_escape(&act.message),
@@ -1990,8 +2000,8 @@ impl MicVad {
         }
         let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
         let frame_ms = ((samples.len() as u64 * 1000) / 16_000).max(1) as u32;
-        let start_thresh = (self.noise_floor * 2.7).max(0.017);
-        let hold_thresh = (self.noise_floor * 1.7).max(0.011);
+        let start_thresh = (self.noise_floor * 2.4).max(0.011);
+        let hold_thresh = (self.noise_floor * 1.5).max(0.007);
         let level_0_1 = (rms * 10.0).clamp(0.0, 1.0);
 
         if !self.speaking {
@@ -2014,7 +2024,7 @@ impl MicVad {
                 }
             } else {
                 self.hot_frames = 0;
-                self.noise_floor = (self.noise_floor * 0.94 + rms * 0.06).clamp(0.004, 0.028);
+                self.noise_floor = (self.noise_floor * 0.94 + rms * 0.06).clamp(0.003, 0.016);
             }
             return (level_0_1, false, None);
         }
@@ -4942,6 +4952,57 @@ mod tests {
         }
         let pcm = emitted.expect("expected VAD utterance emission");
         assert!(pcm.len() > 20 * 320 * 2, "expected pre-roll bytes included");
+    }
+
+    #[test]
+    fn mic_vad_captures_quiet_laptop_speech_without_false_trigger_on_idle_hiss() {
+        let mut vad = MicVad::new();
+        let idle = vec![80i16; 320]; // ~0.0024 RMS (typical laptop mic floor)
+        let quiet_voice = vec![650i16; 320]; // ~0.0198 RMS (soft speech from laptop distance)
+        for _ in 0..15 {
+            let (_, sp, out) = vad.feed_pcm16_frame(&idle);
+            assert!(!sp && out.is_none());
+        }
+        let mut saw_speech = false;
+        for _ in 0..20 {
+            let (_, sp, _) = vad.feed_pcm16_frame(&quiet_voice);
+            if sp {
+                saw_speech = true;
+            }
+        }
+        assert!(saw_speech, "quiet laptop speech must trigger VAD");
+        let mut emitted = None;
+        for _ in 0..50 {
+            if let Some(u) = vad.feed_pcm16_frame(&idle).2 {
+                emitted = Some(u);
+                break;
+            }
+        }
+        assert!(emitted.is_some(), "expected quiet speech utterance emission");
+    }
+
+    #[test]
+    fn bridge_action_json_preserves_remote_app_url_and_title() {
+        let app_act = parse_ai_action(r#"{"action":"open_app","app":"Aside","thought":"open aside"}"#)
+            .expect("parse open_app");
+        let app_rt = parse_ai_action(&format_bridge_action_json(&app_act))
+            .expect("roundtrip open_app");
+        assert_eq!(app_rt.action, "open_app");
+        assert_eq!(app_rt.app, "Aside");
+
+        let url_act = parse_ai_action(r#"{"action":"open_url","url":"https://hisoka.blog"}"#)
+            .expect("parse open_url");
+        let url_rt = parse_ai_action(&format_bridge_action_json(&url_act))
+            .expect("roundtrip open_url");
+        assert_eq!(url_rt.action, "open_url");
+        assert_eq!(url_rt.url, "https://hisoka.blog");
+
+        let focus_act = parse_ai_action(r#"{"action":"focus_window","title":"메모장"}"#)
+            .expect("parse focus_window");
+        let focus_rt = parse_ai_action(&format_bridge_action_json(&focus_act))
+            .expect("roundtrip focus_window");
+        assert_eq!(focus_rt.action, "focus_window");
+        assert_eq!(focus_rt.title, "메모장");
     }
 
     #[test]

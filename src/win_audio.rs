@@ -20,11 +20,12 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use windows::core::PWSTR;
+use windows::core::{Interface, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK};
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
+    IAudioSessionControl, IAudioSessionControl2, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
     WAVEFORMATEXTENSIBLE,
 };
@@ -584,6 +585,30 @@ pub fn run_wasapi_mic_vad_with_silence<FL, FU>(
     FL: Fn(f32, bool) + Send + 'static,
     FU: Fn(Vec<u8>) + Send + 'static,
 {
+    run_wasapi_mic_vad_with_diag(
+        alive,
+        armed,
+        muted,
+        silence_ms,
+        on_level,
+        on_utterance,
+        |_, _| {},
+    );
+}
+
+pub fn run_wasapi_mic_vad_with_diag<FL, FU, FD>(
+    alive: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    silence_ms: Arc<std::sync::atomic::AtomicU32>,
+    on_level: FL,
+    on_utterance: FU,
+    on_diag: FD,
+) where
+    FL: Fn(f32, bool) + Send + 'static,
+    FU: Fn(Vec<u8>) + Send + 'static,
+    FD: Fn(&str, &str) + Send + 'static,
+{
     let _com = ComGuard::init_mta();
     let mut vad = crate::desktop_ai::MicVad::new();
     vad.set_silence_cutoff_ms(silence_ms.load(Ordering::Relaxed));
@@ -591,6 +616,7 @@ pub fn run_wasapi_mic_vad_with_silence<FL, FU>(
     let mut mono_16k_acc: Vec<i16> = Vec::with_capacity(1024);
     let mut last_level_emit = Instant::now();
     let mut last_speech_state = false;
+    let mut last_err_log: Option<Instant> = None;
 
     while alive.load(Ordering::Acquire) {
         if !armed.load(Ordering::Acquire) {
@@ -624,10 +650,13 @@ pub fn run_wasapi_mic_vad_with_silence<FL, FU>(
                         windows::core::HRESULT(-2147024809i32),
                     ));
                 };
+                let mut def_period = 100_000i64;
+                let _ = client.GetDevicePeriod(Some(&mut def_period), None);
+                let buf_dur = (def_period * 2).clamp(200_000, 500_000);
                 client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     0,
-                    200_000,
+                    buf_dur,
                     0,
                     mix_ptr,
                     None,
@@ -639,8 +668,26 @@ pub fn run_wasapi_mic_vad_with_silence<FL, FU>(
         };
 
         let (enumerator, active_dev_id, client, capture, info) = match init_res {
-            Ok(x) => x,
-            Err(_) => {
+            Ok(x) => {
+                last_err_log = None;
+                on_diag(
+                    "MIC_OPEN",
+                    &format!(
+                        "id={} rate={}Hz ch={} bits={} fmt={:?}",
+                        x.1.as_deref().unwrap_or("?"),
+                        x.4.sample_rate,
+                        x.4.channels,
+                        x.4.bits_per_sample,
+                        x.4.fmt,
+                    ),
+                );
+                x
+            }
+            Err(e) => {
+                if last_err_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                    last_err_log = Some(Instant::now());
+                    on_diag("MIC_ERR", &format!("WASAPI capture init failed: {e}"));
+                }
                 std::thread::sleep(Duration::from_millis(300));
                 continue;
             }
@@ -652,6 +699,8 @@ pub fn run_wasapi_mic_vad_with_silence<FL, FU>(
         let mut src_pos: f64 = 0.0;
         let mut mono_buf: Vec<f32> = Vec::with_capacity(4096);
         let mut last_dev_check = Instant::now();
+        let mut silent_since: Option<Instant> = Some(Instant::now());
+        let mut silent_reported = false;
 
         while alive.load(Ordering::Acquire) && armed.load(Ordering::Acquire) {
             if last_dev_check.elapsed() >= Duration::from_millis(1500) {
@@ -671,10 +720,22 @@ pub fn run_wasapi_mic_vad_with_silence<FL, FU>(
                 if is_muted {
                     vad.reset();
                     mono_16k_acc.clear();
+                    silent_since = Some(Instant::now());
                     if last_speech_state {
                         last_speech_state = false;
                         on_level(0.0, false);
                     }
+                } else if !silent_reported
+                    && silent_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+                {
+                    silent_reported = true;
+                    on_diag(
+                        "MIC_SILENT",
+                        &format!(
+                            "no audio packets/signal for 4s on device id={}",
+                            active_dev_id.as_deref().unwrap_or("?")
+                        ),
+                    );
                 }
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
@@ -693,6 +754,7 @@ pub fn run_wasapi_mic_vad_with_silence<FL, FU>(
                 let silent = data_ptr.is_null() || (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
                 if !is_muted && n > 0 {
                     mono_buf.clear();
+                    let mut peak_abs = 0.0f32;
                     if silent {
                         mono_buf.resize(n, 0.0);
                     } else {
@@ -706,7 +768,32 @@ pub fn run_wasapi_mic_vad_with_silence<FL, FU>(
                             for c in 0..ch {
                                 sum += raw_f32.get(base + c).copied().unwrap_or(0.0);
                             }
-                            mono_buf.push((sum * inv_ch).clamp(-1.0, 1.0));
+                            let m = (sum * inv_ch).clamp(-1.0, 1.0);
+                            let a = m.abs();
+                            if a > peak_abs {
+                                peak_abs = a;
+                            }
+                            mono_buf.push(m);
+                        }
+                    }
+
+                    if peak_abs > 1e-5 {
+                        silent_since = None;
+                        if silent_reported {
+                            silent_reported = false;
+                            on_diag("MIC_SIGNAL_OK", "non-zero microphone signal restored");
+                        }
+                    } else {
+                        let start = *silent_since.get_or_insert_with(Instant::now);
+                        if !silent_reported && start.elapsed() >= Duration::from_secs(4) {
+                            silent_reported = true;
+                            on_diag(
+                                "MIC_SILENT",
+                                &format!(
+                                    "all-zero digital silence for 4s (muted or virtual input?) id={}",
+                                    active_dev_id.as_deref().unwrap_or("?")
+                                ),
+                            );
                         }
                     }
 
@@ -743,6 +830,7 @@ pub fn run_wasapi_mic_vad_with_silence<FL, FU>(
                 } else if is_muted {
                     vad.reset();
                     mono_16k_acc.clear();
+                    silent_since = Some(Instant::now());
                     if last_speech_state {
                         last_speech_state = false;
                         on_level(0.0, false);
@@ -830,6 +918,13 @@ fn open_wasapi_render_session() -> windows::core::Result<WasapiRenderSession> {
             mix_ptr,
             None,
         )?;
+        // Opt out of Windows automatic communications ducking so opening the Dive mic
+        // or joining a call never auto-ducks remote desktop playback volume.
+        if let Ok(ctl) = client.GetService::<IAudioSessionControl>() {
+            if let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() {
+                let _ = ctl2.SetDuckingPreference(true);
+            }
+        }
         client.SetEventHandle(ev_guard.0)?;
         let buffer_frames = client.GetBufferSize()?;
         let render: IAudioRenderClient = client.GetService()?;
