@@ -103,6 +103,44 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return Some(Vec::new());
+    }
+    if clean.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk.len() > 2 && chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk.len() > 3 && chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
 pub fn ws_accept_key(client_key: &str) -> String {
     let mut combined = String::with_capacity(client_key.len() + WS_GUID.len());
     combined.push_str(client_key.trim());
@@ -1075,5 +1113,14 @@ mod tests {
             assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base64_decode_roundtrips_arbitrary_bytes() {
+        for sample in [b"".as_slice(), b"a", b"ab", b"abc", b"hello world!", &[0u8, 1, 2, 254, 255]] {
+            let enc = base64_encode(sample);
+            assert_eq!(base64_decode(&enc).as_deref(), Some(sample));
+        }
+        assert!(base64_decode("!!!invalid").is_none());
     }
 }

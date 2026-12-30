@@ -6352,6 +6352,73 @@ struct WinViewerAiHandler {
     shared: Arc<ViewerShared>,
 }
 
+impl WinViewerAiHandler {
+    fn is_mac_host(&self) -> bool {
+        let host_name = self.shared.current_host_name();
+        let idx = *self.shared.current_target_idx.lock().unwrap();
+        let targets = self.shared.targets.lock().unwrap();
+        let os = idx
+            .and_then(|i| targets.get(i))
+            .map(|t| t.os.to_ascii_lowercase())
+            .unwrap_or_else(|| host_name.to_ascii_lowercase());
+        os.contains("mac") || os.contains("darwin")
+    }
+
+    fn send_remote_key_spec(&self, spec: &str) {
+        if let Some(evs) = key_name_to_events(spec) {
+            for ev in evs {
+                self.shared.send_key(ev);
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        }
+    }
+
+    fn send_remote_text(&self, text: &str) {
+        for ev in unicode_text_to_events(text) {
+            self.shared.send_key(ev);
+            std::thread::sleep(Duration::from_millis(6));
+        }
+    }
+
+    fn execute_remote_app_plan(&self, plan: &crate::mobile_ai::RemoteAppLaunchPlan) -> String {
+        match plan {
+            crate::mobile_ai::RemoteAppLaunchPlan::WinRun(cmd) => {
+                self.send_remote_key_spec("win+r");
+                std::thread::sleep(Duration::from_millis(280));
+                self.send_remote_text(cmd);
+                std::thread::sleep(Duration::from_millis(80));
+                self.send_remote_key_spec("enter");
+                format!(
+                    "{}: {cmd}",
+                    crate::i18n::tr("Remote launch (Win+R)", "원격 앱 실행 (Win+R)")
+                )
+            }
+            crate::mobile_ai::RemoteAppLaunchPlan::WinStartSearch(query) => {
+                self.send_remote_key_spec("win");
+                std::thread::sleep(Duration::from_millis(340));
+                self.send_remote_text(query);
+                std::thread::sleep(Duration::from_millis(450));
+                self.send_remote_key_spec("enter");
+                format!(
+                    "{}: {query}",
+                    crate::i18n::tr("Remote launch (Start Menu)", "원격 앱 실행 (시작 메뉴)")
+                )
+            }
+            crate::mobile_ai::RemoteAppLaunchPlan::MacSpotlight(app) => {
+                self.send_remote_key_spec("ctrl+space");
+                std::thread::sleep(Duration::from_millis(280));
+                self.send_remote_text(app);
+                std::thread::sleep(Duration::from_millis(320));
+                self.send_remote_key_spec("enter");
+                format!(
+                    "{}: {app}",
+                    crate::i18n::tr("Remote launch (Spotlight)", "원격 앱 실행 (Spotlight)")
+                )
+            }
+        }
+    }
+}
+
 impl ViewerBridgeHandler for WinViewerAiHandler {
     fn info_json(&self) -> String {
         let host_name = self.shared.current_host_name();
@@ -6574,6 +6641,63 @@ impl ViewerBridgeHandler for WinViewerAiHandler {
                 std::thread::sleep(Duration::from_millis(500));
                 Ok(crate::i18n::tr("Wait", "대기").into())
             }
+            "open_app" => {
+                let is_mac = self.is_mac_host();
+                let Some(plan) = crate::mobile_ai::plan_remote_app_launch(&act.app, is_mac) else {
+                    return Ok(crate::i18n::tr(
+                        "[FAIL] Empty or blocked app name for remote open_app.",
+                        "[실패] 원격 open_app에 유효하지 않은 앱 이름입니다.",
+                    )
+                    .into());
+                };
+                Ok(self.execute_remote_app_plan(&plan))
+            }
+            "open_url" => {
+                let u = act.url.trim();
+                if !(u.starts_with("http://") || u.starts_with("https://")) {
+                    return Ok(crate::i18n::tr(
+                        "[FAIL] open_url requires http:// or https://.",
+                        "[실패] open_url은 http:// 또는 https:// 주소만 허용됩니다.",
+                    )
+                    .into());
+                }
+                if self.is_mac_host() {
+                    self.send_remote_key_spec("ctrl+l");
+                    std::thread::sleep(Duration::from_millis(120));
+                    self.send_remote_text(u);
+                    std::thread::sleep(Duration::from_millis(60));
+                    self.send_remote_key_spec("enter");
+                } else {
+                    self.send_remote_key_spec("win+r");
+                    std::thread::sleep(Duration::from_millis(280));
+                    self.send_remote_text(u);
+                    std::thread::sleep(Duration::from_millis(80));
+                    self.send_remote_key_spec("enter");
+                }
+                Ok(format!("{}: {u}", crate::i18n::tr("Remote URL", "원격 URL 열기")))
+            }
+            "focus_window" => {
+                if let Some(plan) =
+                    crate::mobile_ai::plan_remote_focus_known_app(&act.title, self.is_mac_host())
+                {
+                    Ok(self.execute_remote_app_plan(&plan))
+                } else {
+                    Ok(crate::i18n::tr(
+                        "[FAIL] focus_window by title is unavailable in remote viewer mode. Click its taskbar icon or use open_app / alt+tab.",
+                        "[실패] 원격 뷰어 모드에서는 창 제목 직접 전환이 불가합니다. 작업표시줄 아이콘을 click하거나 open_app / alt+tab을 사용하세요.",
+                    )
+                    .into())
+                }
+            }
+            "click_element" | "inspect_ui" | "search_files" | "open_path" | "clipboard_read"
+            | "clipboard_write" => Ok(format!(
+                "{} ({})",
+                crate::i18n::tr(
+                    "[FAIL] Local-only tool unavailable in remote viewer mode — use click(x,y), open_app, open_url, type, or key instead",
+                    "[실패] 원격 뷰어 모드에서는 지원되지 않는 로컬 전용 도구입니다 — 화면 좌표 click(x,y), open_app, open_url, type, key를 사용하세요",
+                ),
+                act.action
+            )),
             _ => Ok(act.message.clone()),
         }
     }

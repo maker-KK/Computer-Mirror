@@ -11,7 +11,7 @@ use crate::audio::{AudioJitterBuffer, AUDIO_FRAME_I16_COUNT};
 use crate::config::{AppConfig, CodecChoice, HostTarget};
 use crate::desktop_ai::{launch_or_focus_desktop_ai, ViewerAiBridge, ViewerBridgeHandler};
 use crate::file_transfer::{default_local_download_dir, format_bytes, TransferProgress};
-use crate::mobile_ai::{execute_action_via_viewer, ParsedAiAction};
+use crate::mobile_ai::{execute_action_via_viewer_with_summary, ParsedAiAction};
 use crate::mobile_ws::json_escape;
 use crate::protocol::{fnv1a_64, ClipboardFormat, KeyEvent, VideoCodec};
 use crate::viewer_core::{
@@ -219,8 +219,7 @@ impl ViewerBridgeHandler for MacViewerAiHandler {
             )
             .into());
         }
-        execute_action_via_viewer(&self.ctx.state, act);
-        Ok(act.action.clone())
+        Ok(execute_action_via_viewer_with_summary(&self.ctx.state, act))
     }
 
     fn release_all(&self) {

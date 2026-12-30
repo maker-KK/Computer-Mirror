@@ -774,31 +774,67 @@ fn parse_open_app_name(norm: &str) -> Option<String> {
         }
     }
     for suf in [
+        " 맨 위로 올려주세요",
+        " 맨 위로 올리세요",
         " 맨 위로 올려줘",
+        " 맨 위로 올려봐",
         " 맨 위로 올려",
+        " 맨위로 올려주세요",
+        " 맨위로 올리세요",
         " 맨위로 올려줘",
+        " 맨위로 올려봐",
         " 맨위로 올려",
+        " 위로 올려주세요",
+        " 위로 올리세요",
         " 위로 올려줘",
+        " 위로 올려봐",
         " 위로 올려",
+        " 앞으로 올려주세요",
+        " 앞으로 올리세요",
         " 앞으로 올려줘",
         " 앞으로 올려",
+        " 앞으로 띄워주세요",
         " 앞으로 띄워줘",
+        " 앞으로 띄워봐",
         " 앞으로 띄워",
         " 앞으로 가져와줘",
         " 앞으로 가져와",
+        " 창 올려주세요",
         " 창 올려줘",
         " 창 올려",
+        " 창 띄워주세요",
         " 창 띄워줘",
+        " 창 띄워봐",
         " 창 띄워",
+        " 열어주세요",
+        " 열어줘요",
+        " 열어봐줘",
+        " 열어봐",
         " 열어줘",
         " 열어",
+        " 켜주세요",
+        " 켜줘요",
+        " 켜봐줘",
+        " 켜봐",
         " 켜줘",
         " 켜",
+        " 실행해주세요",
+        " 실행해봐",
         " 실행해줘",
         " 실행해",
         " 실행",
+        " 띄워주세요",
+        " 띄워줘요",
+        " 띄워봐줘",
+        " 띄워봐",
         " 띄워줘",
         " 띄워",
+        " 뛰어봐",
+        " 뛰어줘",
+        " 올려주세요",
+        " 올리세요",
+        " 올려줘요",
+        " 올려봐",
         " 올려줘",
         " 올려",
         " 창으로 가줘",
@@ -832,12 +868,15 @@ fn parse_open_app_name(norm: &str) -> Option<String> {
 fn canonical_app_alias(name: &str, mac: bool) -> Option<(&'static str, &'static [&'static str])> {
     let key = name.trim().replace(' ', "");
     match key.as_str() {
-        "aside" | "어사이드" | "어싸이드" => Some(("Aside", &["aside", "어사이드"])),
+        "aside" | "asidebrowser" | "어사이드" | "어싸이드" | "어서이드" | "어사이드브라우저" => {
+            Some(("Aside", &["aside", "어사이드"]))
+        }
         "chrome" | "크롬" | "구글크롬" => Some((if mac { "Google Chrome" } else { "chrome" }, &["chrome", "크롬"])),
         "edge" | "엣지" | "msedge" => Some((if mac { "Microsoft Edge" } else { "msedge" }, &["edge", "엣지"])),
         "safari" | "사파리" => Some(("Safari", &["safari", "사파리"])),
         "notepad" | "메모장" => Some((if mac { "Notes" } else { "notepad" }, &["notepad", "메모장", "notes"])),
         "notes" | "메모" => Some((if mac { "Notes" } else { "notepad" }, &["notes", "메모"])),
+        "mspaint" | "paint" | "그림판" => Some((if mac { "Preview" } else { "mspaint" }, &["paint", "그림판"])),
         "calc" | "calculator" | "계산기" => Some((if mac { "Calculator" } else { "calc" }, &["calculator", "계산기"])),
         "explorer" | "탐색기" | "파일탐색기" => Some((if mac { "Finder" } else { "explorer" }, &["explorer", "탐색기", "finder"])),
         "finder" | "파인더" => Some(("Finder", &["finder", "파인더"])),
@@ -918,20 +957,17 @@ fn resolve_app_or_window(name: &str, ctx: &InstantContext<'_>) -> Option<Vec<Par
         ]);
     }
 
-    // Remote Windows host via Win+R for well-known executables
-    if matches!(canonical, "chrome" | "msedge" | "notepad" | "calc" | "explorer" | "wt") {
-        let launch_thought = if crate::i18n::is_korean() {
-            format!("원격 앱 '{canonical}' 실행")
-        } else {
-            format!("Launch remote app '{canonical}'")
-        };
-        return Some(vec![
-            make_key("win+r", crate::i18n::tr("Open Run dialog", "실행 창 열기")),
-            make_type(format!("{canonical}\n"), &launch_thought),
-        ]);
-    }
-
-    None
+    // Remote Windows host: delegate directly to `open_app` (handled via Win+R or Start Menu search
+    // in WinViewerAiHandler and execute_action_via_viewer for ALL canonical apps including Aside & mspaint!).
+    let mut a = ParsedAiAction::done(String::new());
+    a.action = "open_app".into();
+    a.app = canonical.to_owned();
+    a.thought = if crate::i18n::is_korean() {
+        format!("원격 앱 '{canonical}' 실행")
+    } else {
+        format!("Launch remote app '{canonical}'")
+    };
+    Some(vec![a])
 }
 
 fn parse_click_target(norm: &str) -> Option<String> {
@@ -1104,6 +1140,30 @@ mod tests {
         match try_resolve("화면 위로 올려", &aside_ctx) {
             InstantResolution::Actions(a) => assert_eq!(a[0].action, "scroll"),
             other => panic!("expected scroll, got {other:?}"),
+        }
+
+        // Remote Windows viewer mode (is_local_win = false): Aside, mspaint, notepad resolve via open_app!
+        let remote_win = InstantContext {
+            target_os: "Windows",
+            is_local_win: false,
+            open_windows: &[],
+            uia_elements: &[],
+            last_scroll_delta: None,
+        };
+        for (cmd, expected_app) in [
+            ("어사이드 켜봐.", "Aside"),
+            ("어서이드 위로 올리세요.", "Aside"),
+            ("어사이드 띄워봐", "Aside"),
+            ("그림판 열어줘", "mspaint"),
+            ("메모장 켜봐", "notepad"),
+        ] {
+            match try_resolve(cmd, &remote_win) {
+                InstantResolution::Actions(a) => {
+                    assert_eq!(a[0].action, "open_app", "cmd={cmd}");
+                    assert_eq!(a[0].app, expected_app, "cmd={cmd}");
+                }
+                other => panic!("expected remote open_app for {cmd}, got {other:?}"),
+            }
         }
     }
 }

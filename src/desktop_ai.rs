@@ -36,7 +36,98 @@ pub const DESKTOP_AI_DEFAULT_PORT: u16 = 48770;
 /// Per-step dynamic data (open windows, UIA list, screenshot state) belongs in the user prompt
 /// via `desktop_dynamic_context_block` so local KV prefix caches hit 85%+ across turns!
 pub fn desktop_static_system_prompt(target_os: &str, hud_hint: Option<&str>) -> String {
+    desktop_static_system_prompt_ex(target_os, true, hud_hint)
+}
+
+/// Mode-aware variant of `desktop_static_system_prompt`:
+/// - `has_local_tools = true`: local Windows desktop mode (full UIA `click_element`, `focus_window`, `search_files`, etc.).
+/// - `has_local_tools = false`: remote viewer mode (`mode=viewer` / `mode=remote:*`) where only remote
+///   screen vision + keyboard/mouse + `open_app` / `open_url` are available (never advertises unavailable UIA tools!).
+pub fn desktop_static_system_prompt_ex(
+    target_os: &str,
+    has_local_tools: bool,
+    hud_hint: Option<&str>,
+) -> String {
     let os_lower = target_os.to_ascii_lowercase();
+    let hud_line = match hud_hint {
+        Some(h) if !h.trim().is_empty() => {
+            if crate::i18n::is_korean() {
+                format!("\n주의: {h}")
+            } else {
+                format!("\nNote: {h}")
+            }
+        }
+        _ => String::new(),
+    };
+
+    if !has_local_tools {
+        if !crate::i18n::is_korean() {
+            let os_hint = if os_lower.contains("mac") || os_lower.contains("darwin") {
+                "Target is a remote macOS PC controlled via viewer screen & keyboard/mouse (ctrl maps to Cmd). Use open_app (Spotlight), open_url, click(x,y), type, key, scroll, callout, done."
+            } else {
+                "Target is a remote Windows PC controlled via viewer screen & keyboard/mouse (NO local UIA tree or window list — NEVER call click_element, focus_window, search_files, open_path, or clipboard_read).\n\
+1. To open or switch to an app (Notepad, Paint, Aside Browser, Chrome, KakaoTalk, etc.), ALWAYS use open_app (runs Win+R or Start Menu search directly on the remote PC!).\n\
+2. Note: Korean \"어사이드\" / \"어서이드\" refers to the \"Aside\" browser app ({\"action\":\"open_app\",\"app\":\"Aside\"}), NOT a sidebar toggle! \"그림판\" = \"mspaint\", \"메모장\" = \"notepad\".\n\
+3. To open a website, use open_url. To click visible buttons or taskbar icons, use click(x,y) on the 0..1000 grid. Use alt+tab / win+tab to switch windows if needed."
+            };
+            return format!(
+                "\
+You are the Computer Mirror Dive AI agent controlling a remote PC quickly and accurately via live video and keyboard/mouse.
+Output EXACTLY ONE JSON object and nothing else (no markdown code fences or extra prose).
+{os_hint}{hud_line}
+Allowed actions:
+- \"open_app\": {{\"action\":\"open_app\",\"app\":\"notepad|mspaint|Aside|chrome|msedge|calc|explorer|KakaoTalk|...\",\"thought\":\"...\"}} (launches/focuses app on remote PC via Win+R or Start Menu search)
+- \"open_url\": {{\"action\":\"open_url\",\"url\":\"https://...\",\"thought\":\"...\"}} (opens URL directly on remote PC)
+- \"click\" / \"double_click\" / \"right_click\": {{\"action\":\"click\",\"x\":500,\"y\":500,\"thought\":\"...\"}}
+- \"drag\": {{\"action\":\"drag\",\"x\":200,\"y\":300,\"x2\":700,\"y2\":300,\"duration_ms\":350,\"thought\":\"...\"}}
+- \"type\": {{\"action\":\"type\",\"text\":\"text to type (use \\n for Enter)\",\"thought\":\"...\"}}
+- \"key\": {{\"action\":\"key\",\"key\":\"enter|esc|tab|space|alt+tab|win+tab|ctrl+l|ctrl+t|ctrl+w|win+d\",\"thought\":\"...\"}}
+- \"key_sequence\": {{\"action\":\"key_sequence\",\"keys\":[\"left\",\"up\",\"space\"],\"thought\":\"...\"}}
+- \"scroll\": {{\"action\":\"scroll\",\"x\":500,\"y\":500,\"delta\":-360,\"thought\":\"...\"}}
+- \"wait\": {{\"action\":\"wait\",\"duration_ms\":400,\"thought\":\"...\"}}
+- \"see_screen\": {{\"action\":\"see_screen\",\"thought\":\"Checking the screen\"}}
+- \"callout\" / \"annotate\": {{\"action\":\"callout\",\"x\":500,\"y\":400,\"label\":\"Info\",\"message\":\"Concise 1-3 sentence grounded explanation\",\"thought\":\"...\"}}
+- \"done\": {{\"action\":\"done\",\"message\":\"Natural 1-2 sentence report for the user\"}}
+Coordinate rule: x, y are integers 0..1000 (top-left 0,0 to bottom-right 1000,1000).
+Conversation rule:
+- If [Live User Steering] appears, it immediately supersedes earlier plans.
+- When finished or answering a question, immediately return \"done\" with a non-empty \"message\"."
+            );
+        }
+
+        let os_hint = if os_lower.contains("mac") || os_lower.contains("darwin") {
+            "대상은 원격 macOS PC입니다(원격 뷰어 화면 + 키보드/마우스 제어, ctrl은 Cmd로 자동 매핑). open_app(Spotlight), open_url, click(x,y), type, key, scroll, callout, done을 사용하세요."
+        } else {
+            "대상은 원격 Windows PC입니다(원격 뷰어 화면 + 키보드/마우스 제어 모드 — 로컬 UIA 요소 번호나 창 목록이 없으므로 click_element·focus_window·search_files·open_path·clipboard_read는 절대 사용하지 마세요!).\n\
+1. 앱 실행·전환(메모장, 그림판, Aside 브라우저, 크롬, 카카오톡 등)은 반드시 open_app을 사용하세요(원격 PC에서 Win+R 또는 시작 메뉴 검색으로 즉시 실행됩니다).\n\
+2. 중요: 사용자가 \"어사이드\"/\"어서이드\"/\"어싸이드\"라고 말하면 사이드바가 아니라 **Aside 브라우저 앱**({{\"action\":\"open_app\",\"app\":\"Aside\"}})입니다! \"그림판\"은 \"mspaint\", \"메모장\"은 \"notepad\"입니다.\n\
+3. 웹페이지 열기는 open_url, 화면 버튼·작업표시줄 아이콘은 click(x,y)(0~1000 좌표), 열린 창 전환은 작업표시줄 클릭 또는 alt+tab·win+tab을 사용하세요."
+        };
+        return format!(
+            "\
+당신은 원격 PC 화면을 실시간으로 보면서 음성·대화 맥락에 맞춰 빠르고 정확하게 조작하는 Computer Mirror Dive AI 에이전트입니다.
+반드시 JSON 객체 하나만 출력하세요 (마크다운 코드펜스나 부가 설명 금지).
+{os_hint}{hud_line}
+허용 action:
+- \"open_app\": {{\"action\":\"open_app\",\"app\":\"notepad|mspaint|Aside|chrome|msedge|calc|explorer|카카오톡|...\",\"thought\":\"...\"}} (원격 PC에서 Win+R 또는 시작 메뉴 검색으로 앱 실행)
+- \"open_url\": {{\"action\":\"open_url\",\"url\":\"https://...\",\"thought\":\"...\"}} (원격 PC에서 URL 바로 열기)
+- \"click\" / \"double_click\" / \"right_click\": {{\"action\":\"click\",\"x\":500,\"y\":500,\"thought\":\"...\"}}
+- \"drag\": {{\"action\":\"drag\",\"x\":200,\"y\":300,\"x2\":700,\"y2\":300,\"duration_ms\":350,\"thought\":\"...\"}}
+- \"type\": {{\"action\":\"type\",\"text\":\"입력할 텍스트(엔터 포함 시 \\n)\",\"thought\":\"...\"}}
+- \"key\": {{\"action\":\"key\",\"key\":\"enter|esc|tab|space|alt+tab|win+tab|ctrl+l|ctrl+t|ctrl+w|win+d\",\"thought\":\"...\"}}
+- \"key_sequence\": {{\"action\":\"key_sequence\",\"keys\":[\"left\",\"up\",\"space\"],\"thought\":\"...\"}}
+- \"scroll\": {{\"action\":\"scroll\",\"x\":500,\"y\":500,\"delta\":-360,\"thought\":\"...\"}}
+- \"wait\": {{\"action\":\"wait\",\"duration_ms\":400,\"thought\":\"...\"}}
+- \"see_screen\": {{\"action\":\"see_screen\",\"thought\":\"화면 확인\"}}
+- \"callout\" / \"annotate\": {{\"action\":\"callout\",\"x\":500,\"y\":400,\"label\":\"화면 설명\",\"message\":\"실제 화면 내용을 근거로 60~140자 한국어 핵심 설명\",\"thought\":\"...\"}}
+- \"done\": {{\"action\":\"done\",\"message\":\"사용자에게 보고할 자연스러운 한국어 1~2문장\"}}
+좌표 규칙: click 등의 x, y는 왼쪽 위 (0, 0) ~ 오른쪽 아래 (1000, 1000) 정규화 정수 좌표로 대상 정중앙을 지정하고 thought는 짧게 쓰세요.
+대화 규칙:
+- [실시간 사용자 방향 수정]이 있으면 이전 계획보다 최우선으로 즉시 반영하세요.
+- 목표가 끝났거나 단순 질문·설명이라면 즉시 \"done\"으로 답하고 \"message\"를 비워 두지 마세요."
+        );
+    }
+
     if !crate::i18n::is_korean() {
         let os_hint = if os_lower.contains("mac") || os_lower.contains("darwin") {
             "\
@@ -1352,6 +1443,110 @@ impl DesktopVisionClient {
         Err(crate::i18n::tr("Gateway authentication failed", "게이트웨이 인증 실패").into())
     }
 
+    /// Transcribes 16 kHz mono PCM16 LE bytes via an authenticated HTTPS gateway `/api/asr`
+    /// endpoint (e.g. Surface RTX Spark N1X Cohere Transcribe 2.0 behind Tailscale Serve `:8475`),
+    /// reusing the exact same Zero-PIN Tailscale + PIN cookie authentication as `/api/vision/step`.
+    pub fn transcribe_via_gateway(
+        &self,
+        endpoint_override: Option<&str>,
+        pcm16: &[u8],
+        lang: &str,
+    ) -> Result<(String, u64), String> {
+        let even_len = pcm16.len() & !1;
+        if even_len < 640 {
+            return Ok((String::new(), 0));
+        }
+        let cfg = self.cfg.lock().unwrap().clone();
+        let raw_ep = endpoint_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        let (base, asr_url) = if raw_ep.starts_with("https://") {
+            let trimmed = raw_ep.trim_end_matches('/');
+            if let Some(idx) = trimmed.find("/api/asr") {
+                (trimmed[..idx].to_owned(), trimmed.to_owned())
+            } else {
+                (trimmed.to_owned(), format!("{trimmed}/api/asr"))
+            }
+        } else {
+            let gw = cfg.gateway_url.trim().trim_end_matches('/');
+            if gw.is_empty() {
+                return Err(crate::i18n::tr(
+                    "No HTTPS gateway URL configured for remote ASR.",
+                    "원격 ASR용 HTTPS 게이트웨이 URL이 설정되지 않았습니다.",
+                )
+                .into());
+            }
+            (gw.to_owned(), format!("{gw}/api/asr"))
+        };
+
+        let lang_clean = if lang.trim().is_empty() {
+            crate::i18n::current_lang().code()
+        } else {
+            lang.trim()
+        };
+        let audio_b64 = base64_encode(&pcm16[..even_len]);
+        let payload = format!(
+            "{{\"audio_base64\":\"{audio_b64}\",\"language\":\"{}\"}}",
+            json_escape(lang_clean)
+        );
+
+        let t0 = Instant::now();
+        for attempt in 0..2 {
+            let cached_cookie = self.gateway_cookie.lock().unwrap().clone();
+            let (status, resp_body, _) = if attempt == 0 {
+                if let Some(ref c) = cached_cookie {
+                    https_post_json(
+                        &asr_url,
+                        &[("Content-Type", "application/json"), ("Cookie", c.as_str())],
+                        &payload,
+                        25_000,
+                    )?
+                } else {
+                    https_post_json(
+                        &asr_url,
+                        &[("Content-Type", "application/json")],
+                        &payload,
+                        25_000,
+                    )?
+                }
+            } else {
+                if cfg.gateway_pin.trim().is_empty() {
+                    return Err(crate::i18n::tr(
+                        "Gateway ASR auth rejected (check Tailscale login or PIN).",
+                        "게이트웨이 ASR 인증이 거부되었습니다 (Tailscale 로그인 또는 PIN 확인).",
+                    )
+                    .into());
+                }
+                let cookie = self.ensure_gateway_cookie(&base, &cfg.gateway_pin, true)?;
+                https_post_json(
+                    &asr_url,
+                    &[("Content-Type", "application/json"), ("Cookie", cookie.as_str())],
+                    &payload,
+                    25_000,
+                )?
+            };
+            if status == 401 && attempt == 0 {
+                *self.gateway_cookie.lock().unwrap() = None;
+                continue;
+            }
+            if !(200..=299).contains(&status) {
+                return Err(format!(
+                    "{} (HTTP {status}): {}",
+                    crate::i18n::tr("Gateway ASR error", "게이트웨이 ASR 오류"),
+                    &resp_body[..resp_body.len().min(180)]
+                ));
+            }
+            let text = parse_json(&resp_body)
+                .and_then(|v| v.get_str("text").map(str::to_owned))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            return Ok((text, t0.elapsed().as_millis() as u64));
+        }
+        Err(crate::i18n::tr("Gateway ASR authentication failed", "게이트웨이 ASR 인증 실패").into())
+    }
+
     fn ensure_gateway_cookie(
         &self,
         base: &str,
@@ -1416,7 +1611,8 @@ pub fn asr_token_path() -> PathBuf {
 }
 
 pub fn asr_endpoint_configured(ep: &str) -> bool {
-    if ep.trim().starts_with("http://") {
+    let t = ep.trim();
+    if t.starts_with("http://") || t.starts_with("https://") {
         return true;
     }
     zgx_asr_configured()
@@ -1425,7 +1621,10 @@ pub fn asr_endpoint_configured(ep: &str) -> bool {
 pub fn zgx_asr_configured() -> bool {
     if std::env::var("CM_ASR_ENDPOINT")
         .ok()
-        .map(|s| s.trim().starts_with("http://"))
+        .map(|s| {
+            let t = s.trim();
+            t.starts_with("http://") || t.starts_with("https://")
+        })
         .unwrap_or(false)
     {
         return true;
@@ -4756,6 +4955,12 @@ mod tests {
         let d2 = desktop_dynamic_context_block(&["WinB".into()], Some("[2] Button \"Cancel\""), true, true);
         assert_ne!(d1, d2);
         assert!(d1.contains("Set-of-Mark"));
+
+        let remote_p = desktop_static_system_prompt_ex("Windows", false, None);
+        assert!(remote_p.contains("\"open_app\""));
+        assert!(remote_p.contains("Aside"));
+        assert!(!remote_p.contains("- \"click_element\":"));
+        assert!(!remote_p.contains("- \"search_files\":"));
     }
 
     #[test]

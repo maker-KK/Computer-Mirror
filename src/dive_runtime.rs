@@ -16,14 +16,14 @@
 use crate::config::{AppConfig, CodecChoice};
 use crate::desktop_ai::{
     asr_endpoint_configured, config_dir, desktop_dynamic_context_block,
-    desktop_static_system_prompt, load_llm_presets, transcribe_pcm16_via_zgx_asr,
+    desktop_static_system_prompt_ex, load_llm_presets, transcribe_pcm16_via_zgx_asr,
     DesktopVisionClient, DesktopVisionConfig, ViewerBridgeClient, DESKTOP_AI_DEFAULT_PORT,
 };
 use crate::instant_cmd::{
     check_action_safety, try_resolve, InstantContext, InstantResolution,
 };
 use crate::mobile_ai::{
-    classify_duplex_intent, execute_action_via_viewer, extract_replace_task,
+    classify_duplex_intent, execute_action_via_viewer_with_summary, extract_replace_task,
     is_korean_explain_request, is_korean_planning_task, is_lazy_explain_reply, parse_ai_action,
     ChatTurn, DuplexIntent, JpegTranscoder, ParsedAiAction, DUPLEX_ABORT_ERR,
 };
@@ -197,6 +197,7 @@ struct DesktopAppState {
     pending_annotated: Mutex<Option<AnnotatedCapture>>,
     last_scroll_delta: Mutex<Option<i16>>,
     running: AtomicBool,
+    active_run_id: AtomicU64,
     stop_flag: AtomicBool,
     step_abort_flag: AtomicBool,
     transcribing: AtomicBool,
@@ -638,8 +639,8 @@ impl DesktopAppState {
                     )
                     .to_owned()
                 })?;
-            execute_action_via_viewer(&st, act);
-            return Ok((act.action.clone(), None));
+            let summary = execute_action_via_viewer_with_summary(&st, act);
+            return Ok((summary, None));
         }
         Err(crate::i18n::tr("Invalid target mode", "대상 모드 오류").into())
     }
@@ -658,6 +659,7 @@ impl DesktopAppState {
     }
 
     fn stop_immediately(&self) {
+        self.active_run_id.fetch_add(1, Ordering::AcqRel);
         self.cancel_epoch.fetch_add(1, Ordering::AcqRel);
         self.steer_epoch.fetch_add(1, Ordering::AcqRel);
         self.stop_flag.store(true, Ordering::Release);
@@ -887,12 +889,38 @@ impl DesktopAppState {
         }
     }
 
-    fn prepare_fresh_task_run(&self) {
+    fn transcribe_pcm16_smart(&self, pcm16: &[u8], lang: &str) -> Result<(String, u64, String), String> {
+        let ep = self.vision.cfg.lock().unwrap().asr_endpoint.clone();
+        let trimmed = ep.trim();
+        if trimmed.starts_with("https://") {
+            match self.vision.transcribe_via_gateway(Some(trimmed), pcm16, lang) {
+                Ok((text, ms)) => return Ok((text, ms, trimmed.to_owned())),
+                Err(remote_err) => {
+                    // Graceful offline fallback: if Surface HTTPS ASR is unreachable, fall back to local TinyASR (:17495).
+                    let local_fallback = "http://127.0.0.1:17495/v1/audio/transcriptions";
+                    append_dive_trace(
+                        "ASR_FALLBACK",
+                        &format!("remote HTTPS ASR failed ({remote_err}); falling back to local TinyASR"),
+                    );
+                    if let Ok((text, ms)) = transcribe_pcm16_via_zgx_asr(local_fallback, pcm16, lang) {
+                        return Ok((text, ms, local_fallback.to_owned()));
+                    }
+                    return Err(remote_err);
+                }
+            }
+        }
+        let (text, ms) = transcribe_pcm16_via_zgx_asr(trimmed, pcm16, lang)?;
+        Ok((text, ms, trimmed.to_owned()))
+    }
+
+    fn prepare_fresh_task_run(&self) -> u64 {
+        let run_id = self.active_run_id.fetch_add(1, Ordering::AcqRel) + 1;
         self.live_steering.lock().unwrap().clear();
         *self.pending_replace.lock().unwrap() = None;
         self.stop_flag.store(false, Ordering::Release);
         self.step_abort_flag.store(false, Ordering::Release);
         self.steer_epoch.fetch_add(1, Ordering::AcqRel);
+        run_id
     }
 
     fn state_json(&self) -> String {
@@ -1335,9 +1363,8 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
                     ),
                 );
             }
-            let endpoint = app.vision.cfg.lock().unwrap().asr_endpoint.clone();
-            match transcribe_pcm16_via_zgx_asr(&endpoint, &req.body, &lang) {
-                Ok((text, ms)) => {
+            match app.transcribe_pcm16_smart(&req.body, &lang) {
+                Ok((text, ms, used_ep)) => {
                     if should_drop_short_bypass_utterance(&vp.zone, &text) {
                         return write_json_response(
                             &mut stream,
@@ -1348,9 +1375,11 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
                             ),
                         );
                     }
-                    let engine_tag = if endpoint.contains(":17495") {
+                    let engine_tag = if used_ep.contains(":17495") {
                         "tinyasr"
-                    } else if endpoint.starts_with("http://") {
+                    } else if used_ep.starts_with("https://") || used_ep.contains(":17496") {
+                        "cohere-asr"
+                    } else if used_ep.starts_with("http://") {
                         "local-stt"
                     } else {
                         "qwen3-asr"
@@ -1584,11 +1613,11 @@ fn handle_http(mut stream: TcpStream, app: Arc<DesktopAppState>) -> io::Result<(
             if !utt_id.is_empty() {
                 app.voiceprint.confirm_owner(&utt_id);
             }
-            app.prepare_fresh_task_run();
+            let run_id = app.prepare_fresh_task_run();
 
             let app_bg = app.clone();
             thread::spawn(move || {
-                run_ai_loop_chain(app_bg, prompt, profile, dry_run);
+                run_ai_loop_chain(app_bg, run_id, prompt, profile, dry_run);
             });
             write_json_response(&mut stream, "200 OK", "{\"ok\":true,\"started\":true}")
         }
@@ -1631,18 +1660,45 @@ fn wait_for_fresh_remote_frame(app: &DesktopAppState, prev_seq: u64, timeout_ms:
     }
 }
 
-fn run_ai_loop_chain(app: Arc<DesktopAppState>, first_task: String, first_profile: String, first_dry: bool) {
+struct RunActiveGuard {
+    app: Arc<DesktopAppState>,
+    run_id: u64,
+}
+
+impl Drop for RunActiveGuard {
+    fn drop(&mut self) {
+        if self.app.active_run_id.load(Ordering::Acquire) == self.run_id {
+            self.app.running.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn run_ai_loop_chain(
+    app: Arc<DesktopAppState>,
+    run_id: u64,
+    first_task: String,
+    first_profile: String,
+    first_dry: bool,
+) {
+    let _guard = RunActiveGuard {
+        app: app.clone(),
+        run_id,
+    };
     let mut cur = Some(QueuedTask {
         prompt: first_task,
         profile: first_profile,
         dry_run: first_dry,
     });
     while let Some(t) = cur {
-        if app.stop_flag.load(Ordering::Acquire) {
+        if app.stop_flag.load(Ordering::Acquire)
+            || app.active_run_id.load(Ordering::Acquire) != run_id
+        {
             break;
         }
-        run_ai_loop(app.clone(), t.prompt, t.profile, t.dry_run);
-        if app.stop_flag.load(Ordering::Acquire) {
+        run_ai_loop(app.clone(), run_id, t.prompt, t.profile, t.dry_run);
+        if app.stop_flag.load(Ordering::Acquire)
+            || app.active_run_id.load(Ordering::Acquire) != run_id
+        {
             break;
         }
         // Priority 1: Mid-task ReplaceTask pivot ("아냐 그만하고 ~") runs immediately ahead of turn_queue.
@@ -1661,7 +1717,6 @@ fn run_ai_loop_chain(app: Arc<DesktopAppState>, first_task: String, first_profil
             app.broadcast("{\"type\":\"state_changed\"}");
         }
     }
-    app.running.store(false, Ordering::Release);
 }
 
 fn task_wants_new_window(task: &str) -> bool {
@@ -1762,7 +1817,13 @@ fn is_two_cycle_oscillation(recent_sigs: &VecDeque<String>, cur_sig: &str) -> bo
     cur_sig == prev2 && prev1 == prev3 && cur_sig != prev1
 }
 
-fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run: bool) {
+fn run_ai_loop(
+    app: Arc<DesktopAppState>,
+    run_id: u64,
+    task: String,
+    profile: String,
+    dry_run: bool,
+) {
     let max_steps = if dry_run { 1 } else { MAX_LIVE_STEPS };
     const MAX_PREEMPTS: usize = 16;
     let mut step_history = String::new();
@@ -1795,8 +1856,9 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
     let mut step: usize = 0;
     let mut preempts: usize = 0;
     while step < max_steps {
-        if app.stop_flag.load(Ordering::Acquire) {
-            app.running.store(false, Ordering::Release);
+        if app.stop_flag.load(Ordering::Acquire)
+            || app.active_run_id.load(Ordering::Acquire) != run_id
+        {
             return;
         }
         if app.pending_replace.lock().unwrap().is_some() {
@@ -2063,8 +2125,20 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             || always_vision
             || (step == 1 && task_prefers_initial_vision(&task, uia_count));
         let want_hi_res = is_korean_explain_request(&task) || annotated_step1.is_some();
-        let cap_max_w = if want_hi_res { base_max_w.max(1280) } else { base_max_w };
-        let cap_q = if want_hi_res { 84u8 } else { 78u8 };
+        // In remote viewer mode (no local UIA tree), the screenshot is the model's only eyes —
+        // keep at least 1280px (1440px for explain) so Korean UI text on HiDPI displays stays crisp.
+        let cap_max_w = if !is_local_win {
+            if want_hi_res {
+                base_max_w.max(1440)
+            } else {
+                base_max_w.max(1280)
+            }
+        } else if want_hi_res {
+            base_max_w.max(1280)
+        } else {
+            base_max_w
+        };
+        let cap_q = if want_hi_res || !is_local_win { 84u8 } else { 78u8 };
         let used_som = is_local_win && attach_screenshot && set_of_mark && {
             #[cfg(windows)]
             {
@@ -2154,7 +2228,7 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             };
 
         // Static system prompt keeps Basalt KV prefix cache hot across every step!
-        let sys_prompt = desktop_static_system_prompt(&target_os, hud_hint.as_deref());
+        let sys_prompt = desktop_static_system_prompt_ex(&target_os, is_local_win, hud_hint.as_deref());
         let dyn_ctx = desktop_dynamic_context_block(
             &open_windows,
             uia_summary.as_deref(),
@@ -2206,13 +2280,15 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             complex_plan,
             || {
                 app.stop_flag.load(Ordering::Acquire)
+                    || app.active_run_id.load(Ordering::Acquire) != run_id
                     || app.steer_epoch.load(Ordering::Acquire) != step_steer_epoch
             },
         ) {
             Ok(v) => v,
             Err(e) if e == DUPLEX_ABORT_ERR => {
-                if app.stop_flag.load(Ordering::Acquire) {
-                    app.running.store(false, Ordering::Release);
+                if app.stop_flag.load(Ordering::Acquire)
+                    || app.active_run_id.load(Ordering::Acquire) != run_id
+                {
                     return;
                 }
                 append_dive_trace("STEER_PREEMPT", "aborted in-flight LLM call for voice steering/replace");
@@ -2226,13 +2302,13 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
             }
             Err(e) => {
                 app.report_error(&e);
-                app.running.store(false, Ordering::Release);
                 return;
             }
         };
 
-        if app.stop_flag.load(Ordering::Acquire) {
-            app.running.store(false, Ordering::Release);
+        if app.stop_flag.load(Ordering::Acquire)
+            || app.active_run_id.load(Ordering::Acquire) != run_id
+        {
             return;
         }
         // Stale-action firewall: NEVER execute an LLM decision calculated before a voice steering/replace!
@@ -2759,9 +2835,10 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
         }
     }
 
-    if app.stop_flag.load(Ordering::Acquire) {
-        append_dive_trace("STOP", "stopped by stop_flag");
-        app.running.store(false, Ordering::Release);
+    if app.stop_flag.load(Ordering::Acquire)
+        || app.active_run_id.load(Ordering::Acquire) != run_id
+    {
+        append_dive_trace("STOP", "stopped by stop_flag or superseded run_id");
         return;
     }
     if app.pending_replace.lock().unwrap().is_some() {
@@ -2800,7 +2877,6 @@ fn run_ai_loop(app: Arc<DesktopAppState>, task: String, profile: String, dry_run
     if let Some(bridge) = ViewerBridgeClient::discover() {
         bridge.set_overlay("");
     }
-    app.running.store(false, Ordering::Release);
     app.broadcast(&format!(
         "{{\"type\":\"ai_done\",\"message\":\"{}\"}}",
         json_escape(&final_msg)
@@ -2885,6 +2961,10 @@ fn asr_hud_label(endpoint: &str) -> &'static str {
     let ep = endpoint.trim().to_ascii_lowercase();
     if ep.contains(":17495") || ep.contains("tinyasr") {
         crate::i18n::tr("Local TinyASR", "로컬 TinyASR")
+    } else if ep.contains(":17496") || ep.contains("cohere") {
+        crate::i18n::tr("Local Cohere ASR", "로컬 Cohere ASR")
+    } else if ep.starts_with("https://") && ep.contains("/api/asr") {
+        crate::i18n::tr("Surface Cohere ASR", "서피스 Cohere ASR")
     } else if ep.contains(":17493") || ep.contains("whisper") {
         crate::i18n::tr("Local Whisper", "로컬 Whisper")
     } else if ep.starts_with("http://127.0.0.1") || ep.starts_with("http://localhost") {
@@ -2915,10 +2995,10 @@ fn submit_native_command(app: &Arc<DesktopAppState>, raw_prompt: String, utt_id:
         let _ = app.route_duplex_during_run(prompt, profile, false, utt_id);
         return;
     }
-    app.prepare_fresh_task_run();
+    let run_id = app.prepare_fresh_task_run();
     let app_bg = app.clone();
     thread::spawn(move || {
-        run_ai_loop_chain(app_bg, prompt, profile, false);
+        run_ai_loop_chain(app_bg, run_id, prompt, profile, false);
     });
 }
 
@@ -3653,6 +3733,7 @@ fn start_dive_runtime_core(
         pending_annotated: Mutex::new(None),
         last_scroll_delta: Mutex::new(None),
         running: AtomicBool::new(false),
+        active_run_id: AtomicU64::new(0),
         stop_flag: AtomicBool::new(false),
         step_abort_flag: AtomicBool::new(false),
         transcribing: AtomicBool::new(false),
@@ -3842,11 +3923,9 @@ fn start_dive_runtime_core(
                                 0.25,
                                 true,
                             );
-                            let asr_res = transcribe_pcm16_via_zgx_asr(
-                                &ep,
-                                &pcm16,
-                                crate::i18n::current_lang().code(),
-                            );
+                            let asr_res = a
+                                .transcribe_pcm16_smart(&pcm16, crate::i18n::current_lang().code())
+                                .map(|(text, ms, _)| (text, ms));
                             if !a.mic_armed.load(Ordering::Acquire)
                                 || a.cancel_epoch.load(Ordering::Acquire) != my_epoch
                             {
@@ -4014,6 +4093,7 @@ mod tests {
             pending_annotated: Mutex::new(None),
             last_scroll_delta: Mutex::new(None),
             running: AtomicBool::new(true),
+            active_run_id: AtomicU64::new(1),
             stop_flag: AtomicBool::new(false),
             step_abort_flag: AtomicBool::new(false),
             transcribing: AtomicBool::new(false),

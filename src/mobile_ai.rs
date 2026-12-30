@@ -1202,12 +1202,195 @@ fn wait_for_jpeg(transcoder: &JpegTranscoder, timeout: Duration) -> Option<Vec<u
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteAppLaunchPlan {
+    /// Direct Windows `Win+R` command (e.g. `notepad`, `mspaint`, `calc`, `chrome`).
+    WinRun(String),
+    /// Windows Start Menu search (`Win` -> type app name -> `Enter`), reliable for Store/Electron apps like Aside & KakaoTalk.
+    WinStartSearch(String),
+    /// macOS Spotlight (`Cmd+Space` -> type app name -> `Enter`).
+    MacSpotlight(String),
+}
+
+fn sanitize_remote_app_query(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '&' | '|' | ';' | '>' | '<' | '`' | '$'))
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    if clean.is_empty() || crate::instant_cmd::is_denied_typed_text(&clean) {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Resolves an app name (Korean, English, or common STT variant) into a deterministic
+/// remote launch sequence for Windows or macOS hosts controlled over a viewer session.
+pub fn plan_remote_app_launch(raw_app: &str, is_mac_host: bool) -> Option<RemoteAppLaunchPlan> {
+    let clean = sanitize_remote_app_query(raw_app)?;
+    let key = clean.to_lowercase().replace(' ', "");
+    if is_mac_host {
+        let mac_name = match key.as_str() {
+            "aside" | "asidebrowser" | "어사이드" | "어싸이드" | "어서이드" | "어사이드브라우저" | "aisrai" | "asrai" => "Aside",
+            "chrome" | "크롬" | "구글크롬" => "Google Chrome",
+            "safari" | "사파리" => "Safari",
+            "edge" | "엣지" | "msedge" => "Microsoft Edge",
+            "notepad" | "메모장" | "notes" | "메모" => "Notes",
+            "calc" | "calculator" | "계산기" => "Calculator",
+            "explorer" | "탐색기" | "파일탐색기" | "finder" | "파인더" => "Finder",
+            "terminal" | "터미널" | "wt" => "Terminal",
+            "vscode" | "code" | "코드" | "비주얼스튜디오코드" => "Visual Studio Code",
+            "kakaotalk" | "카카오톡" | "카톡" => "KakaoTalk",
+            "excel" | "엑셀" => "Microsoft Excel",
+            "slack" | "슬랙" => "Slack",
+            "discord" | "디스코드" => "Discord",
+            "notion" | "노션" => "Notion",
+            "obsidian" | "옵시디언" => "Obsidian",
+            "settings" | "설정" | "ms-settings:" => "System Settings",
+            _ => clean.as_str(),
+        };
+        return Some(RemoteAppLaunchPlan::MacSpotlight(mac_name.to_owned()));
+    }
+
+    match key.as_str() {
+        "notepad" | "메모장" | "메모" => Some(RemoteAppLaunchPlan::WinRun("notepad".into())),
+        "mspaint" | "paint" | "그림판" => Some(RemoteAppLaunchPlan::WinRun("mspaint".into())),
+        "calc" | "calculator" | "계산기" => Some(RemoteAppLaunchPlan::WinRun("calc".into())),
+        "explorer" | "탐색기" | "파일탐색기" => Some(RemoteAppLaunchPlan::WinRun("explorer".into())),
+        "chrome" | "크롬" | "구글크롬" => Some(RemoteAppLaunchPlan::WinRun("chrome".into())),
+        "msedge" | "edge" | "엣지" => Some(RemoteAppLaunchPlan::WinRun("msedge".into())),
+        "wt" | "terminal" | "터미널" | "윈도우터미널" => Some(RemoteAppLaunchPlan::WinRun("wt".into())),
+        "powershell" | "파워셸" => Some(RemoteAppLaunchPlan::WinRun("powershell".into())),
+        "cmd" | "명령프롬프트" => Some(RemoteAppLaunchPlan::WinRun("cmd".into())),
+        "ms-settings:" | "settings" | "설정" => Some(RemoteAppLaunchPlan::WinRun("ms-settings:".into())),
+        "excel" | "엑셀" => Some(RemoteAppLaunchPlan::WinRun("excel".into())),
+        "word" | "winword" | "워드" => Some(RemoteAppLaunchPlan::WinRun("winword".into())),
+        "powerpoint" | "powerpnt" | "파워포인트" => Some(RemoteAppLaunchPlan::WinRun("powerpnt".into())),
+        "code" | "vscode" | "코드" | "비주얼스튜디오코드" => Some(RemoteAppLaunchPlan::WinRun("code".into())),
+        "aside" | "asidebrowser" | "어사이드" | "어싸이드" | "어서이드" | "어사이드브라우저" | "aisrai" | "asrai" => {
+            Some(RemoteAppLaunchPlan::WinStartSearch("Aside".into()))
+        }
+        "kakaotalk" | "카카오톡" | "카톡" => Some(RemoteAppLaunchPlan::WinStartSearch("KakaoTalk".into())),
+        "slack" | "슬랙" => Some(RemoteAppLaunchPlan::WinStartSearch("Slack".into())),
+        "discord" | "디스코드" => Some(RemoteAppLaunchPlan::WinStartSearch("Discord".into())),
+        "notion" | "노션" => Some(RemoteAppLaunchPlan::WinStartSearch("Notion".into())),
+        "obsidian" | "옵시디언" => Some(RemoteAppLaunchPlan::WinStartSearch("Obsidian".into())),
+        _ => Some(RemoteAppLaunchPlan::WinStartSearch(clean)),
+    }
+}
+
+/// Maps a remote `focus_window` title to a known single-instance app launch/focus plan when possible
+/// (e.g. `"Aside"` or `"FocusHub - Aside"` -> Start Menu `"Aside"`). Returns `None` for arbitrary
+/// window titles so the caller can return an explicit fallback message.
+pub fn plan_remote_focus_known_app(title: &str, is_mac_host: bool) -> Option<RemoteAppLaunchPlan> {
+    let low = title.trim().to_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    const KNOWN: &[(&str, &str)] = &[
+        ("aside", "Aside"),
+        ("어사이드", "Aside"),
+        ("어서이드", "Aside"),
+        ("어싸이드", "Aside"),
+        ("chrome", "chrome"),
+        ("크롬", "chrome"),
+        ("edge", "msedge"),
+        ("엣지", "msedge"),
+        ("kakaotalk", "KakaoTalk"),
+        ("카카오톡", "KakaoTalk"),
+        ("카톡", "KakaoTalk"),
+        ("slack", "Slack"),
+        ("슬랙", "Slack"),
+        ("discord", "Discord"),
+        ("디스코드", "Discord"),
+        ("notion", "Notion"),
+        ("노션", "Notion"),
+        ("obsidian", "Obsidian"),
+        ("옵시디언", "Obsidian"),
+        ("visual studio code", "code"),
+        ("vscode", "code"),
+        ("그림판", "mspaint"),
+        ("paint", "mspaint"),
+        ("메모장", "notepad"),
+        ("notepad", "notepad"),
+    ];
+    for &(needle, canonical) in KNOWN {
+        if low.contains(needle) {
+            return plan_remote_app_launch(canonical, is_mac_host);
+        }
+    }
+    None
+}
+
 pub fn execute_action_via_viewer(viewer: &ViewerCoreState, act: &ParsedAiAction) {
+    let _ = execute_action_via_viewer_with_summary(viewer, act);
+}
+
+pub fn execute_action_via_viewer_with_summary(
+    viewer: &ViewerCoreState,
+    act: &ParsedAiAction,
+) -> String {
+    let send_key_spec = |spec: &str| {
+        if let Some(keys) = key_name_to_events(spec) {
+            for ev in keys {
+                viewer.send_key(ev);
+                thread::sleep(Duration::from_millis(12));
+            }
+        }
+    };
+    let send_text = |text: &str| {
+        for ev in unicode_text_to_events(text) {
+            viewer.send_key(ev);
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let run_app_plan = |plan: &RemoteAppLaunchPlan| -> String {
+        match plan {
+            RemoteAppLaunchPlan::WinRun(cmd) => {
+                send_key_spec("win+r");
+                thread::sleep(Duration::from_millis(280));
+                send_text(cmd);
+                thread::sleep(Duration::from_millis(80));
+                send_key_spec("enter");
+                format!(
+                    "{}: {cmd}",
+                    crate::i18n::tr("Remote launch (Win+R)", "원격 앱 실행 (Win+R)")
+                )
+            }
+            RemoteAppLaunchPlan::WinStartSearch(query) => {
+                send_key_spec("win");
+                thread::sleep(Duration::from_millis(340));
+                send_text(query);
+                thread::sleep(Duration::from_millis(450));
+                send_key_spec("enter");
+                format!(
+                    "{}: {query}",
+                    crate::i18n::tr("Remote launch (Start Menu)", "원격 앱 실행 (시작 메뉴)")
+                )
+            }
+            RemoteAppLaunchPlan::MacSpotlight(app) => {
+                send_key_spec("ctrl+space");
+                thread::sleep(Duration::from_millis(280));
+                send_text(app);
+                thread::sleep(Duration::from_millis(320));
+                send_key_spec("enter");
+                format!(
+                    "{}: {app}",
+                    crate::i18n::tr("Remote launch (Spotlight)", "원격 앱 실행 (Spotlight)")
+                )
+            }
+        }
+    };
+
     let x = norm_f64_to_u16(act.x);
     let y = norm_f64_to_u16(act.y);
     match act.action.as_str() {
         "move" => {
             viewer.send_mouse(x, y, 0, 0, 0);
+            format!("{} ({:.2}, {:.2})", crate::i18n::tr("Move", "이동"), act.x, act.y)
         }
         "click" => {
             viewer.send_mouse(x, y, 0, 0, 0);
@@ -1215,6 +1398,7 @@ pub fn execute_action_via_viewer(viewer: &ViewerCoreState, act: &ParsedAiAction)
             viewer.send_mouse(x, y, 1, 0, 0);
             thread::sleep(Duration::from_millis(30));
             viewer.send_mouse(x, y, 0, 0, 0);
+            format!("{} ({:.2}, {:.2})", crate::i18n::tr("Click", "클릭"), act.x, act.y)
         }
         "double_click" => {
             for i in 0..2 {
@@ -1225,6 +1409,7 @@ pub fn execute_action_via_viewer(viewer: &ViewerCoreState, act: &ParsedAiAction)
                     thread::sleep(Duration::from_millis(55));
                 }
             }
+            format!("{} ({:.2}, {:.2})", crate::i18n::tr("Double-click", "더블클릭"), act.x, act.y)
         }
         "right_click" => {
             viewer.send_mouse(x, y, 0, 0, 0);
@@ -1232,35 +1417,27 @@ pub fn execute_action_via_viewer(viewer: &ViewerCoreState, act: &ParsedAiAction)
             viewer.send_mouse(x, y, 2, 0, 0);
             thread::sleep(Duration::from_millis(30));
             viewer.send_mouse(x, y, 0, 0, 0);
+            format!("{} ({:.2}, {:.2})", crate::i18n::tr("Right-click", "우클릭"), act.x, act.y)
         }
         "scroll" => {
             let delta = if act.delta == 0 { -240 } else { act.delta };
             viewer.send_mouse(x, y, 0, delta, 0);
+            format!("{} ({delta})", crate::i18n::tr("Scroll", "스크롤"))
         }
         "type" => {
-            for ev in unicode_text_to_events(&act.text) {
-                viewer.send_key(ev);
-                thread::sleep(Duration::from_millis(4));
-            }
+            send_text(&act.text);
+            format!("{}: {}", crate::i18n::tr("Type", "입력"), act.text.replace('\n', "↵"))
         }
         "key" | "hotkey" | "press" => {
-            if let Some(keys) = key_name_to_events(&act.key) {
-                for ev in keys {
-                    viewer.send_key(ev);
-                    thread::sleep(Duration::from_millis(12));
-                }
-            }
+            send_key_spec(&act.key);
+            format!("{}: {}", crate::i18n::tr("Hotkey", "단축키"), act.key)
         }
         "key_sequence" => {
             for k in &act.keys {
-                if let Some(evs) = key_name_to_events(k) {
-                    for ev in evs {
-                        viewer.send_key(ev);
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                }
+                send_key_spec(k);
                 thread::sleep(Duration::from_millis(55));
             }
+            format!("{}: {}", crate::i18n::tr("Key sequence", "연속 키"), act.keys.join(" → "))
         }
         "key_hold" => {
             if let Some(evs) = key_name_to_events(&act.key) {
@@ -1275,6 +1452,7 @@ pub fn execute_action_via_viewer(viewer: &ViewerCoreState, act: &ParsedAiAction)
                     viewer.send_key(ev);
                 }
             }
+            format!("{}: {}", crate::i18n::tr("Key hold", "키 홀드"), act.key)
         }
         "mouse_hold" => {
             let btn_mask = if act.button.eq_ignore_ascii_case("right") { 2 } else { 1 };
@@ -1282,6 +1460,7 @@ pub fn execute_action_via_viewer(viewer: &ViewerCoreState, act: &ParsedAiAction)
             viewer.send_mouse(x, y, btn_mask, 0, 0);
             thread::sleep(Duration::from_millis(hold_ms));
             viewer.send_mouse(x, y, 0, 0, 0);
+            format!("{} ({:.2}, {:.2})", crate::i18n::tr("Mouse hold", "마우스 홀드"), act.x, act.y)
         }
         "drag" => {
             let x2 = norm_f64_to_u16(act.x2);
@@ -1300,15 +1479,78 @@ pub fn execute_action_via_viewer(viewer: &ViewerCoreState, act: &ParsedAiAction)
                 thread::sleep(Duration::from_millis(step_sleep));
             }
             viewer.send_mouse(x2, y2, 0, 0, 0);
+            format!(
+                "{} ({:.2}, {:.2}) → ({:.2}, {:.2})",
+                crate::i18n::tr("Drag", "드래그"),
+                act.x, act.y, act.x2, act.y2
+            )
+        }
+        "open_app" => {
+            if let Some(plan) = plan_remote_app_launch(&act.app, viewer.is_macos_host()) {
+                run_app_plan(&plan)
+            } else {
+                crate::i18n::tr(
+                    "[FAIL] Empty or blocked app name for remote open_app.",
+                    "[실패] 원격 open_app에 유효하지 않은 앱 이름입니다.",
+                )
+                .into()
+            }
+        }
+        "open_url" => {
+            let u = act.url.trim();
+            if !(u.starts_with("http://") || u.starts_with("https://")) {
+                return crate::i18n::tr(
+                    "[FAIL] open_url requires http:// or https://.",
+                    "[실패] open_url은 http:// 또는 https:// 주소만 허용됩니다.",
+                )
+                .into();
+            }
+            if viewer.is_macos_host() {
+                send_key_spec("ctrl+l");
+                thread::sleep(Duration::from_millis(120));
+                send_text(u);
+                thread::sleep(Duration::from_millis(60));
+                send_key_spec("enter");
+            } else {
+                send_key_spec("win+r");
+                thread::sleep(Duration::from_millis(280));
+                send_text(u);
+                thread::sleep(Duration::from_millis(80));
+                send_key_spec("enter");
+            }
+            format!("{}: {u}", crate::i18n::tr("Remote URL", "원격 URL 열기"))
+        }
+        "focus_window" => {
+            if let Some(plan) = plan_remote_focus_known_app(&act.title, viewer.is_macos_host()) {
+                run_app_plan(&plan)
+            } else {
+                crate::i18n::tr(
+                    "[FAIL] focus_window by title is unavailable in remote viewer mode. Click its taskbar icon or use open_app / alt+tab.",
+                    "[실패] 원격 뷰어 모드에서는 창 제목 직접 전환이 불가합니다. 작업표시줄 아이콘을 click하거나 open_app / alt+tab을 사용하세요.",
+                )
+                .into()
+            }
+        }
+        "click_element" | "inspect_ui" | "search_files" | "open_path" | "clipboard_read" | "clipboard_write" => {
+            format!(
+                "{} ({})",
+                crate::i18n::tr(
+                    "[FAIL] Local-only tool unavailable in remote viewer mode — use click(x,y), open_app, open_url, type, or key instead",
+                    "[실패] 원격 뷰어 모드에서는 지원되지 않는 로컬 전용 도구입니다 — 화면 좌표 click(x,y), open_app, open_url, type, key를 사용하세요",
+                ),
+                act.action
+            )
         }
         "release_all" => {
             viewer.release_all();
+            crate::i18n::tr("Released all inputs", "모든 입력 해제").into()
         }
         "wait" => {
             let ms = if act.duration_ms == 0 { 500 } else { act.duration_ms.clamp(40, 1200) };
             thread::sleep(Duration::from_millis(ms as u64));
+            crate::i18n::tr("Wait", "대기").into()
         }
-        _ => {}
+        _ => act.message.clone(),
     }
 }
 
@@ -2069,5 +2311,38 @@ mod tests {
             elapsed < Duration::from_millis(700),
             "abort took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn remote_app_launch_plans_cover_korean_and_stt_variants() {
+        assert_eq!(
+            plan_remote_app_launch("메모장", false),
+            Some(RemoteAppLaunchPlan::WinRun("notepad".into()))
+        );
+        assert_eq!(
+            plan_remote_app_launch("그림판", false),
+            Some(RemoteAppLaunchPlan::WinRun("mspaint".into()))
+        );
+        assert_eq!(
+            plan_remote_app_launch("어사이드", false),
+            Some(RemoteAppLaunchPlan::WinStartSearch("Aside".into()))
+        );
+        assert_eq!(
+            plan_remote_app_launch("Aside Browser", false),
+            Some(RemoteAppLaunchPlan::WinStartSearch("Aside".into()))
+        );
+        assert_eq!(
+            plan_remote_app_launch("AISRAI", false),
+            Some(RemoteAppLaunchPlan::WinStartSearch("Aside".into()))
+        );
+        assert_eq!(
+            plan_remote_app_launch("어사이드", true),
+            Some(RemoteAppLaunchPlan::MacSpotlight("Aside".into()))
+        );
+        assert_eq!(
+            plan_remote_focus_known_app("FocusHub - Aside", false),
+            Some(RemoteAppLaunchPlan::WinStartSearch("Aside".into()))
+        );
+        assert_eq!(plan_remote_focus_known_app("Unknown Random Title", false), None);
     }
 }

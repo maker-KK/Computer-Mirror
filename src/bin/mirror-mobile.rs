@@ -9,11 +9,12 @@
 
 use computer_mirror::agent_ipc::{key_name_to_events, norm_f64_to_u16, unicode_text_to_events};
 use computer_mirror::config::{AppConfig, CodecChoice, HostTarget};
+use computer_mirror::desktop_ai::transcribe_pcm16_via_openai_http;
 use computer_mirror::mobile_ai::{AiController, AiEngineConfig, ChatTurn, JpegTranscoder};
 use computer_mirror::mobile_ws::{
-    is_cross_site_request, json_escape, parse_json, read_http_request, read_ws_frame, write_http_response,
-    write_json_response, write_ws_binary, write_ws_pong, write_ws_text, ws_accept_key, AuthStore,
-    HttpRequest, JsonVal, WsFrame,
+    base64_decode, is_cross_site_request, json_escape, parse_json, read_http_request,
+    read_ws_frame, write_http_response, write_json_response, write_ws_binary, write_ws_pong,
+    write_ws_text, ws_accept_key, AuthStore, HttpRequest, JsonVal, WsFrame,
 };
 use computer_mirror::protocol::VideoCodec;
 use computer_mirror::viewer_core::{CoreViewerOptions, ViewerCoreSession, ViewerCoreState};
@@ -52,6 +53,7 @@ struct GatewayState {
     active_host: Mutex<Option<ActiveHost>>,
     transcoder: Arc<JpegTranscoder>,
     ai: Arc<AiController>,
+    asr_url: String,
     last_activity: Mutex<Instant>,
     idle_disconnect: Duration,
 }
@@ -435,6 +437,44 @@ fn handle_http(stream: TcpStream, gw: Arc<GatewayState>) -> io::Result<()> {
                 ),
             }
         }
+        ("POST", "/api/asr") => {
+            let body_s = String::from_utf8_lossy(&req.body);
+            let parsed = parse_json(&body_s);
+            let audio_b64 = parsed
+                .as_ref()
+                .and_then(|v| v.get_str("audio_base64").map(str::to_owned))
+                .unwrap_or_default();
+            let lang = parsed
+                .as_ref()
+                .and_then(|v| v.get_str("language").map(str::to_owned))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "ko".into());
+            let Some(pcm16) = base64_decode(&audio_b64) else {
+                return write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "{\"ok\":false,\"error\":\"invalid_audio_base64\"}",
+                );
+            };
+            if pcm16.len() < 640 {
+                return write_json_response(&mut stream, "200 OK", "{\"ok\":true,\"text\":\"\",\"ms\":0}");
+            }
+            match transcribe_pcm16_via_openai_http(&gw.asr_url, &pcm16, &lang) {
+                Ok((text, ms)) => write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &format!(
+                        "{{\"ok\":true,\"text\":\"{}\",\"ms\":{ms}}}",
+                        json_escape(&text)
+                    ),
+                ),
+                Err(e) => write_json_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    &format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+                ),
+            }
+        }
         ("POST", "/api/vision/step") => {
             let body_s = String::from_utf8_lossy(&req.body);
             let parsed = parse_json(&body_s);
@@ -805,6 +845,10 @@ fn main() -> io::Result<()> {
         .or_else(|| env::var("CM_FFMPEG_BIN").ok())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let asr_url = arg_val(&args, "--asr-url")
+        .or_else(|| env::var("CM_ASR_URL").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:17496/v1/audio/transcriptions".into());
 
     let mut app_cfg = AppConfig::load(None);
     // Ensure a sane default target list if config has no targets.
@@ -873,6 +917,7 @@ fn main() -> io::Result<()> {
         active_host: Mutex::new(None),
         transcoder: transcoder.clone(),
         ai,
+        asr_url,
         last_activity: Mutex::new(Instant::now()),
         idle_disconnect: Duration::from_secs(180),
     });
