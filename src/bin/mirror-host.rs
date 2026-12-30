@@ -37,7 +37,8 @@ mod win_host {
     use computer_mirror::win_service::{
         run_windows_rescue_daemon, run_windows_service, set_service_mode,
         spawn_windows_user_rescue_fallback, sync_thread_to_input_desktop,
-        wait_for_pid_exit_if_requested, WorkerStopMonitor,
+        wait_for_pid_exit_if_requested, wake_display_for_remote_session, RemoteDisplayWakeGuard,
+        WorkerStopMonitor,
     };
     use socket2::SockRef;
     use std::io;
@@ -558,18 +559,29 @@ mod win_host {
         getrandom::fill(&mut nonce).map_err(|_| io::Error::other("CSPRNG failed"))?;
         let session_id = u64::from_be_bytes(nonce[0..8].try_into().unwrap());
 
+        // Wake powered-off displays (e.g. post-reboot Winlogon 60s VIDEOCONLOCK display-off)
+        // BEFORE creating DXGI Desktop Duplication, and keep display awake for the session.
+        let _display_wake_guard = RemoteDisplayWakeGuard::acquire(!loopback && !pattern);
+
         let video_peer = SocketAddr::new(initial_ctrl_peer.ip(), initial_req.client_video_port);
         let mut capture = if pattern {
             DesktopCapture::new_pattern(d3d.clone(), 1920, 1200)?
         } else {
             let mut last_err = None;
             let mut opened = None;
-            for attempt in 0..5 {
-                if stop_monitor.is_some_and(|m| m.should_stop()) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "Service stop requested",
-                    ));
+            const MAX_CAPTURE_ATTEMPTS: usize = 12;
+            for attempt in 0..MAX_CAPTURE_ATTEMPTS {
+                if let Some(m) = stop_monitor {
+                    m.pulse_heartbeat();
+                    if m.should_stop() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Service stop requested",
+                        ));
+                    }
+                }
+                if !loopback && (attempt == 3 || attempt == 7) {
+                    wake_display_for_remote_session();
                 }
                 match DesktopCapture::new(d3d.clone(), cfg.monitor_index) {
                     Ok(c) => {
@@ -582,16 +594,27 @@ mod win_host {
                         break;
                     }
                     Err(e) => {
+                        if attempt == 0 {
+                            host_log(&format!(
+                                "[capture] Initial DXGI open failed ({e}); waking display and retrying..."
+                            ));
+                        }
                         last_err = Some(e);
-                        if attempt < 4 {
-                            std::thread::sleep(Duration::from_millis(80));
+                        if attempt + 1 < MAX_CAPTURE_ATTEMPTS {
+                            std::thread::sleep(Duration::from_millis(150));
                         }
                     }
                 }
             }
             match opened {
                 Some(c) => c,
-                None => return Err(last_err.unwrap_or_else(|| io::Error::other("DXGI init failed"))),
+                None => {
+                    let err = last_err.unwrap_or_else(|| io::Error::other("DXGI init failed"));
+                    host_log(&format!(
+                        "[capture] Failed to open DXGI after {MAX_CAPTURE_ATTEMPTS} attempts: {err}"
+                    ));
+                    return Err(err);
+                }
             }
         };
 
@@ -1220,6 +1243,7 @@ mod win_host {
             let mut last_send = Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now);
+            let mut last_wake_pulse = Instant::now();
 
             let rebuild_encoder = |enc_slot: &mut Option<HwEncoder>,
                                    cap: &DesktopCapture,
@@ -1372,12 +1396,20 @@ mod win_host {
                     }
                     CaptureStatus::NoChange => {
                         // On static screens, send keepalive/IDR if requested or in loopback/first second.
-                        if capture.has_frame()
-                            && (need_idr
+                        if capture.has_frame() {
+                            if need_idr
                                 || loopback
-                                || last_send.elapsed() >= Duration::from_millis(200))
+                                || last_send.elapsed() >= Duration::from_millis(200)
+                            {
+                                should_encode = true;
+                            }
+                        } else if !loopback
+                            && !pattern
+                            && last_wake_pulse.elapsed() >= Duration::from_millis(800)
                         {
-                            should_encode = true;
+                            // Display may still be waking from lock-screen power-off; nudge DWM once per 800ms until first frame arrives.
+                            wake_display_for_remote_session();
+                            last_wake_pulse = Instant::now();
                         }
                     }
                 }

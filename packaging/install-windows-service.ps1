@@ -12,13 +12,19 @@
     Opt-in switch to enable `allow_remote_reboot = true` in C:\ProgramData\ComputerMirror\computer-mirror.toml.
 .PARAMETER AllowedPeers
     Optional comma-separated trusted IPv4 list (e.g. "100.64.0.10,100.64.0.20") to write into `allowed_peers` if currently empty.
+.PARAMETER SkipTailscaleUnattended
+    Skip automatically enabling Tailscale Unattended Mode (`tailscale set --unattended`).
+.PARAMETER EnforceTailscalePolicy
+    Also write HKLM:\SOFTWARE\Policies\Tailscale\UnattendedMode = "always" to lock unattended mode machine-wide.
 #>
 param(
     [string]$SourceExe = "",
     [ValidateSet('Private', 'Domain', 'Private,Domain', 'Any')]
     [string]$FirewallProfile = "Private,Domain",
     [switch]$AllowRemoteReboot,
-    [string]$AllowedPeers = ""
+    [string]$AllowedPeers = "",
+    [switch]$SkipTailscaleUnattended,
+    [switch]$EnforceTailscalePolicy
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,7 +61,7 @@ if (-not $SourceExe) {
 }
 $SourceExe = (Resolve-Path $SourceExe).Path
 
-Write-Host "[1/6] Stopping existing service and host processes..."
+Write-Host "[1/7] Stopping existing service and host processes..."
 $existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existingSvc -and $existingSvc.Status -ne 'Stopped') {
     Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
@@ -70,7 +76,7 @@ Get-Process -Name 'ComputerMirrorHost', 'mirror-host' -ErrorAction SilentlyConti
 }
 Start-Sleep -Milliseconds 600
 
-Write-Host "[2/6] Deploying binary and hardening ACL -> $InstallDir"
+Write-Host "[2/7] Deploying binary and hardening ACL -> $InstallDir"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 if ($SourceExe -ne $InstalledExe) {
     Copy-Item -Path $SourceExe -Destination $InstalledExe -Force
@@ -137,7 +143,7 @@ if (Test-Path $dstToml) {
     Write-Warning "No computer-mirror.toml in $InstallDir yet. Copy computer-mirror.example.toml there and set auth_psk if on a shared LAN."
 }
 
-Write-Host "[3/6] Checking Windows Software SAS (Ctrl+Alt+End -> Ctrl+Alt+Del) policy..."
+Write-Host "[3/7] Checking Windows Software SAS (Ctrl+Alt+End -> Ctrl+Alt+Del) policy..."
 $polPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 $curSas = (Get-ItemProperty -Path $polPath -Name 'SoftwareSASGeneration' -ErrorAction SilentlyContinue).SoftwareSASGeneration
 if ($null -eq $curSas) {
@@ -151,7 +157,7 @@ if ($null -eq $curSas) {
     Write-Host "  Kept existing SoftwareSASGeneration = $curSas"
 }
 
-Write-Host "[4/6] Configuring Windows Firewall rules (UDP 48760/48761/48763 + TCP 48762, Profile=$FirewallProfile + Tailscale CGNAT)..."
+Write-Host "[4/7] Configuring Windows Firewall rules (UDP 48760/48761/48763 + TCP 48762, Profile=$FirewallProfile + Tailscale CGNAT)..."
 $fwProfiles = $FirewallProfile -split ','
 $fwName = 'Computer Mirror v2 Host UDP'
 if (Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue) {
@@ -178,7 +184,59 @@ if (Get-NetFirewallRule -DisplayName $fwTsTcpName -ErrorAction SilentlyContinue)
 New-NetFirewallRule -DisplayName $fwTsTcpName -Direction Inbound -Protocol TCP -LocalPort 48762 -RemoteAddress 100.64.0.0/10 -Program $InstalledExe -Action Allow -Profile Any | Out-Null
 Write-Host "  Registered inbound firewall rules (UDP 48760/48761/48763, TCP 48762 -> $InstalledExe, Profile=$FirewallProfile + Tailscale 100.64.0.0/10)"
 
-Write-Host "[5/6] Registering and starting Windows SYSTEM service..."
+Write-Host "[5/7] Checking Tailscale Unattended Mode & network profiles for post-reboot pre-login access..."
+$tsExe = ""
+$tsCmd = Get-Command tailscale -ErrorAction SilentlyContinue
+if ($tsCmd) {
+    $tsExe = $tsCmd.Source
+} elseif (Test-Path "C:\Program Files\Tailscale\tailscale.exe") {
+    $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
+}
+if ($tsExe) {
+    $tsSvc = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
+    if ($tsSvc -and $tsSvc.StartType -ne 'Automatic') {
+        Write-Warning "Tailscale Windows service StartType is '$($tsSvc.StartType)' (recommended: Automatic)."
+    }
+    $prefsText = (& $tsExe debug prefs 2>&1) -join "`n"
+    $isUnattended = ($prefsText -match '"ForceDaemon"\s*:\s*true')
+    if ($isUnattended) {
+        Write-Host "  Tailscale Unattended Mode is already enabled (ForceDaemon=true)."
+    } elseif ($SkipTailscaleUnattended) {
+        Write-Warning "Tailscale Unattended Mode (ForceDaemon) is OFF (skipped via -SkipTailscaleUnattended). Without it, Tailscale stays offline after reboot until a local Windows user logs in."
+    } else {
+        $prevErrPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $setOut = (& $tsExe set --unattended 2>&1) -join "`n"
+        $setCode = $LASTEXITCODE
+        $prefsAfter = (& $tsExe debug prefs 2>&1) -join "`n"
+        $ErrorActionPreference = $prevErrPref
+        if ($setCode -eq 0 -and ($prefsAfter -match '"ForceDaemon"\s*:\s*true')) {
+            Write-Host "  Enabled Tailscale Unattended Mode (ForceDaemon=true) — Tailscale will now come online at boot before Windows login." -ForegroundColor Green
+        } else {
+            Write-Warning "Could not enable Tailscale Unattended Mode automatically (code=$setCode): $setOut"
+            Write-Warning "After signing in to Tailscale, run: tailscale set --unattended"
+        }
+    }
+    if ($EnforceTailscalePolicy) {
+        $tsPolPath = 'HKLM:\SOFTWARE\Policies\Tailscale'
+        New-Item -Path $tsPolPath -Force | Out-Null
+        Set-ItemProperty -Path $tsPolPath -Name 'UnattendedMode' -Type String -Value 'always'
+        Write-Host "  Enforced machine policy: $tsPolPath\UnattendedMode = 'always'"
+    }
+} else {
+    Write-Host "  Tailscale CLI not found (skipping unattended mode check)."
+}
+
+$publicProfiles = Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object {
+    $_.NetworkCategory -eq 'Public' -and $_.InterfaceAlias -notmatch 'Tailscale'
+}
+if ($publicProfiles) {
+    foreach ($p in $publicProfiles) {
+        Write-Warning "Network '$($p.Name)' ($($p.InterfaceAlias)) is set to Public. Tailscale (100.64.0.0/10) still works, but direct LAN rescue/SSH is blocked until switched to Private: Set-NetConnectionProfile -Name `"$($p.Name)`" -NetworkCategory Private"
+    }
+}
+
+Write-Host "[6/7] Registering and starting Windows SYSTEM service..."
 $binPath = "`"$InstalledExe`" --service"
 if ($existingSvc) {
     $cimSvc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'"
@@ -202,7 +260,7 @@ if ($existingSvc) {
 Start-Service -Name $ServiceName
 Start-Sleep -Seconds 3
 
-Write-Host "[6/6] Verifying service and worker status..."
+Write-Host "[7/7] Verifying service and worker status..."
 Get-Service -Name $ServiceName | Select-Object Name, Status, StartType | Format-Table -AutoSize
 Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" | Select-Object Name, State, StartMode, StartName, PathName | Format-List
 Get-Process -Name 'ComputerMirrorHost' -ErrorAction SilentlyContinue | Select-Object ProcessName, Id, SessionId, StartTime | Format-Table -AutoSize
@@ -216,4 +274,4 @@ if (Test-Path $logFile) {
 }
 
 Write-Host ""
-Write-Host "Installation complete! Remote lock-screen login (Winlogon) and UAC control are now enabled." -ForegroundColor Green
+Write-Host "Installation complete! Post-reboot pre-login remote access (Winlogon), UAC control, and Out-of-Band Rescue are now enabled." -ForegroundColor Green

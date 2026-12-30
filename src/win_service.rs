@@ -67,6 +67,9 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, ResetEvent, SetEvent, TerminateProcess, WaitForSingleObject,
     CREATE_NO_WINDOW, PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
+};
 
 pub const SERVICE_NAME: &str = "ComputerMirrorService";
 const WORKER_STOP_EVENT_NAME: &str = "Global\\ComputerMirrorV2WorkerStop";
@@ -105,6 +108,72 @@ extern "system" {
         b_reboot_after_shutdown: i32,
         dw_reason: u32,
     ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+
+/// Wakes a powered-off display (for example, Windows 11's 60-second `VIDEOCONLOCK`
+/// display-off timeout on the post-reboot `Winlogon` sign-in screen) without moving
+/// the cursor or injecting clicks/keystrokes.
+pub fn wake_display_for_remote_session() {
+    unsafe {
+        let _ = SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+    }
+    let _ = sync_thread_to_input_desktop();
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE,
+                time: 0,
+                dwExtraInfo: crate::win_input::CM_SYNTHETIC_EXTRA_INFO,
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Keeps the Windows display & system awake on the current thread while an interactive
+/// remote session is open (prevents `VIDEOCONLOCK` from blanking the pre-login screen
+/// mid-login) and restores normal power management automatically on drop.
+pub struct RemoteDisplayWakeGuard {
+    active: bool,
+}
+
+impl RemoteDisplayWakeGuard {
+    pub fn acquire(active: bool) -> Self {
+        if active {
+            wake_display_for_remote_session();
+            unsafe {
+                let _ = SetThreadExecutionState(
+                    ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
+                );
+            }
+        }
+        Self { active }
+    }
+}
+
+impl Drop for RemoteDisplayWakeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -1182,4 +1251,27 @@ pub fn run_windows_service() -> io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_display_wake_guard_inactive_is_noop() {
+        let guard = RemoteDisplayWakeGuard::acquire(false);
+        assert!(!guard.active);
+        drop(guard);
+    }
+
+    #[test]
+    fn execution_state_flags_match_win32_spec() {
+        assert_eq!(ES_SYSTEM_REQUIRED, 0x0000_0001);
+        assert_eq!(ES_DISPLAY_REQUIRED, 0x0000_0002);
+        assert_eq!(ES_CONTINUOUS, 0x8000_0000);
+        assert_eq!(
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
+            0x8000_0003
+        );
+    }
 }

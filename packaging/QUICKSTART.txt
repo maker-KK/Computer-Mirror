@@ -7,7 +7,8 @@ Any supported platform can act as EITHER a Host OR a Viewer (full 4x4 compatibil
   * Run `ComputerMirrorHost.exe` (sits quietly in the system tray).
   * For lock-screen (Winlogon) login, UAC control, and Out-of-Band Rescue/Watchdog, run
     `install-windows-service.ps1` (add `-AllowRemoteReboot` to opt into remote OS reboot)
-    in an elevated Administrator PowerShell.
+    in an elevated Administrator PowerShell. When Tailscale is installed, the script also
+    enables `tailscale set --unattended` so pre-login remote access works right after reboot.
   * Emergency privacy curtain dismiss hotkey on host: Ctrl+Alt+Shift+P
 - macOS (Apple Silicon & Intel, macOS 13+):
   * Open `Computer Mirror.app` (sits in the menu bar) and grant Screen Recording + Accessibility

@@ -133,6 +133,7 @@ powershell -ExecutionPolicy Bypass -File packaging/build-windows.ps1 -Arch x64 -
   ```powershell
   powershell -ExecutionPolicy Bypass -File packaging/install-windows-service.ps1
   ```
+  > If you connect over **Tailscale**, `install-windows-service.ps1` automatically enables Tailscale Unattended Mode (`tailscale set --unattended`, `ForceDaemon=true`) so the host comes online immediately after a reboot before initial Windows sign-in.
 - **Viewer:** Launch `ComputerMirror.exe` and click **`+ Add Host`** (or switch `EN` / `한국어` in the top-right pill) to register any Windows, macOS, or Ubuntu host.
 
 ### 2. macOS (Apple Silicon & Intel, macOS 13.0+)

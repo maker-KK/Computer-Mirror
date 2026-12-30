@@ -88,6 +88,7 @@ powershell -ExecutionPolicy Bypass -File packaging/build-windows.ps1 -Arch x64 -
   ```powershell
   powershell -ExecutionPolicy Bypass -File packaging/install-windows-service.ps1
   ```
+  > **Tailscale**로 원격 접속하는 경우, `install-windows-service.ps1`이 Tailscale 무인 모드(`tailscale set --unattended`, `ForceDaemon=true`)를 자동으로 활성화해 재부팅 후 초기 Windows 로그인 전에도 즉시 원격 접속할 수 있도록 설정합니다.
 - **뷰어:** `ComputerMirror.exe` 실행 후 **`+ 호스트 추가`**로 Windows / macOS / Ubuntu 호스트 IP를 등록해 바로 연결합니다.
 
 ### 2. macOS (Apple Silicon & Intel, macOS 13.0+)
